@@ -5,7 +5,7 @@
   "description": "Local WhatsApp Web scam-risk bot: PII mask (jevlike worker) + OpenAI-compatible LLM judgment; malicious-host auto-block only.",
   "main": "whatsapp-bot.js",
   "scripts": {
-    "lint": "eslint whatsapp-bot.js lib lab scripts test stub-jevlike.js .cursor/skills/verify-scam-bot/bin/*.js",
+    "lint": "eslint whatsapp-bot.js lib scripts test stub-jevlike.js .cursor/skills/verify-scam-bot/bin/*.js",
     "start": "node whatsapp-bot.js",
     "mini-wa": "node scripts/mini-whatsapp.js",
     "wa-bridge:build": "node scripts/build-wa-bridge.js",
@@ -13,7 +13,7 @@
     "test:e2e": "node scripts/e2e-mock-http.js",
     "test:e2e:mini-wa": "node scripts/mini-wa-smoke.js",
     "test:e2e:boot": "node scripts/e2e-boot-qr.js",
-    "test:e2e:boot:whatsmeow": "node scripts/e2e-boot-qr.js --transport whatsmeow",
+    "test:e2e:boot:whatsmeow": "node scripts/e2e-boot-qr.js",
     "stub": "node stub-jevlike.js",
     "jevlike": "python jevlike_serve.py",
     "typecheck": "tsc --noEmit"
@@ -24,8 +24,7 @@
   "dependencies": {
     "dotenv": "^16.6.1",
     "psl": "^1.15.0",
-    "qrcode-terminal": "^0.12.0",
-    "whatsapp-web.js": "^1.34.8"
+    "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

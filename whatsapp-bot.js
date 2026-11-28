@@ -2,18 +2,10 @@
 
 require('dotenv').config();
 
-const path = require('path');
 const qrcode = require('qrcode-terminal');
 
 const log = require('./lib/log');
-const {
-  createWhatsAppTransport,
-  ensureTransport,
-  isWaTransport,
-  normalizeMessage,
-  createWwebjsClient,
-  puppeteerArgs,
-} = require('./lib/wa-transport');
+const { createWhatsAppTransport } = require('./lib/wa-transport');
 const { createMaskClient } = require('./lib/jevlike-client');
 const {
   processIncomingMessage,
@@ -67,18 +59,14 @@ const {
   defaultLlmReviewCooldownPath,
   recordChatLlmReviewSuccess,
 } = require('./lib/llm-review-cooldown');
+const { recoverLegacyPollState } = require('./lib/legacy-poll-state');
 
-const AUTH_PATH = path.join(process.cwd(), '.wwebjs_auth');
 const VOIDED_POLL_TEXT = '呢個投票已作廢：對方改咗訊息，唔會封存或封鎖。';
 
-function createWhatsAppClient() {
-  return createWwebjsClient({ authPath: AUTH_PATH });
-}
-
 function selfWid(transport) {
-  if (!transport) return null;
-  if (typeof transport.getSelfWid === 'function') return transport.getSelfWid();
-  return serializedId(transport.info && transport.info.wid);
+  return transport && typeof transport.getSelfWid === 'function'
+    ? transport.getSelfWid()
+    : null;
 }
 
 function llmConfidenceFromResult(result) {
@@ -479,6 +467,7 @@ async function handleSelfMessage(msg, deps) {
     quotedId,
     operator: deps.operator,
     queue: deps.reviewQueue,
+    selfWid: wid,
   });
   if (route.kind === 'reconfigure') {
     if (deps.operator.pinned()) {
@@ -576,9 +565,8 @@ async function loadMessageContact(msg) {
   }
 }
 
-async function handleWaMessage(rawMsg, {
-  client,
-  transport: providedTransport,
+async function handleWaMessage(msg, {
+  transport,
   pacer,
   recentContext,
   maskClient,
@@ -594,9 +582,6 @@ async function handleWaMessage(rawMsg, {
   editedFrom = null,
   isCurrent = () => true,
 }) {
-  const rawDriver = providedTransport || client;
-  const transport = ensureTransport(rawDriver);
-  const msg = rawDriver && !isWaTransport(rawDriver) ? normalizeMessage(rawMsg) : rawMsg;
   const preIgnore = shouldIgnoreMessage({
     fromMe: Boolean(msg.fromMe),
     type: msg.type,
@@ -636,7 +621,7 @@ async function handleWaMessage(rawMsg, {
       isChannel: Boolean(chat.isChannel),
       type: msg.type,
       isMe: Boolean(contact && contact.isMe),
-      pushName: msg.notifyName || (msg._data && msg._data.notifyName) || (contact && (contact.pushname || contact.name)),
+      pushName: msg.notifyName || (contact && (contact.pushname || contact.name)),
       contactName: (sender && sender.name) || (contact && (contact.name || contact.pushname)),
       body: msg.body || '',
       isForwarded: msg.isForwarded === true,
@@ -654,8 +639,10 @@ async function handleWaMessage(rawMsg, {
       resolveNumber: () =>
         resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact),
       archiveChat: async () => {
-        if (transport) await transport.archiveChat(chat);
-        else await chat.archive();
+        if (!transport || typeof transport.archiveChat !== 'function') {
+          throw new Error('transport archiveChat unavailable');
+        }
+        await transport.archiveChat(chat);
       },
       refreshContact: refreshSender,
       exclusive: (fn) => pacer.exclusive(fn),
@@ -760,8 +747,7 @@ async function handleWaMessage(rawMsg, {
   return result;
 }
 
-function attachHandlers(clientOrTransport, deps) {
-  const transport = ensureTransport(clientOrTransport);
+function attachHandlers(transport, deps) {
   const inFlight = new Map();
   let setupInFlight = false;
   async function handleCurrent(msg, options) {
@@ -791,9 +777,23 @@ function attachHandlers(clientOrTransport, deps) {
 
   transport.on('ready', () => {
     log.ok('WhatsApp client ready');
-    if (setupInFlight || !deps.operator || !deps.operator.needsSetup()) return;
+    if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
-    sendSetupPoll(transport, deps.operator)
+    (async () => {
+      try {
+        await recoverLegacyPollState({
+          transport,
+          operator: deps.operator,
+          queue: deps.reviewQueue,
+          exclusive: deps.pacer && typeof deps.pacer.exclusive === 'function'
+            ? (fn) => deps.pacer.exclusive(fn)
+            : (fn) => fn(),
+        });
+      } catch (err) {
+        log.error('legacy poll recovery failed', { error: err.message });
+      }
+      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
+    })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
       })
@@ -925,7 +925,7 @@ async function main() {
   const userRestoredChats = createUserRestoredChats({
     filePath: defaultUserRestoredChatsPath(process.env),
   });
-  const transport = createWhatsAppTransport({ env: process.env, authPath: AUTH_PATH });
+  const transport = createWhatsAppTransport({ env: process.env });
 
   try {
     const hosts = loadMaliciousHosts();
@@ -972,11 +972,8 @@ async function main() {
 }
 
 module.exports = {
-  AUTH_PATH,
   createMaskClient,
-  createWhatsAppClient,
   createWhatsAppTransport,
-  puppeteerArgs,
   handleWaMessage,
   attachHandlers,
   main,

@@ -5,8 +5,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/.cursor/skills/verify-scam-bot/bin"
 
-export PUPPETEER_SKIP_DOWNLOAD="${PUPPETEER_SKIP_DOWNLOAD:-true}"
-
 "$BIN/launch-stub"
 "$BIN/doctor"
 node "$BIN/drive-mask-before-llm"

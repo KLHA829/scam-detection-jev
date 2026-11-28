@@ -20,9 +20,6 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    env:
-      # Tests do not launch Chrome. Skip Puppeteer's browser download.
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -39,8 +36,6 @@ jobs:
   verify-smoke-ubuntu:
     runs-on: ubuntu-latest
     needs: static-gates
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,8 +55,6 @@ jobs:
   verify-smoke-windows:
     runs-on: windows-latest
     needs: static-gates
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -85,8 +78,6 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -103,8 +94,6 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -116,8 +105,6 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -143,28 +130,9 @@ jobs:
           go test -race ./...
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/wa-bridge-ci .
 
-  e2e-whatsapp-boot:
-    runs-on: ubuntu-latest
-    # WhatsApp Web may be unreachable from the runner; this boot smoke is best-effort.
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - run: npx puppeteer browsers install chrome
-      - id: boot
-        continue-on-error: true
-        run: npm run test:e2e:boot
-      - if: steps.boot.outcome == 'failure'
-        run: echo "::warning::e2e-whatsapp-boot failed (best-effort live WhatsApp Web check); see previous step logs."
-
   e2e-whatsmeow-boot:
     runs-on: ubuntu-latest
     # WhatsApp servers may be unreachable from the runner; this Chromium-free boot smoke is best-effort.
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

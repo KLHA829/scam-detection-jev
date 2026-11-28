@@ -146,33 +146,24 @@ function makeFakeWhatsApp({
   const events = [];
   const chatId = `${id}@c.us`;
   const chat = {
-    id: { _serialized: chatId },
+    id: chatId,
     isGroup: Boolean(isGroup),
-    async archive() {
-      events.push('archive');
-    },
-    async mute() {
-      events.push('mute');
-    },
   };
   const contact = {
-    id: { _serialized: chatId, user: id },
+    id: chatId,
     number: id,
     isMyContact: Boolean(savedContact),
     isMe: Boolean(isMe),
     name: savedContact ? 'Saved contact' : 'New contact',
     pushname: savedContact ? 'Saved contact' : 'New contact',
-    async block() {
-      events.push('block');
-    },
   };
   const msg = {
     fromMe: Boolean(fromMe),
     from: chatId,
     body,
     type: 'chat',
-    id: { _serialized: `msg-${id}` },
-    _data: { notifyName: contact.pushname },
+    id: `msg-${id}`,
+    notifyName: contact.pushname,
     async getChat() {
       return chat;
     },
@@ -181,7 +172,18 @@ function makeFakeWhatsApp({
     },
   };
   const client = {
-    async saveOrEditAddressbookContact(_number, name) {
+    canBlockContact: () => true,
+    async blockContact() {
+      events.push('block');
+    },
+    async muteChat() {
+      events.push('mute');
+      return true;
+    },
+    async archiveChat() {
+      events.push('archive');
+    },
+    async saveContactName(_number, name) {
       events.push('rename');
       contact.name = name;
       contact.isMyContact = true;
@@ -299,7 +301,7 @@ async function executeScenario({
           unresolvedLid: false,
           source: 'wid',
         }),
-        archiveChat: async () => fake.chat.archive(),
+        archiveChat: async () => fake.client.archiveChat(fake.chat),
         refreshContact: () => fake.msg.getContact(),
         blockContact: (info) =>
           blockAndRename({
