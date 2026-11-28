@@ -52,7 +52,6 @@ The frozen scam head and **`POST /v1/score`** remain for lab scoring (`lab/score
 | TTL cache and per-chat single-flight | Dedupes retries and overlapping handlers. |
 | **Paced WhatsApp writes** | Block, rename, mute, and archive run serially with `WA_ACTION_GAP_MS` (default 3s). Failed block does not save the contact. |
 | **Operator mode** — automatic or guided self-chat poll | Guided mode masks before Cantonese explanation. Explanation cannot archive or block. Link rules run before mask and LLM so structural host facts and official-domain unmasking are available to the prompt. Receipts attach name and phone locally. |
-| ~~Thread window scoring~~ **Removed from live path** | `CONTEXT_TURNS` and `thread-context.js` support review copy and context LLM only. |
 | **`stub-jevlike.js`** | `npm test` never downloads the encoder. |
 | **Primary OpenAI-compatible LLM review** | See [Why the LLM instead of jevlike score on inbound](#why-the-llm-instead-of-jevlike-score-on-inbound). Curated link hits also require masked LLM confirmation. |
 
