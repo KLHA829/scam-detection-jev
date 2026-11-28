@@ -22,32 +22,59 @@ async function main() {
     queue.add({ pollId: 'poll-1', chatId: '9@c.us', savedContact: true, resolved: false });
     let archived = false;
     const sent = [];
-    const client = {
+    const archive = async () => {
+      if (archiveFails) throw new Error('archive failed');
+      archived = true;
+    };
+    const block = async () => {
+      throw new Error('block failed');
+    };
+    const transport = {
       info: { wid: { _serialized: 'me@c.us' } },
       handlers: {},
       on(event, fn) { this.handlers[event] = fn; },
+      getSelfWid: () => 'me@c.us',
+      async sendText(_wid, text) {
+        sent.push(text);
+        return { id: `sent-${sent.length}` };
+      },
       async sendMessage(_wid, text) {
         sent.push(text);
         return { id: { _serialized: `sent-${sent.length}` } };
       },
-      async getChatById() {
+      async sendPoll(_wid, poll) {
+        sent.push(poll);
+        return { id: `sent-${sent.length}` };
+      },
+      async getChat(id) {
+        return { id };
+      },
+      async getChatById(id) {
         return {
+          id,
+          archive,
           async getContact() {
-            return { async block() { throw new Error('block failed'); } };
-          },
-          async archive() {
-            if (archiveFails) throw new Error('archive failed');
-            archived = true;
+            return { id, isMyContact: true, block };
           },
         };
       },
+      async getChatContact(chat) {
+        return { id: chat.id, isMyContact: true };
+      },
+      canBlockContact: () => true,
+      async blockContact() {
+        throw new Error('block failed');
+      },
+      async archiveChat() {
+        await archive();
+      },
     };
-    attachHandlers(client, {
+    attachHandlers(transport, {
       operator: createOperatorState({ env: {}, filePath: path.join(dir, 'mode.json') }),
       reviewQueue: queue,
       pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
     });
-    await client.handlers.vote_update({
+    await transport.handlers.vote_update({
       selectedOptions: [{ name: '封鎖並封存' }],
       parentMessage: { id: { _serialized: 'poll-1' } },
     });

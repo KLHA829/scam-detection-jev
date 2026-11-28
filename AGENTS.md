@@ -14,7 +14,7 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 | Path | Role |
 |---|---|
 | `whatsapp-bot.js` | WhatsApp Web client: QR, orchestration, archive + graded block (transport-agnostic) |
-| `lib/wa-transport/` | `WaTransport` boundary (`whatsmeow` Go sidecar HTTP/SSE default adapter, `wwebjs` legacy adapter) |
+| `lib/wa-transport/` | `WaTransport` boundary (`whatsmeow` Go sidecar HTTP/SSE adapter) |
 | `wa-bridge/` | pure-Go `whatsmeow` + `modernc.org/sqlite` local loopback HTTP/SSE sidecar (no Chromium/CGO) |
 | `lib/handle-incoming.js` | inbound orchestration: structural link check → mask → LLM → block policy |
 | `lib/jevlike-client.js` | HTTP client (`createMaskClient`; `POST /v1/mask`) |
@@ -60,8 +60,7 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 - `node scripts/legit-fpr.js` — false block / false archive rate on ~300 legit messages (`fixtures/legit-messages.json`) through the real handler, model answering not_scam. `lib/legit-fpr.test.js` (in `npm test`) fails when that list differs from `fixtures/legit-fpr-baseline.json`; rerun with `--update-baseline` only for an intended change.
 - `.venv/bin/python scripts/eval_pii_mask.py --checkpoint models/jevlike_hf_pii_mask.pt` — lab-only PII mask recall/overmasking check against `fixtures/pii-mask-eval.json`; needs the HF encoder and a trained mask head, so it is not part of offline CI.
 - `npm run wa-bridge:build` — compile pure-Go `wa-bridge/` (`CGO_ENABLED=0`; supports `--goos` / `--goarch` for Linux cross-builds).
-- `npm run test:e2e:boot` — best-effort boot through Chromium launch and QR emission; never scan the QR.
-- `npm run test:e2e:boot:whatsmeow` — Chromium-free best-effort boot compiling `wa-bridge` to a temp dir and waiting for QR emission; never scan the QR.
+- `npm run test:e2e:boot` and `npm run test:e2e:boot:whatsmeow` — Chromium-free best-effort boot compiling `wa-bridge` to a temp dir and waiting for QR emission; never scan the QR.
 - `python jevlike_serve.py` (or `npm run jevlike`) in terminal 1 — **PII mask head required**; then `npm start` in terminal 2 with `LLM_REVIEW_*` set.
 - `npm run stub` with `JEVLIKE_BASE_URL=http://127.0.0.1:8766` — stub `/v1/mask` worker for offline tests.
 
@@ -69,7 +68,7 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 
 - whatsmeow removes bot-written contact labels with `DELETE /v1/contact/label` as a real `REMOVE` mutation, guarded by the expected bot-written name through conflict resync; `POST` remains low-level `SET`, and Mini-WhatsApp models the distinction.
 
-- Default transport is `whatsmeow` (`WA_TRANSPORT=whatsmeow`, `WA_BRIDGE_AUTO_START` on when `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` are unset); set `WA_TRANSPORT=wwebjs` for legacy Chromium.
+- Transport is `whatsmeow` (`WA_TRANSPORT=whatsmeow`, `WA_BRIDGE_AUTO_START` on when `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` are unset).
 - The whatsmeow bridge reads both legacy `contact` and newer `lid_contact` app-state mutations into the contact store, including after app-state recovery. Contact sync or recovery failures keep the saved-status gate unknown/fail-closed, so the bot only sends the review card and never auto-archives, blocks or labels when status cannot be determined (2026-11-26).
 - `CONTEXT_LLM_ENABLED` (default **on**) reviews masked 1:1 transcripts (inbound + `user:` messages), unmasks allowlisted `officialHosts` domains in prompts, requires `strong: true` or a current-message curated malicious-host match on a first unsaved message, and labels unsolicited pitches `（可疑推銷）` via `BOT_CONTACT_NAMES_PATH` (removed on confident `no_action` with `pitch: false`).
 - Ordinary model verdicts in chats restored from archive (`USER_RESTORED_CHATS_PATH`), whether seen live or reconciled from a whatsmeow full sync, go to the self-chat review card instead of auto-archive/block; for an unsaved sender, a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation, while guided mode still waits for operator approval. `@lid` / unknown-saved-status contacts go to the self-chat review card instead of auto-archive/block.
@@ -78,11 +77,10 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 
 ## Landmines
 
-- Do **not** run `npm audit fix` — it downgrades puppeteer and breaks the bot (see README).
-- Do not commit `.env`, `.wwebjs_auth/`, `wa-bridge.db*`, `*.pt`, or HF encoder weights.
-- Default `whatsmeow` uses `npm run wa-bridge:build` (no Chrome); Chromium is only needed when `WA_TRANSPORT=wwebjs` (`npx puppeteer browsers install chrome`).
+- Do not commit `.env`, `wa-bridge.db*`, `*.pt`, or HF encoder weights.
+- Run `npm run wa-bridge:build` before `npm start` to compile the pure-Go `wa-bridge` sidecar.
 - This bot is a personal filter on your own account, not a service. WhatsApp Web automation can log the
-  session out; keep `wa-bridge.db` (or `.wwebjs_auth/` for `wwebjs`).
+  session out; keep `wa-bridge.db`.
 
 **Root-cause fixes:** Fix bugs at the root cause—never apply symptom-only workarounds, silent fallbacks, or weakened/skipped tests. Trace callers and state transitions first, fix the underlying defect, and encode the regression guard in tests or CI.
 
@@ -97,6 +95,7 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 | Mask before primary LLM on inbound | `lib/agent-trust.test.js` (maskMessages before `reviewRedactedMessage`; no `/v1/score` on live path) |
 | Verify skill smoke is mask-primary | `lib/agent-trust.test.js` (`verify-scam-bot` + `verify-scam-detection-jev` redirect/shims) |
 | Legacy `/v1/score` & scorer scaffolding stay deleted | `lib/agent-trust.test.js`, `scripts/ci-static-gates.js` |
+| Legacy `wwebjs` transport & Puppeteer stay deleted | `lib/agent-trust.test.js` (`wwebjs.js` deleted; no Puppeteer/`wwebjs` fallbacks in live modules) |
 | Live path uses `maskClient` / `createMaskClient` | `lib/agent-trust.test.js` (no `scoreClient` in `handle-incoming`, `whatsapp-bot.js`) |
 | No model / lookalike / score auto-block | `lib/agents-invariants.test.js`, `lib/block-policy.test.js` |
 | Malicious-host match not starved by lookalike order | `lib/link-rules.js` order; `lib/link-rules.test.js` dual-hit case |
@@ -113,4 +112,4 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 - Node 22 and Python 3.12 are on the default image. `python3-venv` is not, so a venv needs that package first. Worker dependencies live in `.venv` (gitignored). Start the worker with `.venv/bin/python jevlike_serve.py`. `npm test` uses system `python3` and does not import torch.
 - The PII-mask head is not in git. `scripts/download_pii_mask_ckpt.sh` writes and hash-verifies `models/jevlike_hf_pii_mask.pt`. The public release URL can 404 on this private repo; the script falls back to `gh`. The frozen encoder `hfl/chinese-roberta-wwm-ext` caches under `~/.cache/huggingface`.
 - `npm test` is the offline check (no WhatsApp, no encoder download). CI also runs `node scripts/review-eval.js --llm dry --mode all` on `fixtures/review-eval-smoke.json`. Live mask: `POST /v1/mask` with `{"messages":["..."]}`. The worker does not read `.env`.
-- Do not launch `npm start` for routine verification. WhatsApp Web needs an interactive QR login and can log the session out. Chrome (`npx puppeteer browsers install chrome`, not part of `npm ci`) is only needed for legacy `WA_TRANSPORT=wwebjs`.
+- Do not launch `npm start` for routine verification. WhatsApp Web needs an interactive QR login and can log the session out.

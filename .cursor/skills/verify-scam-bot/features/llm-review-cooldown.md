@@ -20,7 +20,7 @@ A successful primary or context LLM review starts the per-chat **`LLM_REVIEW_COO
 
 ## Driving it with verify-scam-bot
 
-From the repo root, install dependencies with `PUPPETEER_SKIP_DOWNLOAD=true npm ci` if needed. Neither the stub server nor Chrome is required.
+From the repo root, install dependencies with `npm ci` if needed. Neither the stub server nor a browser is required.
 
 ```bash
 .cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown
