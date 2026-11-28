@@ -1086,7 +1086,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		if targetID == "" {
 			targetID = string(evt.Info.ID)
 		}
-		prevBody := ""
+		var prevBody any
 		if prev, found, err := b.store.GetMessage(ctx, targetID); err == nil && found {
 			prevBody = prev.Body
 		}
