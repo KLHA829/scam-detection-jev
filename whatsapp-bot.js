@@ -58,6 +58,7 @@ const {
   defaultLlmReviewCooldownPath,
   recordChatLlmReviewSuccess,
 } = require('./lib/llm-review-cooldown');
+const { recoverLegacyPollState } = require('./lib/legacy-poll-state');
 
 const VOIDED_POLL_TEXT = '呢個投票已作廢：對方改咗訊息，唔會封存或封鎖。';
 
@@ -465,6 +466,7 @@ async function handleSelfMessage(msg, deps) {
     quotedId,
     operator: deps.operator,
     queue: deps.reviewQueue,
+    selfWid: wid,
   });
   if (route.kind === 'reconfigure') {
     if (deps.operator.pinned()) {
@@ -636,7 +638,10 @@ async function handleWaMessage(msg, {
       resolveNumber: () =>
         resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact),
       archiveChat: async () => {
-        if (transport) await transport.archiveChat(chat);
+        if (!transport || typeof transport.archiveChat !== 'function') {
+          throw new Error('transport archiveChat unavailable');
+        }
+        await transport.archiveChat(chat);
       },
       refreshContact: refreshSender,
       exclusive: (fn) => pacer.exclusive(fn),
@@ -771,9 +776,23 @@ function attachHandlers(transport, deps) {
 
   transport.on('ready', () => {
     log.ok('WhatsApp client ready');
-    if (setupInFlight || !deps.operator || !deps.operator.needsSetup()) return;
+    if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
-    sendSetupPoll(transport, deps.operator)
+    (async () => {
+      try {
+        await recoverLegacyPollState({
+          transport,
+          operator: deps.operator,
+          queue: deps.reviewQueue,
+          exclusive: deps.pacer && typeof deps.pacer.exclusive === 'function'
+            ? (fn) => deps.pacer.exclusive(fn)
+            : (fn) => fn(),
+        });
+      } catch (err) {
+        log.error('legacy poll recovery failed', { error: err.message });
+      }
+      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
+    })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
       })

@@ -22,7 +22,15 @@ async function main() {
     queue.add({ pollId: 'poll-1', chatId: '9@c.us', savedContact: true, resolved: false });
     let archived = false;
     const sent = [];
+    const archive = async () => {
+      if (archiveFails) throw new Error('archive failed');
+      archived = true;
+    };
+    const block = async () => {
+      throw new Error('block failed');
+    };
     const transport = {
+      info: { wid: { _serialized: 'me@c.us' } },
       handlers: {},
       on(event, fn) { this.handlers[event] = fn; },
       getSelfWid: () => 'me@c.us',
@@ -30,12 +38,25 @@ async function main() {
         sent.push(text);
         return { id: `sent-${sent.length}` };
       },
+      async sendMessage(_wid, text) {
+        sent.push(text);
+        return { id: { _serialized: `sent-${sent.length}` } };
+      },
       async sendPoll(_wid, poll) {
         sent.push(poll);
         return { id: `sent-${sent.length}` };
       },
       async getChat(id) {
         return { id };
+      },
+      async getChatById(id) {
+        return {
+          id,
+          archive,
+          async getContact() {
+            return { id, isMyContact: true, block };
+          },
+        };
       },
       async getChatContact(chat) {
         return { id: chat.id, isMyContact: true };
@@ -45,8 +66,7 @@ async function main() {
         throw new Error('block failed');
       },
       async archiveChat() {
-        if (archiveFails) throw new Error('archive failed');
-        archived = true;
+        await archive();
       },
     };
     attachHandlers(transport, {
