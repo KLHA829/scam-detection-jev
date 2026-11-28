@@ -910,7 +910,8 @@ async function main() {
   const pacer = createActionPacer();
   const contextMessages = contextLlmMessageLimit();
   const recentContext = createRecentContext({
-    limit: Math.max(contextMessages, receiptContextTurnsFromEnv()),
+    limit: contextMessages,
+    receiptLimit: receiptContextTurnsFromEnv(),
   });
   const operator = createOperatorState();
   const reviewQueue = createReviewQueue();
