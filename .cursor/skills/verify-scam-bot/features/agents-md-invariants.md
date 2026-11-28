@@ -21,7 +21,7 @@ The bot must never auto-block a saved contact. An unsaved contact auto-blocks **
 Preconditions:
 
 - Repo root is the working directory.
-- `npm ci` has been run if you will run the full suite afterward (`lib/wa-handlers.test.js` needs `whatsapp-web.js`).
+- `npm ci` has been run if you will run the full suite afterward.
 - Unset `BLOCK_ENABLED`, `HEURISTIC_ENABLED`, `OPERATOR_MODE`, `CONTEXT_LLM_ENABLED`, and `LLM_REVIEW_ENABLED`.
 - The HTTP stub is not required for this feature.
 

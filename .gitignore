@@ -1,6 +1,4 @@
 node_modules/
-.wwebjs_auth/
-.wwebjs_cache/
 .env
 *.log
 blocks.jsonl
@@ -19,7 +17,6 @@ wa-bridge/wa-bridge.exe
 wa-bridge/wa-bridge-*
 .DS_Store
 session/
-chrome-data/
 .venv/
 __pycache__/
 *.pyc

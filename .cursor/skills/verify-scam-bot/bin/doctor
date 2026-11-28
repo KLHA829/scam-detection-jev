@@ -21,7 +21,7 @@ node_ver="$(node -v 2>/dev/null || true)"
 py_ver="$(python3 --version 2>/dev/null || true)"
 echo "node: ${node_ver:-missing}"
 echo "python3: ${py_ver:-missing}"
-if [[ -d "$ROOT/node_modules/whatsapp-web.js" ]]; then
+if [[ -d "$ROOT/node_modules/dotenv" ]]; then
   echo "node_modules: present"
 else
   echo "node_modules: absent"

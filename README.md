@@ -9,17 +9,13 @@ For why the live path works this way, see [DESIGN_DECISIONS.md](DESIGN_DECISIONS
 
 ## Before you start
 
-You need **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 is preferred), **Go 1.26+** (for the default `whatsmeow` sidecar; omit only if using `WA_TRANSPORT=wwebjs` with Chrome), a WhatsApp account you may link via WhatsApp Web, and an OpenAI-compatible API for `LLM_REVIEW_*`.
+You need **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 is preferred), **Go 1.26+** (for the pure-Go `whatsmeow` sidecar), a WhatsApp account you may link via WhatsApp Web, and an OpenAI-compatible API for `LLM_REVIEW_*`.
 
-Copy [`.env.example`](.env.example) to `.env`. Product invariants live in [AGENTS.md](AGENTS.md). Do not run `npm audit fix` (it downgrades Puppeteer and breaks the bot). See [Known security advisories](#known-security-advisories).
+Copy [`.env.example`](.env.example) to `.env`. Product invariants live in [AGENTS.md](AGENTS.md).
 
-On Windows/macOS/Linux, the default transport (`WA_TRANSPORT=whatsmeow`) uses the Chromium-free Go sidecar (`wa-bridge/`) instead of Chrome (requires **Go 1.26+**; run `npm run wa-bridge:build` before `npm start`). Install Chrome only if you set `WA_TRANSPORT=wwebjs`:
+On Windows/macOS/Linux, the bot uses the Chromium-free pure-Go sidecar (`wa-bridge/`, requires **Go 1.26+**; run `npm run wa-bridge:build` before `npm start`).
 
-```bash
-npx puppeteer browsers install chrome
-```
-
-`npm test` does not need Chromium. It uses `scripts/run-py-tests.js` to find Python 3 (Windows has no `python3` on PATH).
+`npm test` uses `scripts/run-py-tests.js` to find Python 3 (Windows has no `python3` on PATH).
 
 ## Run the worker and the bot
 
@@ -45,7 +41,7 @@ curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{
 npm start
 ```
 
-Scan the QR code. By default (`WA_TRANSPORT=whatsmeow`), session keys stay in `wa-bridge.db` (gitignored; `.wwebjs_auth/` when using `WA_TRANSPORT=wwebjs`). Keep that file/folder across restarts. Deleting it forces a new login and often logs the session out.
+Scan the QR code. Session keys stay in `wa-bridge.db` (gitignored). Keep that file across restarts. Deleting it forces a new login and often logs the session out.
 
 Set `JEVLIKE_DEVICE=cuda` only when you have a compatible NVIDIA GPU. CPU is the default on a Pi.
 
@@ -53,7 +49,7 @@ Set `JEVLIKE_DEVICE=cuda` only when you have a compatible NVIDIA GPU. CPU is the
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（預設 `whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / aarch64）。
+需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / aarch64）。
 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git
@@ -80,7 +76,7 @@ curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{
 npm start                 # terminal 2
 ```
 
-掃 QR。預設（`WA_TRANSPORT=whatsmeow`）Session 存在 `wa-bridge.db`（若設為 `WA_TRANSPORT=wwebjs` 則在 `.wwebjs_auth/`）。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)。不要把 `.pt`、`.db` 或 encoder 推進 git。詳見 [models/README.md](models/README.md)。
+掃 QR。Session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)。不要把 `.pt`、`.db` 或 encoder 推進 git。詳見 [models/README.md](models/README.md)。
 
 Pi 建議 4 GB RAM 以上。`JEVLIKE_DEVICE=cpu` 為預設。
 
@@ -89,11 +85,10 @@ Pi 建議 4 GB RAM 以上。`JEVLIKE_DEVICE=cpu` 為預設。
 ### Windows notes
 
 - `scripts/download_pii_mask_ckpt.sh` under git-bash uses a relative `--dir` so native `gh.exe` does not write to `C:\c\Users\...`.
-- Do not run `npm audit fix`. See [Known security advisories](#known-security-advisories).
 
-### WhatsApp transport (`whatsmeow` default / Linux)
+### WhatsApp transport (`whatsmeow`)
 
-By default (`WA_TRANSPORT=whatsmeow`), the bot uses the Chromium-free pure-Go `whatsmeow` sidecar (`wa-bridge/`, Linux `amd64`/`arm64`, macOS, and Windows; requires **Go 1.26+** to build; legacy Chromium + `whatsapp-web.js` remains available with `WA_TRANSPORT=wwebjs`):
+The bot uses the Chromium-free pure-Go `whatsmeow` sidecar (`wa-bridge/`, Linux `amd64`/`arm64`, macOS, and Windows; requires **Go 1.26+** to build):
 
 ```bash
 # Build native sidecar binary into wa-bridge/wa-bridge (or wa-bridge.exe on Windows)
@@ -159,10 +154,7 @@ relative to the working directory; worker checkpoint defaults are repo-relative.
 | `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
 | `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. Save failure keeps it in memory only. |
-| `PUPPETEER_EXECUTABLE_PATH` | Unset | Override Puppeteer's browser executable. |
-| `PUPPETEER_NO_SANDBOX` | Unset | Exactly `1` disables Chromium sandboxing. Root already disables it; do not opt in unless required. |
-| `PUPPETEER_SKIP_DOWNLOAD` | Unset | Puppeteer installation option to skip browser download, not a bot behavior flag. |
-| `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar, default) or `wwebjs` (legacy Chromium / `whatsapp-web.js`). |
+| `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
 | `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically (`1`/`true` forces auto-start; `0`/`false` disables it for an external sidecar). |
 | `WA_BRIDGE_BIN` | `wa-bridge/wa-bridge` (`.exe` on Windows) | Path to the compiled `wa-bridge` binary for `WA_BRIDGE_AUTO_START=1`. |
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
@@ -224,7 +216,7 @@ bash scripts/ci-verify-smoke.sh
 
 `npm test` is offline: in-process stub, no live WhatsApp, no encoder download. GitHub Actions runs it on pull requests and on `main`.
 
-The mocked HTTP E2E test (`test:e2e`) drives the real inbound modules against local mask and LLM servers, and `test:e2e:mini-wa` drives the Mini WhatsApp sandbox UI and bot end-to-end without QR login. Two optional best-effort boot checks wait for the WhatsApp QR event without scanning it: `npm run test:e2e:boot` launches Chromium (`npx puppeteer browsers install chrome` first), while `npm run test:e2e:boot:whatsmeow` builds `wa-bridge/` and verifies Chromium-free QR emission via `whatsmeow` (needs Go 1.26+). CI treats both network-dependent boot checks as best-effort.
+The mocked HTTP E2E test (`test:e2e`) drives the real inbound modules against local mask and LLM servers, and `test:e2e:mini-wa` drives the Mini WhatsApp sandbox UI and bot end-to-end without QR login. The optional best-effort boot check (`npm run test:e2e:boot` / `npm run test:e2e:boot:whatsmeow`) builds `wa-bridge/` and verifies Chromium-free QR emission via `whatsmeow` (needs Go 1.26+; does not scan the QR). CI treats that network-dependent boot check as best-effort.
 
 Smoke check for mask and dry LLM transport:
 
@@ -255,7 +247,7 @@ docker run --rm -it \
   scam-detection-jev
 ```
 
-State files (`wa-bridge.db`, `wa-bridge-cursor.json`, `bot-contact-names.json`, `user-restored-chats.json`, `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`, `blocks.jsonl`) default to `/data/...` inside the container, so mounting `-v "$(pwd)/wa-data:/data"` preserves your WhatsApp session, restored-chat overrides, and label history across restarts without storing secrets in the image. `wa-data/` and `**/wa-bridge.db*` are excluded in `.dockerignore` and `.gitignore` so rebuilding the image never bakes your live database or keys into a new image. When upgrading from the legacy Chromium container (`.wwebjs_auth`), copy `bot-contact-names.json` and `user-restored-chats.json` (plus any persisted `operator-mode.json`, `review-queue.json`, or `blocks.jsonl`) into `./wa-data/` before starting the new container so previously bot-labelled contacts stay recognized as unsaved and user-restored chats stay protected. You still need a terminal or logs on first run to read the QR code. The image runs as user `node`; ensure host permissions on `./wa-data` allow `node` (uid `1000`) to write. To fall back to the legacy Chromium adapter instead, add Puppeteer's Chromium packages in `Dockerfile` and override `-e WA_TRANSPORT=wwebjs`.
+State files (`wa-bridge.db`, `wa-bridge-cursor.json`, `bot-contact-names.json`, `user-restored-chats.json`, `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`, `blocks.jsonl`) default to `/data/...` inside the container, so mounting `-v "$(pwd)/wa-data:/data"` preserves your WhatsApp session, restored-chat overrides, and label history across restarts without storing secrets in the image. `wa-data/` and `**/wa-bridge.db*` are excluded in `.dockerignore` and `.gitignore` so rebuilding the image never bakes your live database or keys into a new image. You still need a terminal or logs on first run to read the QR code. The image runs as user `node`; ensure host permissions on `./wa-data` allow `node` (uid `1000`) to write.
 
 ## Mini WhatsApp Sandbox (no QR login)
 
@@ -298,7 +290,7 @@ Live proof is mask then LLM.
 | Path | Role |
 |------|------|
 | `whatsapp-bot.js` | WhatsApp client orchestration, QR, archive, graded block |
-| `lib/wa-transport/` | `WaTransport` boundary (`whatsmeow` default HTTP/SSE adapter, `wwebjs` legacy fallback) |
+| `lib/wa-transport/` | `WaTransport` boundary (`whatsmeow` HTTP/SSE adapter) |
 | `wa-bridge/` | Pure-Go `whatsmeow` + `modernc.org/sqlite` sidecar (Linux/macOS/Windows, no Chromium/CGO) |
 | `scripts/mini-whatsapp.js`, `lib/mini-whatsapp*.js` | Local `wa-bridge` sandbox + Web UI for testing without QR login |
 | `lib/handle-incoming.js` | Heuristics, mask, LLM orchestration |
@@ -308,14 +300,6 @@ Live proof is mask then LLM.
 | `lib/malicious-hosts.js`, `data/malicious-hosts.json` | Hosts that may auto-block unsaved contacts. `data/threat-feed-hosts.json` is a PhishTank verified-online snapshot from `scripts/update-threat-feeds.js`; it is a review-LLM signal only and never archives or blocks |
 | `jevlike_serve.py` | PII mask worker (`/v1/mask` required) |
 | `scripts/download_pii_mask_ckpt.sh` | Pulls and SHA-256 verifies PII mask head from GitHub Release |
-
-## Known security advisories
-
-`npm audit` reports **5 high** findings from `extract-zip` via Puppeteer. Every released `extract-zip` version is affected. `npm audit fix` would downgrade Puppeteer and break `whatsapp-web.js`.
-
-Practical exposure is low: `extract-zip` runs only when Puppeteer unpacks Chrome from Google's CDN. It is not on the WhatsApp message path.
-
-**Do not run `npm audit fix`.**
 
 ## Disclaimer
 

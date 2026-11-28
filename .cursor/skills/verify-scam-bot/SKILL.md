@@ -7,11 +7,11 @@ description: "Drive the local WhatsApp scam-DM bot (scam-detection-jev) the way 
 
 This skill proves operator-facing behavior of the local WhatsApp scam-DM bot. **Live inbound DMs:** every DM — including curated URL or email-domain matches in `data/malicious-hosts.json`, lookalike hits, and short links — goes through **mask (`POST /v1/mask`) → OpenAI-compatible LLM** and gets an archive recommendation only when AI confirms scam. Curated malicious-host hits bypass per-chat cooldown and add a device-checked prompt note (without leaking the raw hostname) so the model distinguishes lures from anti-scam warnings. Saved contacts get a self-chat review card for any recommendation instead of an automatic archive or block. **Auto-block** applies only to unsaved contacts with a curated URL match confirmed by AI, never to email-domain matches or model verdicts alone.
 
-Smoke verification does not open Chrome or WhatsApp. It starts `stub-jevlike.js` (same as `npm run stub`) on `127.0.0.1:18766` and runs `node --test` cases that call `processIncomingMessage`. Live WhatsApp (`npm start`) needs a human QR scan and `.wwebjs_auth/`. Do not start it for smoke proof.
+Smoke verification does not open WhatsApp. It starts `stub-jevlike.js` (same as `npm run stub`) on `127.0.0.1:18766` and runs `node --test` cases that call `processIncomingMessage`. Live WhatsApp (`npm start`) needs a human QR scan and `wa-bridge.db`. Do not start it for smoke proof.
 
 **Full Autopilot** (goal → split → self-prove → PR): [full-autopilot](../full-autopilot/SKILL.md). Use this skill for `doctor` / `drive-*` / gardener encoding inside that loop.
 
-Two stub workers can run on different `VERIFY_PORT` values. Two `npm start` processes cannot share `.wwebjs_auth/`.
+Two stub workers can run on different `VERIFY_PORT` values. Two `npm start` processes cannot share `wa-bridge.db`.
 
 ## Launch
 
@@ -31,7 +31,7 @@ npm test
 
 Live worker (human QR path only): export `JEVLIKE_MASK_CKPT` for `POST /v1/mask`. `jevlike_serve.py` does not read `.env`.
 
-Stop the smoke stub with cleanup below. Do not delete `.wwebjs_auth/`.
+Stop the smoke stub with cleanup below. Do not delete `wa-bridge.db`.
 
 ## Doctor
 
@@ -105,7 +105,7 @@ Proof standard: exercise the stub HTTP contract the bot uses for mask, plus `pro
 .cursor/skills/verify-scam-bot/bin/cleanup
 ```
 
-SIGTERM to `run/stub.pid` when cmdline contains `stub-jevlike.js`, then removes `run/`. Does not delete `evidence/` or `.wwebjs_auth/`.
+SIGTERM to `run/stub.pid` when cmdline contains `stub-jevlike.js`, then removes `run/`. Does not delete `evidence/` or `wa-bridge.db`.
 
 ## Helpers
 

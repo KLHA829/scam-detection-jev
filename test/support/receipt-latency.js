@@ -14,17 +14,27 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   const maskStarted = new Promise((resolve) => { started = resolve; });
   let archiveLatency;
   let bStarted;
-  const client = {
-    info: { wid: { _serialized: 'self@c.us' } },
-    async sendMessage(_wid, text) {
+  const transport = {
+    getSelfWid: () => 'self@c.us',
+    async sendText(_wid, text) {
       const name = text.includes('左邊：Local A') ? 'A' : 'B';
       events.push(`${name}:receipt`);
       notices.push(text);
+      return { id: `out-${notices.length}` };
+    },
+    async archiveChat(chat) {
+      const name = chat.name;
+      events.push(`${name}:archive`);
+      if (name === 'B') {
+        archiveLatency = performance.now() - bStarted;
+        bArchivedWhileMaskPending = maskPending;
+      }
+      if (name === 'A' && archiveFails) throw new Error('archive unavailable');
     },
   };
   const maskSeen = new Map();
   const deps = {
-    client,
+    transport,
     pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
     env: { CONTEXT_LLM_ENABLED: '0', LLM_REVIEW_COOLDOWN_MS: '0', BLOCK_ENABLED: 'false' },
     maskClient: {
@@ -80,18 +90,8 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
       from: id,
       type: 'chat',
       body: `chat ${name} https://malicious-block-test.invalid/login`,
-      getContact: async () => ({ id: { _serialized: id }, pushname: `Local ${name}`, isMyContact: false }),
-      getChat: async () => ({
-        id: { _serialized: id },
-        async archive() {
-          events.push(`${name}:archive`);
-          if (name === 'B') {
-            archiveLatency = performance.now() - bStarted;
-            bArchivedWhileMaskPending = maskPending;
-          }
-          if (name === 'A' && archiveFails) throw new Error('archive unavailable');
-        },
-      }),
+      getContact: async () => ({ id, pushname: `Local ${name}`, isMyContact: false }),
+      getChat: async () => ({ id, name }),
     };
   }
   const a = handleWaMessage(message('A', '85290001111'), deps);

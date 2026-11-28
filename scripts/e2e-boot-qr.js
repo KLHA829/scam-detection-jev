@@ -12,7 +12,7 @@ const { buildWaBridge, defaultBinaryName } = require('./build-wa-bridge');
 
 const ROOT = path.join(__dirname, '..');
 const QR_MARKER = 'scan QR to link WhatsApp Web';
-const SUPPORTED_TRANSPORTS = new Set(['wwebjs', 'whatsmeow']);
+const SUPPORTED_TRANSPORTS = new Set(['whatsmeow']);
 
 function parseTransportArg(argv = process.argv.slice(2), env = process.env) {
   let raw = '';
@@ -27,11 +27,11 @@ function parseTransportArg(argv = process.argv.slice(2), env = process.env) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  const value = String(raw || env.BOOT_QR_TRANSPORT || 'wwebjs')
+  const value = String(raw || env.BOOT_QR_TRANSPORT || 'whatsmeow')
     .trim()
     .toLowerCase();
   if (!SUPPORTED_TRANSPORTS.has(value)) {
-    throw new Error(`Unsupported boot smoke transport "${value}" (expected wwebjs or whatsmeow)`);
+    throw new Error(`Unsupported boot smoke transport "${value}" (expected whatsmeow)`);
   }
   return value;
 }
@@ -203,19 +203,17 @@ async function main() {
 
   try {
     let bridgeBin = '';
-    if (transport === 'whatsmeow') {
-      const rawConfigured = process.env.WA_BRIDGE_BIN ? String(process.env.WA_BRIDGE_BIN).trim() : '';
-      const configuredBin = rawConfigured ? path.resolve(process.cwd(), rawConfigured) : '';
-      if (configuredBin && fs.existsSync(configuredBin)) {
-        bridgeBin = configuredBin;
-      } else {
-        process.stdout.write('[boot] building wa-bridge for whatsmeow boot smoke\n');
-        bridgeBin = buildWaBridge({
-          outPath: path.join(runtimeDir, defaultBinaryName()),
-          cwd: runtimeDir,
-          quiet: false,
-        });
-      }
+    const rawConfigured = process.env.WA_BRIDGE_BIN ? String(process.env.WA_BRIDGE_BIN).trim() : '';
+    const configuredBin = rawConfigured ? path.resolve(process.cwd(), rawConfigured) : '';
+    if (configuredBin && fs.existsSync(configuredBin)) {
+      bridgeBin = configuredBin;
+    } else {
+      process.stdout.write('[boot] building wa-bridge for whatsmeow boot smoke\n');
+      bridgeBin = buildWaBridge({
+        outPath: path.join(runtimeDir, defaultBinaryName()),
+        cwd: runtimeDir,
+        quiet: false,
+      });
     }
 
     maskServer = await startStubServer({ port: 0 });
@@ -236,21 +234,18 @@ async function main() {
       LLM_REVIEW_ENABLED: 'true',
       LLM_REVIEW_COOLDOWN_MS: '0',
       LLM_REVIEW_COOLDOWN_PATH: path.join(runtimeDir, 'llm-review-cooldown.json'),
-      PUPPETEER_NO_SANDBOX: '1',
       OPERATOR_MODE: 'auto',
       OPERATOR_MODE_PATH: path.join(runtimeDir, 'operator-mode.json'),
       REVIEW_QUEUE_PATH: path.join(runtimeDir, 'review-queue.json'),
       BLOCK_LOG_PATH: path.join(runtimeDir, 'blocks.jsonl'),
       WA_ACTION_GAP_MS: '0',
     };
-    if (transport === 'whatsmeow') {
-      delete env.WA_BRIDGE_URL;
-      delete env.WA_BRIDGE_TOKEN;
-      env.WA_BRIDGE_AUTO_START = '1';
-      env.WA_BRIDGE_BIN = bridgeBin;
-      env.WA_BRIDGE_DB_PATH = path.join(runtimeDir, 'wa-bridge.db');
-      env.WA_BRIDGE_CURSOR_PATH = path.join(runtimeDir, 'wa-bridge-cursor.json');
-    }
+    delete env.WA_BRIDGE_URL;
+    delete env.WA_BRIDGE_TOKEN;
+    env.WA_BRIDGE_AUTO_START = '1';
+    env.WA_BRIDGE_BIN = bridgeBin;
+    env.WA_BRIDGE_DB_PATH = path.join(runtimeDir, 'wa-bridge.db');
+    env.WA_BRIDGE_CURSOR_PATH = path.join(runtimeDir, 'wa-bridge-cursor.json');
     const timeoutMs = Number(process.env.BOOT_QR_TIMEOUT_MS) || 120000;
     const startedAt = Date.now();
     bot = spawn(process.execPath, [path.join(ROOT, 'whatsapp-bot.js')], {

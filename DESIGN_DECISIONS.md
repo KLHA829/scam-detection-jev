@@ -37,8 +37,8 @@ The local jevlike model serves **`POST /v1/mask`** only. Legacy `/v1/score` scam
 | **LID** — resolve `@lid` for logs and LLM context; never treat LID digits as a phone | LID is not a country code. Unresolved `@lid` still runs mask and LLM. |
 | **Link rules + malicious-host list** | Curated URL and email-domain matches are structural evidence for masked AI review, not direct archive reasons. Other rule hits also go to masked AI review. Bare host counts. Allowlisted brands (`sf-express.com`, `whatsapp.com`, `hsbc.com`, …) and hosts like `github.io` are not lookalikes. |
 | Filters: `fromMe`, groups, notification types, official WhatsApp names, `isMe` | Avoids loops on your own chats and system accounts. |
-| Session in **`.wwebjs_auth`** via `LocalAuth` | Standard `whatsapp-web.js` operator workflow. |
-| Optional **Docker** for Chromium only | jevlike runs as a sibling Python process. |
+| Session in **`wa-bridge.db`** via `whatsmeow` | Chromium-free SQLite session storage in the pure-Go sidecar (`WA_BRIDGE_DB_PATH`). |
+| Pure-Go `whatsmeow` Docker packaging | Chromium-free `node:22-bookworm-slim` runtime with static `wa-bridge` binary. |
 | Log prefixes and archive or block reasons | Operator can see why an action ran. No live jevlike score breakdown on inbound. |
 | **Fail closed** on timeout, 5xx, or invalid JSON | `unknown` alone does not archive. |
 

@@ -30,11 +30,20 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
   }
   let aMaskCalls = 0;
   const deps = {
-    client: {
-      info: { wid: { _serialized: 'self@c.us' } },
-      async sendMessage(_wid, text) {
-        events.push(typeof text === 'string' ? 'text' : 'poll');
-        return { id: { _serialized: `out-${events.length}` } };
+    transport: {
+      getSelfWid: () => 'self@c.us',
+      async sendText() {
+        events.push('text');
+        return { id: `out-${events.length}` };
+      },
+      async sendPoll() {
+        events.push('poll');
+        return { id: `out-${events.length}` };
+      },
+      async archiveChat(chat) {
+        events.push(`${chat.name}:archive`);
+        archiveLatency = performance.now() - bStarted;
+        archivedWhilePending = pending;
       },
     },
     pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
@@ -78,18 +87,11 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
   function message(name, digits) {
     const id = `${digits}@c.us`;
     return {
-      id: { _serialized: `message-${name}` }, from: id, type: 'chat',
+      id: `message-${name}`, from: id, type: 'chat',
       body: 'https://malicious-block-test.invalid/login',
       async forward() { events.push('forward'); },
-      getContact: async () => ({ id: { _serialized: id }, pushname: name, isMyContact: false }),
-      getChat: async () => ({
-        id: { _serialized: id },
-        async archive() {
-          events.push(`${name}:archive`);
-          archiveLatency = performance.now() - bStarted;
-          archivedWhilePending = pending;
-        },
-      }),
+      getContact: async () => ({ id, pushname: name, isMyContact: false }),
+      getChat: async () => ({ id, name }),
     };
   }
   try {

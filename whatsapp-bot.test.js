@@ -61,7 +61,7 @@ describe('LID handling', () => {
 
   it('resolveRealNumber does not use LID digits when lookup fails', async () => {
     const unresolved = await resolveRealNumber(
-      { getContactLidAndPhone: async () => null },
+      { resolveLidMappings: async () => null },
       '27028229202012@lid',
       null,
     );
@@ -69,7 +69,7 @@ describe('LID handling', () => {
     assert.equal(unresolved.digits, null);
 
     const resolved = await resolveRealNumber(
-      { getContactLidAndPhone: async () => [{ pn: '+85261234567' }] },
+      { resolveLidMappings: async () => [{ pn: '+85261234567' }] },
       '27028229202012@lid',
       null,
     );
@@ -84,7 +84,7 @@ describe('LID handling', () => {
     assert.equal(phoneLookupId('27028229202012@lid', '888@lid'), '27028229202012@lid');
     const resolved = await resolveRealNumber(
       {
-        async getContactLidAndPhone() {
+        async resolveLidMappings() {
           throw new Error('phone jid should not need a lookup');
         },
       },
@@ -353,22 +353,26 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     const stubMaskClient = createStubJevlikeClient();
     const sent = [];
     const events = [];
-    const client = {
-      info: { wid: { _serialized: 'me@c.us' } },
-      async sendMessage(_wid, payload) {
+    const transport = {
+      getSelfWid: () => 'me@c.us',
+      async sendText(_wid, payload) {
         sent.push(payload);
-        return { id: { _serialized: `sent-${sent.length}` } };
+        return { id: `sent-${sent.length}` };
       },
-    };
-    const chat = {
-      id: { _serialized: chatId },
-      isGroup: false,
-      async archive() {
+      async sendPoll(_wid, payload) {
+        sent.push(payload);
+        return { id: `sent-${sent.length}` };
+      },
+      async archiveChat() {
         events.push('archive');
       },
     };
+    const chat = {
+      id: chatId,
+      isGroup: false,
+    };
     const contact = {
-      id: { _serialized: chatId, user: chatId.split('@')[0] },
+      id: chatId,
       number: chatId.split('@')[0],
       isMyContact: false,
       isMe: false,
@@ -378,7 +382,7 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
       from: chatId,
       type: 'chat',
       body: current,
-      id: { _serialized: 'current-inbound' },
+      id: 'current-inbound',
       async getChat() {
         return chat;
       },
@@ -390,7 +394,7 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
       },
     };
     const deps = {
-      client,
+      transport,
       pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
       recentContext,
       env: { LLM_REVIEW_COOLDOWN_MS: '0', LLM_REVIEW_MIN_CONFIDENCE: '0.7' },
