@@ -2313,6 +2313,69 @@ func TestExtractMessageContent(t *testing.T) {
 	}
 }
 
+func TestEditEventDistinguishesUncachedPreviousBody(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	chatJID := types.NewJID("85261113333", types.DefaultUserServer)
+	targetID := "uncached-caption-edit"
+	newEdit := func() *events.Message {
+		return &events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+				ID:            "edit-protocol-1",
+				Timestamp:     time.Now(),
+			},
+			Message: &waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+					Key:  &waCommon.MessageKey{ID: proto.String(targetID)},
+					EditedMessage: &waE2E.Message{
+						ImageMessage: &waE2E.ImageMessage{Caption: proto.String("")},
+					},
+				},
+			},
+		}
+	}
+	readEdit := func() map[string]any {
+		t.Helper()
+		select {
+		case evt := <-ch:
+			if evt.Type != "message_edit" {
+				t.Fatalf("expected message_edit event, got %+v", evt)
+			}
+			data, ok := evt.Data.(map[string]any)
+			if !ok {
+				t.Fatalf("message_edit data has unexpected type %T", evt.Data)
+			}
+			return data
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for message_edit event")
+			return nil
+		}
+	}
+
+	bridge.handleIncomingMessage(newEdit())
+	first := readEdit()
+	prev, ok := first["prevBody"]
+	if !ok || prev != nil {
+		t.Fatalf("uncached previous body must be present as null, got (%v, %v) in %+v", prev, ok, first)
+	}
+
+	bridge.handleIncomingMessage(newEdit())
+	second := readEdit()
+	if prev, ok := second["prevBody"]; !ok || prev != "" {
+		t.Fatalf("cached empty previous body must stay an empty string, got (%v, %v) in %+v", prev, ok, second)
+	}
+}
+
 func TestLoopbackHostValidationAndIPv6Bind(t *testing.T) {
 	for _, allowed := range []string{"127.0.0.1", "localhost", "::1", "[::1]"} {
 		if !isLoopbackHost(allowed) {
