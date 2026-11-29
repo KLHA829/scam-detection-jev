@@ -159,6 +159,9 @@ def evaluate(checkpoint: Path, fixture: Path, threshold: float | None = None) ->
 
 def write_stdout(rendered: str, stream=None) -> None:
     out = sys.stdout if stream is None else stream
+    if os.environ.get("PYTHONIOENCODING"):
+        out.write(rendered + "\n")
+        return
     reconfigure = getattr(out, "reconfigure", None)
     if callable(reconfigure):
         reconfigure(encoding="utf-8", errors="replace", newline="")
