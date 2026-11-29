@@ -1184,6 +1184,24 @@ class MaskHeadLoadTests(unittest.TestCase):
 
 
 class RegressionFixTests(unittest.TestCase):
+    def test_eval_pii_mask_write_stdout_handles_cp1252_stream(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_pii_mask",
+            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp1252")
+        module.write_stdout('{"text": "今晚飲茶？"}', stream=wrapper)
+        self.assertEqual(raw.getvalue().decode("utf-8"), '{"text": "今晚飲茶？"}\n')
+
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:
             import pii_mask_head as mh
