@@ -1,0 +1,41 @@
+name: whatsmeow-boot
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - wa-bridge/**
+      - lib/wa-transport/**
+      - scripts/e2e-boot-qr.js
+      - scripts/build-wa-bridge.js
+      - .github/workflows/whatsmeow-boot.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-whatsmeow-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: wa-bridge/go.mod
+          cache-dependency-path: wa-bridge/go.sum
+      - run: npm ci
+      - id: boot
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: npm run test:e2e:boot:whatsmeow
+      - if: github.event_name == 'pull_request' && steps.boot.outcome == 'failure'
+        run: echo "::warning::e2e-whatsmeow-boot failed (best-effort live WhatsApp check on PR); see previous step logs."
