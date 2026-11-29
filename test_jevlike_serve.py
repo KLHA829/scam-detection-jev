@@ -1224,6 +1224,27 @@ class RegressionFixTests(unittest.TestCase):
         self.assertEqual(wrapper.encoding, "cp950")
         self.assertEqual(raw.getvalue(), '{"text": "今晚飲茶？"}\n'.encode("cp950"))
 
+    def test_eval_pii_mask_write_stdout_escapes_unencodable_json(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_pii_mask",
+            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
+        with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
+            module.write_stdout('{"text": "你嘅驗證碼"}', stream=wrapper)
+        wrapper.flush()
+        self.assertEqual(wrapper.encoding, "cp950")
+        self.assertEqual(json.loads(raw.getvalue().decode("cp950")), {"text": "你嘅驗證碼"})
+
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:
             import pii_mask_head as mh

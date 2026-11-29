@@ -160,6 +160,12 @@ def evaluate(checkpoint: Path, fixture: Path, threshold: float | None = None) ->
 def write_stdout(rendered: str, stream=None) -> None:
     out = sys.stdout if stream is None else stream
     if os.environ.get("PYTHONIOENCODING"):
+        encoding = getattr(out, "encoding", None)
+        if encoding:
+            try:
+                rendered.encode(encoding)
+            except UnicodeEncodeError:
+                rendered = json.dumps(json.loads(rendered), ensure_ascii=True, indent=2)
         out.write(rendered + "\n")
         return
     reconfigure = getattr(out, "reconfigure", None)
