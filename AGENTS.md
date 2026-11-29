@@ -67,10 +67,8 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 ## Current state — 2026-11-26
 
 - whatsmeow removes bot-written contact labels with `DELETE /v1/contact/label` as a real `REMOVE` mutation, guarded by the expected bot-written name through conflict resync; `POST` remains low-level `SET`, and Mini-WhatsApp models the distinction.
-
 - Transport is `whatsmeow` (`WA_TRANSPORT=whatsmeow`, `WA_BRIDGE_AUTO_START` on when `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` are unset).
-- The whatsmeow bridge reads both legacy `contact` and newer `lid_contact` app-state mutations into the contact store, including after app-state recovery. Contact sync or recovery failures keep the saved-status gate unknown/fail-closed, so the bot only sends the review card and never auto-archives, blocks or labels when status cannot be determined (2026-11-26).
-- `CONTEXT_LLM_ENABLED` (default **on**) reviews masked 1:1 transcripts (inbound + `user:` messages), unmasks allowlisted `officialHosts` domains in prompts, requires `strong: true` or a current-message curated malicious-host match on a first unsaved message, and labels unsolicited pitches `（可疑推銷）` via `BOT_CONTACT_NAMES_PATH` (removed on confident `no_action` with `pitch: false`).
+- The whatsmeow bridge reads both legacy `contact` and newer `lid_contact` app-state mutations into the contact store, including after app-state recovery. Contact sync or recovery failures keep the saved-status gate unknown/fail-closed, so the bot only sends the review card and never auto-archives, blocks or labels when status cannot be determined.
 - Ordinary model verdicts in chats restored from archive (`USER_RESTORED_CHATS_PATH`), whether seen live or reconciled from a whatsmeow full sync, go to the self-chat review card instead of auto-archive/block; for an unsaved sender, a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation, while guided mode still waits for operator approval. `@lid` / unknown-saved-status contacts go to the self-chat review card instead of auto-archive/block.
 - `/v1/mask` chunks messages longer than `context_tokens` (96) with overlapping windows; `jevlike_serve.py` does not read `.env` (export `JEVLIKE_MASK_CKPT`).
 - See [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) for historical state and detailed rationale.
@@ -106,10 +104,3 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 | Empty `hosts:[]` reload does not silently wipe list | `lib/malicious-hosts.test.js`; set `MALICIOUS_HOSTS_ALLOW_EMPTY=1` to clear |
 | Non-string `hosts` entry fails the reload and keeps the previous list | `lib/malicious-hosts.test.js` |
 | Test-infra-only malicious hosts warn at load | `lib/malicious-hosts.js` (`warnIfTestInfraOnly`) |
-
-## Cursor Cloud specific instructions
-
-- Node 22 and Python 3.12 are on the default image. `python3-venv` is not, so a venv needs that package first. Worker dependencies live in `.venv` (gitignored). Start the worker with `.venv/bin/python jevlike_serve.py`. `npm test` uses system `python3` and does not import torch.
-- The PII-mask head is not in git. `scripts/download_pii_mask_ckpt.sh` writes and hash-verifies `models/jevlike_hf_pii_mask.pt`. The public release URL can 404 on this private repo; the script falls back to `gh`. The frozen encoder `hfl/chinese-roberta-wwm-ext` caches under `~/.cache/huggingface`.
-- `npm test` is the offline check (no WhatsApp, no encoder download). CI also runs `node scripts/review-eval.js --llm dry --mode all` on `fixtures/review-eval-smoke.json`. Live mask: `POST /v1/mask` with `{"messages":["..."]}`. The worker does not read `.env`.
-- Do not launch `npm start` for routine verification. WhatsApp Web needs an interactive QR login and can log the session out.
