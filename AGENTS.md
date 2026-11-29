@@ -25,7 +25,7 @@ and **blocks unsaved contacts only** on the maintained malicious-host list after
 | `test/support/mask-spans-stub.js` | offline regex stand-in for stub worker; live inbound must not require it |
 | `lib/pii-xxx.js` | apply mask spans to text as typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>` …); not a live mask fallback |
 | `POST /v1/mask` | jevlike PII head spans; the bot replaces them with typed placeholders before any external LLM |
-| `lib/context-llm.js` | review of the latest messages of a chat, inbound plus the user's own marked `user:` (`CONTEXT_LLM_ENABLED`, default **on**); at most 1000 chats by default |
+| `lib/context-llm.js` | review of the latest mixed inbound/user turns of a chat (`CONTEXT_LLM_ENABLED`, default **on**) plus the independent inbound-only receipt/guide window (`CONTEXT_TURNS`); at most 1000 chats by default |
 | `lib/llm-review.js` | **primary** judgment (OpenAI-compatible Chat Completions) after mask |
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/action-pacer.js` | graded block, paced WhatsApp writes |
 | `lib/operator-mode.js`, `lib/review-queue.js` | self-chat choice: automatic, or ask before archive/block |

@@ -27,6 +27,7 @@ const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
+const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { applyReviewChoice, applyUnblockChoice } = require('./lib/apply-review-choice');
 const { chatListName, composeActionNotice } = require('./lib/action-notice');
 const {
@@ -907,7 +908,11 @@ async function main() {
   const llmReview = createLlmReviewConfig();
   const contextOn = contextLlmEnabled();
   const pacer = createActionPacer();
-  const recentContext = createRecentContext({ limit: contextLlmMessageLimit() });
+  const contextMessages = contextLlmMessageLimit();
+  const recentContext = createRecentContext({
+    limit: contextMessages,
+    receiptLimit: receiptContextTurnsFromEnv(),
+  });
   const operator = createOperatorState();
   const reviewQueue = createReviewQueue();
   const llmCooldownStore = createLlmReviewCooldownStore({
@@ -947,7 +952,7 @@ async function main() {
     llmReviewEnabled: Boolean(llmReview.enabled),
     llmReviewModel: llmReview.enabled ? llmReview.model : null,
     contextLlmEnabled: contextOn,
-    contextLlmMessages: contextOn ? recentContext.limit : 0,
+    contextLlmMessages: contextOn ? contextMessages : 0,
     operatorMode: operator.mode(),
     operatorSetup: operator.needsSetup(),
   });
