@@ -157,6 +157,48 @@ def evaluate(checkpoint: Path, fixture: Path, threshold: float | None = None) ->
     }
 
 
+def escape_unencodable_json(rendered: str, encoding: str) -> str:
+    escaped = []
+    for char in rendered:
+        try:
+            char.encode(encoding)
+        except UnicodeEncodeError:
+            code = ord(char)
+            if code <= 0xFFFF:
+                escaped.append(f"\\u{code:04x}")
+            else:
+                code -= 0x10000
+                escaped.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
+def write_stdout(rendered: str, stream=None) -> None:
+    out = sys.stdout if stream is None else stream
+    if os.environ.get("PYTHONIOENCODING"):
+        encoding = getattr(out, "encoding", None)
+        if encoding:
+            try:
+                rendered.encode(encoding)
+            except UnicodeEncodeError:
+                rendered = escape_unencodable_json(rendered, encoding)
+        out.write(rendered + "\n")
+        return
+    reconfigure = getattr(out, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace", newline="")
+        out.write(rendered + "\n")
+        out.flush()
+        return
+    buf = getattr(out, "buffer", None)
+    if buf is not None:
+        buf.write((rendered + "\n").encode("utf-8"))
+        buf.flush()
+        return
+    out.write(rendered + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=Path, default=ROOT / "models" / "jevlike_hf_pii_mask.pt")
@@ -168,7 +210,7 @@ def main() -> None:
     rendered = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
         args.output.write_text(rendered + "\n", encoding="utf-8")
-    print(rendered)
+    write_stdout(rendered)
 
 
 if __name__ == "__main__":

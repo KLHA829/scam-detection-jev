@@ -1184,6 +1184,69 @@ class MaskHeadLoadTests(unittest.TestCase):
 
 
 class RegressionFixTests(unittest.TestCase):
+    def test_eval_pii_mask_write_stdout_handles_cp1252_stream(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_pii_mask",
+            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp1252")
+        with patch.dict(os.environ, {}, clear=True):
+            module.write_stdout('{"text": "今晚飲茶？"}', stream=wrapper)
+        self.assertEqual(raw.getvalue().decode("utf-8"), '{"text": "今晚飲茶？"}\n')
+
+    def test_eval_pii_mask_write_stdout_respects_pythonioencoding(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_pii_mask",
+            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
+        with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
+            module.write_stdout('{"text": "今晚飲茶？"}', stream=wrapper)
+        wrapper.flush()
+        self.assertEqual(wrapper.encoding, "cp950")
+        self.assertEqual(raw.getvalue(), '{"text": "今晚飲茶？"}\n'.encode("cp950"))
+
+    def test_eval_pii_mask_write_stdout_escapes_unencodable_json(self):
+        import importlib.util
+        import io
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_pii_mask",
+            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
+        with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
+            module.write_stdout('{"text": "你嘅驗證碼😀"}', stream=wrapper)
+        wrapper.flush()
+        self.assertEqual(wrapper.encoding, "cp950")
+        decoded = raw.getvalue().decode("cp950")
+        self.assertEqual(decoded, '{"text": "你\\u5605驗證碼\\ud83d\\ude00"}\n')
+        self.assertEqual(json.loads(decoded), {"text": "你嘅驗證碼😀"})
+
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:
             import pii_mask_head as mh
