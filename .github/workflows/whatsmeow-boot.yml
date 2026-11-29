@@ -8,6 +8,10 @@ on:
     paths:
       - wa-bridge/**
       - lib/wa-transport/**
+      - whatsapp-bot.js
+      - stub-jevlike.js
+      - package.json
+      - package-lock.json
       - scripts/e2e-boot-qr.js
       - scripts/build-wa-bridge.js
       - .github/workflows/whatsmeow-boot.yml
