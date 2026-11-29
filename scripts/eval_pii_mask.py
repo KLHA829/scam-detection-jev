@@ -157,6 +157,23 @@ def evaluate(checkpoint: Path, fixture: Path, threshold: float | None = None) ->
     }
 
 
+def escape_unencodable_json(rendered: str, encoding: str) -> str:
+    escaped = []
+    for char in rendered:
+        try:
+            char.encode(encoding)
+        except UnicodeEncodeError:
+            code = ord(char)
+            if code <= 0xFFFF:
+                escaped.append(f"\\u{code:04x}")
+            else:
+                code -= 0x10000
+                escaped.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
 def write_stdout(rendered: str, stream=None) -> None:
     out = sys.stdout if stream is None else stream
     if os.environ.get("PYTHONIOENCODING"):
@@ -165,7 +182,7 @@ def write_stdout(rendered: str, stream=None) -> None:
             try:
                 rendered.encode(encoding)
             except UnicodeEncodeError:
-                rendered = json.dumps(json.loads(rendered), ensure_ascii=True, indent=2)
+                rendered = escape_unencodable_json(rendered, encoding)
         out.write(rendered + "\n")
         return
     reconfigure = getattr(out, "reconfigure", None)

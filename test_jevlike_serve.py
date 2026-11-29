@@ -1240,10 +1240,12 @@ class RegressionFixTests(unittest.TestCase):
         raw = io.BytesIO()
         wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
         with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
-            module.write_stdout('{"text": "你嘅驗證碼"}', stream=wrapper)
+            module.write_stdout('{"text": "你嘅驗證碼😀"}', stream=wrapper)
         wrapper.flush()
         self.assertEqual(wrapper.encoding, "cp950")
-        self.assertEqual(json.loads(raw.getvalue().decode("cp950")), {"text": "你嘅驗證碼"})
+        decoded = raw.getvalue().decode("cp950")
+        self.assertEqual(decoded, '{"text": "你\\u5605驗證碼\\ud83d\\ude00"}\n')
+        self.assertEqual(json.loads(decoded), {"text": "你嘅驗證碼😀"})
 
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:
