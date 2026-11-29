@@ -92,3 +92,10 @@ Steps 1–3 compute archive recommendations; step 4 may upgrade one to block. Th
 `OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion but waits for **封鎖並封存**, **只封存**, or **留低** before WhatsApp writes. The explanation call is separate and cannot release the card.
 
 Automatic mode runs the steps and sends one receipt to your own chat when a write completes. Choosing **留低** does not archive or block.
+
+## Cursor Cloud environment notes
+
+- Node 22 and Python 3.12 are on the default image. `python3-venv` is not, so a venv needs that package first. Worker dependencies live in `.venv` (gitignored). Start the worker with `.venv/bin/python jevlike_serve.py`. `npm test` uses system `python3` and does not import torch.
+- The PII-mask head is not in git. `scripts/download_pii_mask_ckpt.sh` writes and hash-verifies `models/jevlike_hf_pii_mask.pt`. The public release URL can 404 on this private repo; the script falls back to `gh`. The frozen encoder `hfl/chinese-roberta-wwm-ext` caches under `~/.cache/huggingface`.
+- `npm test` is the offline check (no WhatsApp, no encoder download). CI also runs `node scripts/review-eval.js --llm dry --mode all` on `fixtures/review-eval-smoke.json`. Live mask: `POST /v1/mask` with `{"messages":["..."]}`. The worker does not read `.env`.
+- Do not launch `npm start` for routine verification. WhatsApp Web needs an interactive QR login and can log the session out.
