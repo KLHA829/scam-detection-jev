@@ -1,0 +1,59 @@
+name: update-threat-feeds
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: update-threat-feeds
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh-threat-feeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: node scripts/update-threat-feeds.js
+      - id: changed
+        shell: bash
+        run: |
+          changed="$(node -e "const cp=require('node:child_process');const fs=require('node:fs');const oldData=JSON.parse(cp.execSync('git show HEAD:data/threat-feed-hosts.json',{encoding:'utf8'}));const newData=JSON.parse(fs.readFileSync('data/threat-feed-hosts.json','utf8'));process.stdout.write(String(JSON.stringify(oldData.hosts)!==JSON.stringify(newData.hosts)))")"
+          if [ "$changed" = "false" ]; then
+            git checkout -- data/threat-feed-hosts.json
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+      - if: steps.changed.outputs.changed == 'true'
+        env:
+          LLM_REVIEW_COOLDOWN_MS: '0'
+        run: |
+          node --require ./scripts/block-log-test-setup.js --test lib/legit-fpr.test.js lib/malicious-hosts.test.js lib/threat-feed-signal.test.js
+          node -e "const { runLegitBenchmark } = require('./test/support/legit-fpr'); runLegitBenchmark().then((res) => { const hits = res.filter((r) => r.rule === 'threat_feed_host'); if (hits.length) { console.error('Refreshed feed matched legit messages:', hits.map((h) => h.message.id)); process.exit(1); } console.log('ok: 0 threat_feed_host hits across', res.length, 'legit-benchmark runs'); }).catch((err) => { console.error(err); process.exit(1); });"
+      # Runs unconditionally so create-pull-request closes any stale PR on
+      # chore/update-threat-feeds when the feed matches base again (working tree is clean).
+      # Note: PRs created with the default GITHUB_TOKEN do not auto-trigger pull_request
+      # workflows (including ci-gate); a maintainer must review and trigger/approve CI
+      # checks before merging, or configure a dedicated GitHub App token if unattended CI is wanted.
+      - if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          branch: chore/update-threat-feeds
+          delete-branch: true
+          commit-message: "chore(data): refresh offline PhishTank threat feed hosts"
+          title: "chore(data): refresh offline PhishTank threat feed hosts"
+          body: |
+            `data/threat-feed-hosts.json` was refreshed via `scripts/update-threat-feeds.js`.
+
+            The refreshed host list passed `lib/legit-fpr.test.js`, `lib/malicious-hosts.test.js`, `lib/threat-feed-signal.test.js`, and produced zero `threat_feed_host` hits on `fixtures/legit-messages.json`.
+
+            > Note: Because this PR is opened with the default `GITHUB_TOKEN`, `on: pull_request` checks (including `ci-gate`) do not run automatically—a maintainer must review the host diff and trigger/approve CI checks before merge.
