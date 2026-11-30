@@ -126,19 +126,26 @@ func TestEventHubHoldsGapReplayUntilBridgeIsReady(t *testing.T) {
 		t.Fatalf("gap replay must wait for ready, got %+v", got)
 	}
 	newHub.Publish(BridgeEvent{Type: "qr", Data: map[string]any{"qr": "code"}})
+	publishMessage(newHub, "live-dm-before-ready")
 	got, _ := drainEvents(t, ch)
 	if len(got) != 1 || got[0].Type != "qr" || got[0].ID != "" {
-		t.Fatalf("held subscriber must get connection events without a cursor, got %+v", got)
+		t.Fatalf("held subscriber must get only connection events, without a cursor, got %+v", got)
 	}
 
 	newHub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
-	got, _ = drainEvents(t, ch)
+	if _, closed := drainEvents(t, ch); !closed {
+		t.Fatal("ready must close the held subscriber so it resumes from its cursor")
+	}
+	resumed, cancelResumed := newHub.SubscribeWithCursor(8, cursor.ID)
+	defer cancelResumed()
+	got, _ = drainEvents(t, resumed)
 	var types []string
 	for _, evt := range got {
 		types = append(types, evt.Type)
 	}
-	if fmt.Sprint(types) != "[replay_gap message ready]" || messageIDs(got)[0] != "unblock-vote-before-crash" {
-		t.Fatalf("expected gap, recovered event, then ready once the bridge is ready, got %v", types)
+	ids := messageIDs(got)
+	if fmt.Sprint(types) != "[replay_gap message message ready]" || fmt.Sprint(ids) != "[unblock-vote-before-crash live-dm-before-ready]" {
+		t.Fatalf("expected gap, recovered event, then the new run in order, got %v %v", types, ids)
 	}
 }
 

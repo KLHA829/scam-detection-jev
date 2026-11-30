@@ -57,7 +57,8 @@ type EventHub struct {
 
 type eventSubscriber struct {
 	// heldCursor is a resume cursor with a gap, held until the bridge is ready so
-	// recovered events are not handled before WhatsApp can act on them.
+	// recovered events are not handled before WhatsApp can act on them. On ready the
+	// subscriber is closed and resumes from the same cursor.
 	heldCursor string
 }
 
@@ -150,24 +151,16 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 	}
 
 	for ch, sub := range h.subs {
-		if sub.heldCursor == "" {
+		switch {
+		case sub.heldCursor == "":
 			h.send(ch, evt)
-			continue
-		}
-		if evt.Type != "ready" {
-			// Without its cursor so the client keeps resuming from the held position.
-			h.send(ch, BridgeEvent{Type: evt.Type, Data: evt.Data})
-			continue
-		}
-		replay, ok := h.replayFrom(sub.heldCursor)
-		sub.heldCursor = ""
-		for _, replayed := range replay {
-			if !h.send(ch, replayed) {
-				break
-			}
-		}
-		if !ok {
+		case evt.Type == "ready":
+			// Reconnecting replays the held gap into a buffer sized for it.
 			h.drop(ch)
+		case !gapReplayableEventTypes[evt.Type]:
+			// Without its cursor so the client keeps resuming from the held position;
+			// chat events wait for the replay so they stay in order.
+			h.send(ch, BridgeEvent{Type: evt.Type, Data: evt.Data})
 		}
 	}
 }
