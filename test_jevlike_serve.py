@@ -1264,7 +1264,7 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
 
     def test_corrupt_onnx_head_cache_falls_back_to_torch_in_auto_mode(self):
         try:
-            import numpy  # noqa: F401
+            import numpy as np  # noqa: F401
             import onnx  # noqa: F401
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
@@ -1292,12 +1292,25 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
                     serve.load_runtime()
 
                 head_npz, _head_json = serve._head_cache_paths(cache, ckpt)
-                head_npz.write_bytes(b"corrupt-archive-header")
+                with np.load(head_npz, allow_pickle=False) as loaded:
+                    incomplete = {name: loaded[name] for name in loaded.files if name != "key_weight"}
 
+                # Case 1: readable archive missing a required head array (raises ValueError).
+                np.savez(head_npz, **incomplete)
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
+                    with self.assertRaises(ValueError):
+                        serve.load_runtime()
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="auto")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    self.assertIsNotNone(serve._MASK_HEAD)
+                    self.assertIsInstance(serve.model_mask_spans("電話91234567"), list)
+
+                # Case 2: unreadable archive bytes (wrapped as RuntimeError).
+                head_npz.write_bytes(b"corrupt-archive-header")
                 with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
                     with self.assertRaises(RuntimeError):
                         serve.load_runtime()
-
                 with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="auto")):
                     serve.load_runtime()
                     self.assertEqual(serve._BACKEND, "torch")
