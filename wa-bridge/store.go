@@ -15,6 +15,7 @@ import (
 const (
 	maxStoredPolls       = 5000
 	maxStoredMessages    = 10000
+	maxJournalEvents     = 10000
 	defaultPruneInterval = 200
 )
 
@@ -37,6 +38,9 @@ type BridgeStore struct {
 	pollWrites          atomic.Int64
 	messagePrunePending atomic.Bool
 	pollPrunePending    atomic.Bool
+	maxJournalEvents    int
+	journalWrites       atomic.Int64
+	journalPrunePending atomic.Bool
 }
 
 func NewBridgeStore(ctx context.Context, db *sql.DB) (*BridgeStore, error) {
@@ -93,6 +97,15 @@ CREATE TABLE IF NOT EXISTS bridge_bot_contact_labels (
 CREATE TABLE IF NOT EXISTS bridge_unreconciled_contacts (
 	jid TEXT PRIMARY KEY
 );
+
+CREATE TABLE IF NOT EXISTS bridge_event_journal (
+	log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	epoch TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	type TEXT NOT NULL,
+	data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_event_journal_cursor ON bridge_event_journal(epoch, seq);
 `
 	if _, err := db.ExecContext(ctx, schema); err != nil {
 		return nil, fmt.Errorf("init bridge schema: %w", err)
@@ -108,12 +121,16 @@ CREATE TABLE IF NOT EXISTS bridge_unreconciled_contacts (
 		maxStoredMessages: maxMessages,
 		maxStoredPolls:    maxPolls,
 		pruneInterval:     pruneInterval,
+		maxJournalEvents:  maxJournalEvents,
 	}
 	if err := s.pruneMessages(ctx); err != nil {
 		s.messagePrunePending.Store(true)
 	}
 	if err := s.prunePolls(ctx); err != nil {
 		s.pollPrunePending.Store(true)
+	}
+	if err := s.pruneJournal(ctx); err != nil {
+		s.journalPrunePending.Store(true)
 	}
 	return s, nil
 }

@@ -53,9 +53,9 @@ function listen(server) {
 
 function closeServer(server) {
   if (!server || !server.listening) return Promise.resolve();
-  return new Promise((resolve, reject) => {
+  return /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));
-  });
+  }));
 }
 
 function createMockServer() {
@@ -97,7 +97,7 @@ function createMockServer() {
 }
 
 function watchForQr(child, timeoutMs) {
-  return new Promise((resolve, reject) => {
+  return /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
     let output = '';
     let lineBuffer = '';
     let settled = false;
@@ -146,7 +146,7 @@ function watchForQr(child, timeoutMs) {
     child.stderr?.on('data', onOutput);
     child.once('error', onError);
     child.once('exit', onExit);
-  });
+  }));
 }
 
 function signalBot(child, signal) {

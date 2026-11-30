@@ -438,7 +438,12 @@ async function isSelfChatId(transport, chatId) {
   return transport.isSelfChatId(chatId);
 }
 
+// Text the owner typed (chat or a media caption); cards, polls and lists carry
+// text extracted for review, which must never be read as an operator command.
+const OPERATOR_TEXT_TYPES = new Set(['chat', 'image', 'video', 'document']);
+
 async function handleSelfMessage(msg, deps) {
+  if (!OPERATOR_TEXT_TYPES.has(msg.type)) return;
   const body = String(msg.body || '').trim();
   if (!shouldProcessSelfMessageBody(body, Boolean(msg.hasQuotedMsg))) return;
   const wid = selfWid(deps.transport);
