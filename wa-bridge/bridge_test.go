@@ -2486,8 +2486,8 @@ checkReplay:
 	}
 checkRestart:
 	cancelAfterRestart()
-	if strings.Join(afterRestartTypes, ",") != "ready,message" {
-		t.Fatalf("stale cursor from prior hub epoch must replay startup ready+message, got %v", afterRestartTypes)
+	if strings.Join(afterRestartTypes, ",") != "replay_gap,ready,message" {
+		t.Fatalf("stale cursor from prior hub epoch must signal the gap then replay startup ready+message, got %v", afterRestartTypes)
 	}
 
 	evictHub := NewEventHub()
@@ -2832,9 +2832,9 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	restartedSrv := httptest.NewServer(NewBridgeHandler(restartedBackend, "secret-token"))
 	defer restartedSrv.Close()
 
-	restartedBlocks := readSSEEvents(restartedSrv.URL, wireID, 2)
-	if len(restartedBlocks) != 2 || !strings.Contains(restartedBlocks[0], "event: ready") || !strings.Contains(restartedBlocks[1], "wire-post-restart") {
-		t.Fatalf("stale Last-Event-ID=%q after restart must replay ready + wire-post-restart, got %v", wireID, restartedBlocks)
+	restartedBlocks := readSSEEvents(restartedSrv.URL, wireID, 3)
+	if len(restartedBlocks) != 3 || !strings.Contains(restartedBlocks[0], "event: replay_gap") || !strings.Contains(restartedBlocks[1], "event: ready") || !strings.Contains(restartedBlocks[2], "wire-post-restart") {
+		t.Fatalf("stale Last-Event-ID=%q after restart must signal replay_gap then replay ready + wire-post-restart, got %v", wireID, restartedBlocks)
 	}
 }
 

@@ -255,12 +255,17 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		return nil, fmt.Errorf("load whatsmeow device: %w", err)
 	}
 	chmodSQLiteSidecars(dbPath)
+	hub := NewEventHub()
+	if err := hub.SetJournal(ctx, bridgeStore); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
 	bridge := &WhatsmeowBridge{
 		db:                 db,
 		store:              bridgeStore,
-		hub:                NewEventHub(),
+		hub:                hub,
 		log:                logger,
 		ctx:                bridgeCtx,
 		cancel:             bridgeCancel,
@@ -1080,6 +1085,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	senderID := canonicalJID(evt.Info.Sender)
 	isGroup := evt.Info.IsGroup
 	isChannel := evt.Info.Chat.Server == types.NewsletterServer
+	// Group and channel traffic is ignored by the bot; publishing it would only crowd DMs
+	// out of the SSE replay ring and journal.
+	publish := !isGroup && !isChannel
 
 	if extracted.isEdit {
 		targetID := extracted.editedTargetID
@@ -1099,6 +1107,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
 		})
+		if !publish {
+			return
+		}
 		b.hub.Publish(BridgeEvent{
 			Type: "message_edit",
 			Data: map[string]any{
@@ -1147,6 +1158,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
+	}
+	if !publish {
+		return
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})
