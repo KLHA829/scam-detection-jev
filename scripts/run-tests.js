@@ -46,7 +46,10 @@ if (jsRun.error) {
 if (jsRun.status !== 0) {
   process.exit(jsRun.status === null ? 1 : jsRun.status);
 }
-if (cliArgs.length > 0) {
+const targetedRun = cliArgs.some(
+  (arg) => !arg.startsWith('-') && /\.(?:cjs|mjs|js)$/.test(arg)
+);
+if (targetedRun) {
   process.exit(0);
 }
 
