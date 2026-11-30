@@ -2313,6 +2313,282 @@ func TestExtractMessageContent(t *testing.T) {
 	}
 }
 
+func TestExtractMessageContentReviewableKinds(t *testing.T) {
+	forwarded := &waE2E.ContextInfo{StanzaID: proto.String("quoted-9"), IsForwarded: proto.Bool(true)}
+	cases := []struct {
+		name     string
+		msg      *waE2E.Message
+		wantType string
+		wantBody string
+		wantMeta bool
+	}{
+		{
+			name: "contact card",
+			msg: &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+				DisplayName: proto.String("HSBC 客服"),
+				Vcard:       proto.String("BEGIN:VCARD\r\nVERSION:3.0\r\nN:;HSBC 客服;;;\r\nFN:HSBC 客服\r\nTEL;type=CELL;waid=85291234567:+852 9123 4567\r\nURL:https://hsbc-hk.example/verify\r\nEND:VCARD"),
+				ContextInfo: forwarded,
+			}},
+			wantType: "vcard",
+			wantBody: "HSBC 客服\n+852 9123 4567\nhttps://hsbc-hk.example/verify",
+			wantMeta: true,
+		},
+		{
+			name: "contact card array",
+			msg: &waE2E.Message{ContactsArrayMessage: &waE2E.ContactsArrayMessage{
+				DisplayName: proto.String("2 個聯絡人"),
+				Contacts: []*waE2E.ContactMessage{
+					{DisplayName: proto.String("王經理"), Vcard: proto.String("BEGIN:VCARD\nFN:王經理\nTEL:+852 6000 0001\nEND:VCARD")},
+					{DisplayName: proto.String("李主任"), Vcard: proto.String("BEGIN:VCARD\nFN:李主任\nEMAIL:li@claim.example\nEND:VCARD")},
+				},
+			}},
+			wantType: "multi_vcard",
+			wantBody: "2 個聯絡人\n王經理\n+852 6000 0001\n李主任\nli@claim.example",
+		},
+		{
+			name: "location",
+			msg: &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+				DegreesLatitude: proto.Float64(22.3),
+				Name:            proto.String("交收地點"),
+				Address:         proto.String("旺角彌敦道 1 號"),
+				URL:             proto.String("https://evil.example/pay"),
+				ContextInfo:     forwarded,
+			}},
+			wantType: "location",
+			wantBody: "交收地點\n旺角彌敦道 1 號\nhttps://evil.example/pay",
+			wantMeta: true,
+		},
+		{
+			name:     "location pin without text",
+			msg:      &waE2E.Message{LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(22.3)}},
+			wantType: "location",
+			wantBody: "",
+		},
+		{
+			name: "live location",
+			msg: &waE2E.Message{LiveLocationMessage: &waE2E.LiveLocationMessage{
+				Caption: proto.String("跟住我嚟 https://evil.example/track"),
+			}},
+			wantType: "location",
+			wantBody: "跟住我嚟 https://evil.example/track",
+		},
+		{
+			name: "buttons",
+			msg: &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
+				Header:      &waE2E.ButtonsMessage_Text{Text: "退稅通知"},
+				ContentText: proto.String("你有一筆退稅未領取 https://evil.example/tax"),
+				FooterText:  proto.String("稅務局"),
+				Buttons: []*waE2E.ButtonsMessage_Button{
+					{ButtonID: proto.String("btn-1"), ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}},
+				},
+				ContextInfo: forwarded,
+			}},
+			wantType: "buttons",
+			wantBody: "退稅通知\n你有一筆退稅未領取 https://evil.example/tax\n稅務局\n立即領取",
+			wantMeta: true,
+		},
+		{
+			name: "list",
+			msg: &waE2E.Message{ListMessage: &waE2E.ListMessage{
+				Title:       proto.String("投資計劃"),
+				Description: proto.String("每日回報 5%"),
+				ButtonText:  proto.String("揀計劃"),
+				Sections: []*waE2E.ListMessage_Section{{
+					Title: proto.String("VIP"),
+					Rows: []*waE2E.ListMessage_Row{
+						{RowID: proto.String("row-1"), Title: proto.String("黃金"), Description: proto.String("https://evil.example/gold")},
+					},
+				}},
+				FooterText: proto.String("名額有限"),
+			}},
+			wantType: "list",
+			wantBody: "投資計劃\n每日回報 5%\n揀計劃\nVIP\n黃金\nhttps://evil.example/gold\n名額有限",
+		},
+		{
+			name: "template",
+			msg: &waE2E.Message{TemplateMessage: &waE2E.TemplateMessage{
+				HydratedTemplate: &waE2E.TemplateMessage_HydratedFourRowTemplate{
+					Title:               &waE2E.TemplateMessage_HydratedFourRowTemplate_HydratedTitleText{HydratedTitleText: "包裹派送失敗"},
+					HydratedContentText: proto.String("請更新地址"),
+					HydratedFooterText:  proto.String("HK Post"),
+					HydratedButtons: []*waE2E.HydratedTemplateButton{
+						{HydratedButton: &waE2E.HydratedTemplateButton_UrlButton{UrlButton: &waE2E.HydratedTemplateButton_HydratedURLButton{
+							DisplayText: proto.String("更新"), URL: proto.String("https://evil.example/post"),
+						}}},
+						{HydratedButton: &waE2E.HydratedTemplateButton_CallButton{CallButton: &waE2E.HydratedTemplateButton_HydratedCallButton{
+							DisplayText: proto.String("致電"), PhoneNumber: proto.String("+852 3000 0000"),
+						}}},
+					},
+				},
+			}},
+			wantType: "template",
+			wantBody: "包裹派送失敗\n請更新地址\nHK Post\n更新\nhttps://evil.example/post\n致電\n+852 3000 0000",
+		},
+		{
+			name: "interactive native flow",
+			msg: &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+				Header: &waE2E.InteractiveMessage_Header{Title: proto.String("帳戶凍結")},
+				Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("請即驗證身份")},
+				Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("客戶服務部")},
+				InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+					Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+						{Name: proto.String("cta_url"), ButtonParamsJSON: proto.String(`{"display_text":"驗證","url":"https://evil.example/kyc","merchant_url":"https://evil.example"}`)},
+						{Name: proto.String("quick_reply"), ButtonParamsJSON: proto.String(`{"display_text":"稍後","id":"later-1"}`)},
+					},
+				}},
+				ContextInfo: forwarded,
+			}},
+			wantType: "interactive",
+			wantBody: "帳戶凍結\n請即驗證身份\n客戶服務部\n驗證\nhttps://evil.example/kyc\nhttps://evil.example\n稍後",
+			wantMeta: true,
+		},
+		{
+			name: "poll creation",
+			msg: &waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{
+				Name: proto.String("領取獎金方式 https://evil.example/prize"),
+				Options: []*waE2E.PollCreationMessage_Option{
+					{OptionName: proto.String("轉數快")},
+					{OptionName: proto.String("現金")},
+				},
+			}},
+			wantType: "poll_creation",
+			wantBody: "領取獎金方式 https://evil.example/prize\n轉數快\n現金",
+		},
+		{
+			name: "event",
+			msg: &waE2E.Message{EventMessage: &waE2E.EventMessage{
+				Name:        proto.String("免費講座"),
+				Description: proto.String("保證回報"),
+				JoinLink:    proto.String("https://evil.example/join"),
+			}},
+			wantType: "event",
+			wantBody: "免費講座\n保證回報\nhttps://evil.example/join",
+		},
+		{
+			name: "group invite",
+			msg: &waE2E.Message{GroupInviteMessage: &waE2E.GroupInviteMessage{
+				GroupName: proto.String("股票貼士群"),
+				Caption:   proto.String("老師帶你賺錢"),
+			}},
+			wantType: "groups_v4_invite",
+			wantBody: "股票貼士群\n老師帶你賺錢",
+		},
+		{
+			name: "product",
+			msg: &waE2E.Message{ProductMessage: &waE2E.ProductMessage{
+				Product: &waE2E.ProductMessage_ProductSnapshot{
+					Title:       proto.String("iPhone 半價"),
+					Description: proto.String("先付訂金"),
+					URL:         proto.String("https://evil.example/shop"),
+				},
+				Body: proto.String("今日限定"),
+			}},
+			wantType: "product",
+			wantBody: "iPhone 半價\n先付訂金\nhttps://evil.example/shop\n今日限定",
+		},
+		{
+			name: "button reply",
+			msg: &waE2E.Message{ButtonsResponseMessage: &waE2E.ButtonsResponseMessage{
+				Response: &waE2E.ButtonsResponseMessage_SelectedDisplayText{SelectedDisplayText: "立即領取"},
+			}},
+			wantType: "buttons_response",
+			wantBody: "立即領取",
+		},
+		{
+			name: "list reply",
+			msg: &waE2E.Message{ListResponseMessage: &waE2E.ListResponseMessage{
+				Title:       proto.String("黃金"),
+				Description: proto.String("https://evil.example/gold"),
+			}},
+			wantType: "list_response",
+			wantBody: "黃金\nhttps://evil.example/gold",
+		},
+		{
+			name: "template reply",
+			msg: &waE2E.Message{TemplateButtonReplyMessage: &waE2E.TemplateButtonReplyMessage{
+				SelectedDisplayText: proto.String("更新"),
+			}},
+			wantType: "template_button_reply",
+			wantBody: "更新",
+		},
+		{
+			name: "interactive reply",
+			msg: &waE2E.Message{InteractiveResponseMessage: &waE2E.InteractiveResponseMessage{
+				Body: &waE2E.InteractiveResponseMessage_Body{Text: proto.String("已驗證")},
+			}},
+			wantType: "interactive_response",
+			wantBody: "已驗證",
+		},
+		{
+			name: "edited buttons message",
+			msg: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+				Key:  &waCommon.MessageKey{ID: proto.String("orig-2")},
+				EditedMessage: &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
+					ContentText: proto.String("新連結 https://evil.example/new"),
+				}},
+			}},
+			wantType: "buttons",
+			wantBody: "新連結 https://evil.example/new",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractMessageContent(tc.msg)
+			if got.msgType != tc.wantType || got.body != tc.wantBody {
+				t.Fatalf("extractMessageContent = (%q, %q), want (%q, %q)", got.msgType, got.body, tc.wantType, tc.wantBody)
+			}
+			if tc.wantMeta && (got.quotedID != "quoted-9" || !got.isForwarded) {
+				t.Fatalf("context meta lost: quotedID=%q isForwarded=%v", got.quotedID, got.isForwarded)
+			}
+		})
+	}
+}
+
+func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	sender := types.NewJID("85261114444", types.DefaultUserServer)
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: sender, Sender: sender},
+			ID:            "buttons-1",
+			Timestamp:     time.Now(),
+		},
+		Message: &waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{
+			ContentText: proto.String("你有一筆退稅未領取 https://evil.example/tax"),
+			Buttons: []*waE2E.ButtonsMessage_Button{
+				{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}},
+			},
+		}},
+	})
+
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "message" || !ok {
+			t.Fatalf("expected message event, got %+v", evt)
+		}
+		if data["type"] != "buttons" || data["body"] != "你有一筆退稅未領取 https://evil.example/tax\n立即領取" {
+			t.Fatalf("published type/body = (%v, %q)", data["type"], data["body"])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for message event")
+	}
+	stored, found, err := bridge.store.GetMessage(ctx, "buttons-1")
+	if err != nil || !found || stored.Body != "你有一筆退稅未領取 https://evil.example/tax\n立即領取" {
+		t.Fatalf("stored message = (%+v, %v, %v)", stored, found, err)
+	}
+}
+
 func TestEditEventDistinguishesUncachedPreviousBody(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
