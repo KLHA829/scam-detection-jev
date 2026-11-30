@@ -151,6 +151,10 @@ class _OnnxEncoderAdapter:
         )[0]
 
 
+class IncompatibleMaskRuntimeError(ValueError):
+    """Source checkpoint and selected encoder have incompatible dimensions."""
+
+
 class _OnnxMaskHeadAdapter:
     def __init__(self, arrays, rank: int, eps: float = 1e-5, hidden_size: int | None = None):
         required = (
@@ -183,7 +187,7 @@ class _OnnxMaskHeadAdapter:
         if head_hidden <= 0:
             raise ValueError(f"ONNX head hidden_size must be positive, got {head_hidden}")
         if hidden_size is not None and head_hidden != int(hidden_size):
-            raise ValueError(
+            raise IncompatibleMaskRuntimeError(
                 f"ONNX head hidden_size {head_hidden} does not match encoder hidden_size {int(hidden_size)}"
             )
         if self.key_weight.shape != (self.rank, head_hidden):
@@ -380,11 +384,14 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         and head_meta.get("hidden_size") is not None
         and int(head_meta["hidden_size"]) != meta_hidden
     ):
-        raise ValueError(
+        raise IncompatibleMaskRuntimeError(
             f"ONNX head hidden_size {head_meta['hidden_size']} does not match encoder hidden_size {meta_hidden}"
         )
-    with np.load(head_npz) as loaded:
-        arrays = {name: loaded[name].astype("float32", copy=True) for name in loaded.files}
+    try:
+        with np.load(head_npz, allow_pickle=False) as loaded:
+            arrays = {name: loaded[name].astype("float32", copy=True) for name in loaded.files}
+    except Exception as exc:
+        raise RuntimeError(f"corrupt ONNX head cache {head_npz}: {exc}") from exc
     head = _OnnxMaskHeadAdapter(
         arrays,
         rank,
@@ -421,14 +428,14 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         ):
             session_hidden = int(out_shape[-1])
     if isinstance(meta_hidden, int) and session_hidden is not None and session_hidden != meta_hidden:
-        raise ValueError(
+        raise IncompatibleMaskRuntimeError(
             f"ONNX encoder output width {session_hidden} disagrees with metadata hidden_size {meta_hidden}"
         )
     encoder_hidden = session_hidden if session_hidden is not None else meta_hidden
     if not isinstance(encoder_hidden, int) or encoder_hidden <= 0:
         raise ValueError("ONNX encoder hidden_size is missing or invalid")
     if head.hidden_size != encoder_hidden:
-        raise ValueError(
+        raise IncompatibleMaskRuntimeError(
             f"ONNX head hidden_size {head.hidden_size} does not match encoder hidden_size {encoder_hidden}"
         )
     return {
@@ -550,7 +557,7 @@ def load_runtime() -> None:
         try:
             runtime = _load_onnx_runtime(path, threads)
             selected = "onnx"
-        except ValueError:
+        except IncompatibleMaskRuntimeError:
             raise
         except Exception as exc:
             if backend == "onnx":

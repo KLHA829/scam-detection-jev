@@ -1262,6 +1262,50 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
         finally:
             _restore_serve_globals(saved)
 
+    def test_corrupt_onnx_head_cache_falls_back_to_torch_in_auto_mode(self):
+        try:
+            import numpy  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(root / "m", hidden_size=16, rank=4, seed=21)
+                cache = root / "onnx-cache"
+
+                env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                    "JEVLIKE_BACKEND": "onnx",
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                with patch.dict(os.environ, env):
+                    serve.load_runtime()
+
+                head_npz, _head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.write_bytes(b"corrupt-archive-header")
+
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
+                    with self.assertRaises(RuntimeError):
+                        serve.load_runtime()
+
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="auto")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    self.assertIsNotNone(serve._MASK_HEAD)
+                    self.assertIsInstance(serve.model_mask_spans("電話91234567"), list)
+        finally:
+            _restore_serve_globals(saved)
+
     def test_same_path_encoder_upgrade_invalidates_onnx_cache_and_reexports(self):
         try:
             import importlib.util
@@ -1311,6 +1355,11 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
                     first_meta = json.loads((export_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
                     first_fp = first_meta["encoder_fingerprint"]
                     self.assertTrue(first_fp)
+                    self.assertIsNone(serve._TOKENIZER.tokenizer.token_to_id("新"))
+                    self.assertEqual(
+                        serve._TOKENIZER.tokenizer.encode("新", add_special_tokens=False).tokens,
+                        ["[UNK]"],
+                    )
 
                     # Replace encoder + tokenizer files in-place at the exact same path.
                     enc_v2, _ = _save_tiny_bert_and_checkpoint(
@@ -1329,7 +1378,13 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
                     serve.load_runtime()
                     second_meta = json.loads((export_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
                     self.assertNotEqual(second_meta["encoder_fingerprint"], first_fp)
-                    self.assertTrue(serve._TOKENIZER.has_tokens("新"))
+                    new_token_id = serve._TOKENIZER.tokenizer.token_to_id("新")
+                    self.assertIsNotNone(new_token_id)
+                    self.assertNotEqual(new_token_id, serve._TOKENIZER.tokenizer.token_to_id("[UNK]"))
+                    self.assertEqual(
+                        serve._TOKENIZER.tokenizer.encode("新", add_special_tokens=False).tokens,
+                        ["新"],
+                    )
         finally:
             _restore_serve_globals(saved)
 
