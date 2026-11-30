@@ -990,11 +990,16 @@ type extractedMessage struct {
 
 // unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
 // message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
+// UnwrapRaw makes one pass in a fixed order, so it repeats until no envelope is left.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	if msg == nil {
-		return nil
+	for msg != nil {
+		inner := (&events.Message{RawMessage: msg}).UnwrapRaw().Message
+		if inner == msg {
+			return msg
+		}
+		msg = inner
 	}
-	return (&events.Message{RawMessage: msg}).UnwrapRaw().Message
+	return nil
 }
 
 func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded bool) {

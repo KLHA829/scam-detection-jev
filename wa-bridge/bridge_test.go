@@ -2600,6 +2600,7 @@ func TestExtractMessageContentUnwrapsEveryWrapper(t *testing.T) {
 		{"document with caption", &waE2E.Message{DocumentWithCaptionMessage: futureProof(document)}, "document", caption},
 		{"edited", &waE2E.Message{EditedMessage: futureProof(image)}, "image", caption},
 		{"ephemeral document with caption", &waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})}, "document", caption},
+		{"edited ephemeral document with caption", &waE2E.Message{EditedMessage: futureProof(&waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})})}, "document", caption},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+"/top level", func(t *testing.T) {
