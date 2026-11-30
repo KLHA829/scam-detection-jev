@@ -29,37 +29,96 @@ const UNSET_ENV = [
   'WA_BRIDGE_CURSOR_PATH',
 ];
 
-const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
-for (const key of UNSET_ENV) delete env[key];
+const TARGETING_FLAGS = new Set([
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-only',
+  '--test-shard',
+  '--test-rerun-failures',
+  '--experimental-test-tag-filter',
+  '--watch',
+]);
 
-const cliArgs = process.argv.slice(2);
+const VALUE_FLAGS = new Set([
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-concurrency',
+  '--test-timeout',
+  '--test-random-seed',
+  '--test-global-setup',
+  '--test-isolation',
+  '--experimental-test-isolation',
+  '--test-coverage-branches',
+  '--test-coverage-exclude',
+  '--test-coverage-functions',
+  '--test-coverage-include',
+  '--test-coverage-lines',
+]);
 
-const jsRun = spawnSync(
-  process.execPath,
-  ['--require', './scripts/block-log-test-setup.js', '--test', ...cliArgs],
-  { stdio: 'inherit', env }
-);
-if (jsRun.error) {
-  console.error(`[ERROR] failed to run JS tests: ${jsRun.error.message}`);
-  process.exit(1);
-}
-if (jsRun.status !== 0) {
-  process.exit(jsRun.status === null ? 1 : jsRun.status);
-}
-const targetedRun = cliArgs.some(
-  (arg) => !arg.startsWith('-') && /\.(?:cjs|mjs|js)$/.test(arg)
-);
-if (targetedRun) {
-  process.exit(0);
+/**
+ * Return true when CLI arguments narrow which JS tests execute (positional
+ * file/glob/dir arguments or test-filtering flags), as opposed to runner/reporter
+ * flags like `--test-reporter=tap` that still run the full JS suite.
+ * @param {string[]} cliArgs
+ * @returns {boolean}
+ */
+function isTargetedJsRun(cliArgs) {
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (arg === '--') {
+      return i + 1 < cliArgs.length;
+    }
+    if (!arg.startsWith('-')) {
+      return true;
+    }
+    const eq = arg.indexOf('=');
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (TARGETING_FLAGS.has(flag)) {
+      return true;
+    }
+    if (eq === -1 && VALUE_FLAGS.has(flag) && i + 1 < cliArgs.length) {
+      i += 1;
+    }
+  }
+  return false;
 }
 
-const pyRun = spawnSync(process.execPath, ['scripts/run-py-tests.js'], {
-  stdio: 'inherit',
-  env,
-});
-if (pyRun.error) {
-  console.error(`[ERROR] failed to run Python tests: ${pyRun.error.message}`);
-  process.exit(1);
+function main() {
+  const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
+  for (const key of UNSET_ENV) delete env[key];
+
+  const cliArgs = process.argv.slice(2);
+
+  const jsRun = spawnSync(
+    process.execPath,
+    ['--require', './scripts/block-log-test-setup.js', '--test', ...cliArgs],
+    { stdio: 'inherit', env }
+  );
+  if (jsRun.error) {
+    console.error(`[ERROR] failed to run JS tests: ${jsRun.error.message}`);
+    process.exit(1);
+  }
+  if (jsRun.status !== 0) {
+    process.exit(jsRun.status === null ? 1 : jsRun.status);
+  }
+  if (isTargetedJsRun(cliArgs)) {
+    process.exit(0);
+  }
+
+  const pyRun = spawnSync(process.execPath, ['scripts/run-py-tests.js'], {
+    stdio: 'inherit',
+    env,
+  });
+  if (pyRun.error) {
+    console.error(`[ERROR] failed to run Python tests: ${pyRun.error.message}`);
+    process.exit(1);
+  }
+
+  process.exit(pyRun.status === null ? 1 : pyRun.status);
 }
 
-process.exit(pyRun.status === null ? 1 : pyRun.status);
+if (require.main === module) {
+  main();
+}
+
+module.exports = { isTargetedJsRun };
