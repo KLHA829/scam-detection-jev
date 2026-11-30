@@ -18,7 +18,7 @@ const {
   contextLlmMessageLimit,
   createRecentContext,
 } = require('./lib/context-llm');
-const { blockAndRename, clearUnsavedContactLabel, labelUnsavedContact, unblockContact } = require('./lib/wa-actions');
+const { blockAndRename, clearUnsavedContactLabel, labelUnsavedContact } = require('./lib/wa-actions');
 const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
@@ -28,28 +28,20 @@ const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
-const { applyReviewChoice, applyUnblockChoice } = require('./lib/apply-review-choice');
-const { chatListName, composeActionNotice } = require('./lib/action-notice');
-const {
-  SETUP_INTRO,
-  SETUP_POLL_NAME,
-  SETUP_OPTIONS,
-  UNBLOCK_POLL_NAME,
-  UNBLOCK_OPTIONS,
-  optionLabels,
-} = require('./lib/review-prompt');
-const { serializedId, messageIdOf, routeSelfText, routeVote } = require('./lib/self-chat');
+const { chatListName } = require('./lib/action-notice');
+const { serializedId, routeVote } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const {
-  OPERATOR_HELP_TEXT,
-  parseOperatorCommand,
-  shouldProcessSelfMessageBody,
-  resolveUnblockCommand,
-  formatRecentBlocksList,
-  formatAmbiguousUnblock,
-  formatAmbiguousKeepBlocked,
-  loadRecentBlocksForCommands,
-} = require('./lib/operator-commands');
+  VOIDED_POLL_TEXT,
+  selfWid,
+  sendActionNotice,
+  sendSetupPoll,
+  confirmOperatorMode,
+  confirmReviewChoice,
+  confirmUnblockChoice,
+  handleSelfMessage,
+  isSelfChatId,
+} = require('./lib/operator-handlers');
 const {
   loadMaliciousHosts,
   startMaliciousHostsWatcher,
@@ -61,474 +53,75 @@ const {
 } = require('./lib/llm-review-cooldown');
 const { recoverLegacyPollState } = require('./lib/legacy-poll-state');
 
-const VOIDED_POLL_TEXT = '呢個投票已作廢：對方改咗訊息，唔會封存或封鎖。';
+/**
+ * @typedef {import('./lib/types').WhatsAppTransport & {
+ *   name?: string,
+ *   getSelfWid: () => string|null,
+ *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
+ *   sendText: (to: string, text: string) => Promise<any>,
+ *   sendPoll: (to: string, poll: any) => Promise<any>,
+ *   getChat: (id: string) => Promise<any>,
+ *   getChatContact: (chat: any) => Promise<any>,
+ *   archiveChat: (chat: any) => Promise<any>,
+ *   on: (event: string, handler: (...args: any[]) => any) => any,
+ *   initialize: () => Promise<any>,
+ * }} BotTransport
+ */
 
-function selfWid(transport) {
-  return transport && typeof transport.getSelfWid === 'function'
-    ? transport.getSelfWid()
-    : null;
-}
+/**
+ * @typedef {import('./lib/operator-handlers').ReviewQueue & {
+ *   voidByMessageId: (messageId: string|null, reason: string) => any[],
+ * }} BotReviewQueue
+ */
 
-function llmConfidenceFromResult(result) {
-  const review = result && result.llmReview;
-  if (!review || review.ok !== true) return null;
-  const conf = Number(review.confidence);
-  return Number.isFinite(conf) ? conf : null;
-}
+/**
+ * @typedef {Object} BotDeps
+ * @property {import('./lib/types').MaskClient} [maskClient]
+ * @property {Record<string, any>} [llmReview]
+ * @property {Record<string, any>} [contextLlm]
+ * @property {NodeJS.ProcessEnv} [env]
+ * @property {import('./lib/operator-handlers').ActionPacer} pacer
+ * @property {any} [recentContext]
+ * @property {import('./lib/operator-handlers').OperatorState} operator
+ * @property {BotReviewQueue} reviewQueue
+ * @property {any} [llmCooldownStore]
+ * @property {any} [botContactNames]
+ * @property {any} [userRestoredChats]
+ * @property {boolean} [bypassLlmCooldown]
+ * @property {string|null} [editedFrom]
+ * @property {() => boolean} [isCurrent]
+ */
 
-async function sendUnblockPoll(transport, queue, pacer, row) {
-  const wid = selfWid(transport);
-  if (!wid || !queue || !row || !row.chatId) return null;
-  try {
-    const sent = await transport.sendPoll(wid, {
-      name: UNBLOCK_POLL_NAME,
-      options: optionLabels(UNBLOCK_OPTIONS),
-      allowMultipleAnswers: false,
-    });
-    const pollId = messageIdOf(sent);
-    if (!pollId) return null;
-    queue.add({
-      kind: 'unblock',
-      pollId,
-      chatId: row.chatId,
-      digits: row.digits || row.formattedNumber || null,
-      contactName: row.contactName || (row.decision && row.decision.contactName) || null,
-      blockContactName:
-        row.blockContactName ||
-        row.contactName ||
-        (row.decision && row.decision.contactName) ||
-        null,
-      renamed: row.renamed,
-      savedContact: row.savedContact,
-      listName: row.listName || null,
-      createdAt: new Date().toISOString(),
-      resolved: false,
-    });
-    return pollId;
-  } catch (err) {
-    log.error('unblock poll failed', {
-      chatId: row.chatId,
-      error: err && err.message ? err.message : String(err),
-    });
-    return null;
-  }
-}
+/**
+ * @typedef {Object} WhatsAppMessage
+ * @property {any} [id]
+ * @property {boolean} [fromMe]
+ * @property {string} [type]
+ * @property {string} [from]
+ * @property {string} [author]
+ * @property {string} [body]
+ * @property {string} [notifyName]
+ * @property {boolean} [isForwarded]
+ * @property {() => Promise<any>} getChat
+ * @property {() => Promise<any>} getContact
+ * @property {(wid: string) => Promise<any>} forward
+ */
 
-async function sendActionNotice(transport, result, { maskClient, maskCache, llmReview, listName, pacer, reviewQueue } = {}) {
-  const action = result && result.decision && result.decision.action;
-  if (!result || result.ignored || result.deferred) return;
-  if (action !== 'archive' && action !== 'block') return;
-  const wid = selfWid(transport);
-  if (!wid) {
-    log.warn('self chat unavailable; action notice not sent', { chatId: result.chatId });
-    return;
-  }
-  const blocked = action === 'block' ? Boolean(result.blocked) : false;
-  try {
-    const notice = await composeActionNotice({
-      messages: result.reviewMessages,
-      maskClient,
-      maskCache,
-      llmOptions: llmReview,
-      env: process.env,
-      action,
-      blocked,
-      archived: Boolean(result.archived),
-      listName,
-      digits: result.formattedNumber,
-      decision: result.decision,
-      heuristic: result.heuristic,
-      llmConfidence: llmConfidenceFromResult(result),
-      offerUnblock: blocked,
-    });
-    await pacer.exclusive(async () => {
-      try {
-        await transport.sendText(wid, notice.text);
-      } catch (err) {
-        log.error('action notice failed', {
-          chatId: result.chatId,
-          error: err && err.message ? err.message : String(err),
-        });
-      }
-      if (result.blocked) {
-        await sendUnblockPoll(transport, reviewQueue, pacer, {
-          ...result,
-          listName,
-          digits: result.formattedNumber,
-          contactName: result.decision && result.decision.contactName,
-          renamed: result.renamed,
-          savedContact: result.savedContact,
-        });
-      }
-    });
-  } catch (err) {
-    log.error('action notice failed', {
-      chatId: result.chatId,
-      error: err && err.message ? err.message : String(err),
-    });
-  }
-}
-
-async function sendSetupPoll(transport, operator, { reconfigure = false } = {}) {
-  const wid = selfWid(transport);
-  if (!wid) {
-    log.warn('self chat unavailable; operator setup not sent');
-    return null;
-  }
-  await transport.sendText(
-    wid,
-    reconfigure ? '再揀一次處理方式。未揀之前維持而家嘅模式。' : SETUP_INTRO,
-  );
-  const sent = await transport.sendPoll(wid, {
-    name: SETUP_POLL_NAME,
-    options: optionLabels(SETUP_OPTIONS),
-    allowMultipleAnswers: false,
-  });
-  const id = messageIdOf(sent);
-  if (!id) return null;
-  if (reconfigure) operator.rememberReconfigurePoll(id);
-  else operator.rememberSetupPoll(id);
-  return id;
-}
-
-async function confirmOperatorMode(transport, operator, mode) {
-  const wid = selfWid(transport);
-  if (!wid) return;
-  if (operator.pinned()) {
-    await transport.sendText(wid, '模式由 OPERATOR_MODE 釘死。改環境變數先至可以轉。');
-    return;
-  }
-  operator.choose(mode);
-  await transport.sendText(
-    wid,
-    mode === 'guided'
-      ? '已改為逐條問你。之後每條可疑訊息會轉發嚟呢度。'
-      : '已改為自動封鎖同封存。',
-  );
-}
-
-async function confirmReviewChoice(transport, queue, pacer, choice, pollId, { botContactNames } = {}) {
-  const wid = selfWid(transport);
-  const existing = queue.get(pollId);
-  if (!existing || !wid) return;
-  if (existing.resolved) {
-    await transport.sendText(wid, '已經處理咗。');
-    return;
-  }
-  let record;
-  try {
-    record = queue.consume(pollId);
-  } catch (err) {
-    log.error('review choice save failed', { error: err.message });
-    await pacer.exclusive(() => transport.sendText(wid, '儲存選擇失敗，未執行操作。請稍後再試。'));
-    return;
-  }
-  if (!record) {
-    await transport.sendText(wid, queue.isPendingVoid(pollId) ? VOIDED_POLL_TEXT : '已經處理咗。');
-    return;
-  }
-  const result = await applyReviewChoice(record, choice, {
-    exclusive: (fn) => pacer.exclusive(fn),
-    pause: () => pacer.pause(),
-    getChat: (id) => transport.getChat(id),
-    getContact: async (chat) => {
-      const contact = await transport.getChatContact(chat);
-      return (await loadSenderContact(transport, { senderId: record.chatId, contact, botContactNames })) || contact;
-    },
-    refreshContact: async (chat) =>
-      loadSenderContact(transport, {
-        senderId: record.chatId,
-        contact: await transport.getChatContact(chat),
-        botContactNames,
-      }),
-    botContactNames,
-    archiveChat: async (chat) => {
-      await transport.archiveChat(chat);
-    },
-    blockContact: ({ chat, contact, record: row, contactName, canRenameContact }) =>
-      blockAndRename({
-        client: transport,
-        contact,
-        chat,
-        digits: row.digits,
-        contactName,
-        canRenameContact,
-        pause: () => pacer.pause(),
-        botContactNames,
-        extraIds: [record.chatId],
-      }),
-  });
-  if (!result.ok) {
-    try {
-      queue.release(pollId);
-    } catch (err) {
-      log.error('review choice release failed', { pollId, error: err && err.message ? err.message : String(err) });
-    }
-  }
-  await pacer.exclusive(async () => {
-    await transport.sendText(wid, result.text);
-    if (result.blocked) {
-      await sendUnblockPoll(transport, queue, pacer, {
-        chatId: record.chatId,
-        digits: record.digits,
-        contactName: record.contactName,
-        blockContactName: record.contactName,
-        renamed: result.renamed,
-        savedContact: result.savedContact,
-        listName: record.listName,
-      });
-    }
-  });
-}
-
-async function confirmUnblockChoice(transport, queue, pacer, choice, pollId, { botContactNames } = {}) {
-  const wid = selfWid(transport);
-  const existing = queue.get(pollId);
-  if (!existing || !wid) return;
-  if (existing.resolved) {
-    await transport.sendText(wid, '已經處理咗。');
-    return;
-  }
-  let record;
-  try {
-    record = queue.consume(pollId);
-  } catch (err) {
-    log.error('unblock choice save failed', { error: err.message });
-    await pacer.exclusive(() => transport.sendText(wid, '儲存選擇失敗，未執行操作。請稍後再試。'));
-    return;
-  }
-  if (!record) {
-    await transport.sendText(wid, '已經處理咗。');
-    return;
-  }
-  const resolveContact = async (chat) => {
-    const raw = await transport.getChatContact(chat);
-    return (await loadSenderContact(transport, { senderId: record.chatId, contact: raw, botContactNames })) || raw;
-  };
-  const refreshVerifiedContact = async (chat) =>
-    loadSenderContact(transport, {
-      senderId: record.chatId,
-      contact: await transport.getChatContact(chat),
-      botContactNames,
-    });
-  const result = await applyUnblockChoice(record, choice, {
-    exclusive: (fn) => pacer.exclusive(fn),
-    pause: () => pacer.pause(),
-    getChat: (id) => transport.getChat(id),
-    getContact: resolveContact,
-    unblockContact: ({ chat, contact, digits, blockContactName, renamed, savedContact }) =>
-      unblockContact({
-        client: transport,
-        contact,
-        chat,
-        digits,
-        blockContactName,
-        renamed,
-        savedContact,
-        pause: () => pacer.pause(),
-        refreshContact: refreshVerifiedContact,
-        botContactNames,
-        extraIds: [record.chatId],
-      }),
-  });
-  if (!result.ok) {
-    try {
-      queue.release(pollId);
-    } catch (err) {
-      log.error('unblock choice release failed', { pollId, error: err && err.message ? err.message : String(err) });
-    }
-  }
-  await pacer.exclusive(() => transport.sendText(wid, result.text));
-}
-
-async function handleOperatorCommand(cmd, deps, wid) {
-  const { transport, reviewQueue, pacer, botContactNames } = deps;
-  const unblockDeps = {
-    exclusive: (fn) => pacer.exclusive(fn),
-    pause: () => pacer.pause(),
-    getChat: (id) => transport.getChat(id),
-    getContact: async (chat, row) => {
-      const raw = await transport.getChatContact(chat);
-      return (await loadSenderContact(transport, { senderId: row && row.chatId, contact: raw, botContactNames })) || raw;
-    },
-    unblockContact: ({ chat, contact, record: row, digits, blockContactName, renamed, savedContact }) =>
-      unblockContact({
-        client: transport,
-        contact,
-        chat,
-        digits,
-        blockContactName,
-        renamed,
-        savedContact,
-        pause: () => pacer.pause(),
-        refreshContact: async (c) =>
-          loadSenderContact(transport, {
-            senderId: row && row.chatId,
-            contact: await transport.getChatContact(c),
-            botContactNames,
-          }),
-        botContactNames,
-        extraIds: row && row.chatId ? [row.chatId] : [],
-      }),
-  };
-
-  if (cmd.kind === 'help') {
-    await pacer.exclusive(() => transport.sendText(wid, OPERATOR_HELP_TEXT));
-    return;
-  }
-  if (cmd.kind === 'list_blocks') {
-    const rows = loadRecentBlocksForCommands(process.env, 20);
-    const text = formatRecentBlocksList(rows, { limit: 5 });
-    await pacer.exclusive(() => transport.sendText(wid, text));
-    return;
-  }
-
-  const openUnblock =
-    reviewQueue && typeof reviewQueue.findOpenUnblock === 'function'
-      ? reviewQueue.findOpenUnblock()
-      : [];
-
-  if (cmd.kind === 'keep_blocked') {
-    if (openUnblock.length === 0) {
-      await pacer.exclusive(() => transport.sendText(wid, '而家冇待決定嘅解除封鎖問題。'));
-      return;
-    }
-    if (openUnblock.length > 1) {
-      await pacer.exclusive(() =>
-        transport.sendText(wid, formatAmbiguousKeepBlocked(openUnblock.map((row) => ({ ...row, displayName: row.listName || row.contactName })))),
-      );
-      return;
-    }
-    await confirmUnblockChoice(transport, reviewQueue, pacer, 'keep', openUnblock[0].pollId, {
-      botContactNames,
-    });
-    return;
-  }
-
-  if (cmd.kind === 'unblock') {
-    const target = resolveUnblockCommand(cmd.digits, { openUnblockPolls: openUnblock });
-    if (target.kind === 'not_found') {
-      await pacer.exclusive(() => transport.sendText(wid, '搵唔到符合嘅封鎖紀錄。'));
-      return;
-    }
-    if (target.kind === 'ambiguous') {
-      await pacer.exclusive(() => transport.sendText(wid, formatAmbiguousUnblock(target.candidates)));
-      return;
-    }
-    if (target.kind === 'poll') {
-      await confirmUnblockChoice(transport, reviewQueue, pacer, 'unblock', target.pollId, {
-        botContactNames,
-      });
-      return;
-    }
-    const result = await applyUnblockChoice(target.record, 'unblock', unblockDeps);
-    await pacer.exclusive(() => transport.sendText(wid, result.text));
-    if (result.ok && reviewQueue && typeof reviewQueue.findOpenUnblock === 'function') {
-      for (const poll of reviewQueue.findOpenUnblock()) {
-        if (poll.chatId === target.record.chatId) {
-          reviewQueue.consume(poll.pollId);
-        }
-      }
-    }
-  }
-}
-
-async function isSelfChatId(transport, chatId) {
-  if (!transport || !chatId) return false;
-  return transport.isSelfChatId(chatId);
-}
-
-// Text the owner typed (chat or a media caption); cards, polls and lists carry
-// text extracted for review, which must never be read as an operator command.
-const OPERATOR_TEXT_TYPES = new Set(['chat', 'image', 'video', 'document']);
-
-async function handleSelfMessage(msg, deps) {
-  if (!OPERATOR_TEXT_TYPES.has(msg.type)) return;
-  const body = String(msg.body || '').trim();
-  if (!shouldProcessSelfMessageBody(body, Boolean(msg.hasQuotedMsg))) return;
-  const wid = selfWid(deps.transport);
-  if (!wid) return;
-  let isSelf;
-  try {
-    const chat = await msg.getChat();
-    const chatId = serializedId(chat && chat.id);
-    isSelf = await isSelfChatId(deps.transport, chatId);
-  } catch (err) {
-    log.warn('self chat check failed', { error: err.message });
-    return;
-  }
-  if (!isSelf) return;
-
-  let quotedId = null;
-  if (msg.hasQuotedMsg && typeof msg.getQuotedMessageId === 'function') {
-    try {
-      quotedId = await msg.getQuotedMessageId();
-    } catch (err) {
-      log.warn('quoted message unavailable', { error: err.message });
-    }
-  }
-  const route = routeSelfText({
-    body,
-    quotedId,
-    operator: deps.operator,
-    queue: deps.reviewQueue,
-    selfWid: wid,
-  });
-  if (route.kind === 'reconfigure') {
-    if (deps.operator.pinned()) {
-      await deps.transport.sendText(wid, '模式由 OPERATOR_MODE 釘死。改環境變數先至可以轉。');
-      return;
-    }
-    await sendSetupPoll(deps.transport, deps.operator, { reconfigure: true });
-    return;
-  }
-  if (route.kind === 'setup') {
-    await confirmOperatorMode(deps.transport, deps.operator, route.mode);
-    return;
-  }
-  if (route.kind === 'already') {
-    await deps.transport.sendText(wid, '已經處理咗。');
-    return;
-  }
-  if (route.kind === 'voided') {
-    await deps.transport.sendText(wid, VOIDED_POLL_TEXT);
-    return;
-  }
-  if (route.kind === 'review') {
-    await confirmReviewChoice(
-      deps.transport,
-      deps.reviewQueue,
-      deps.pacer,
-      route.choice,
-      route.pollId,
-      { botContactNames: deps.botContactNames },
-    );
-    return;
-  }
-  if (route.kind === 'unblock') {
-    await confirmUnblockChoice(
-      deps.transport,
-      deps.reviewQueue,
-      deps.pacer,
-      route.choice,
-      route.pollId,
-      { botContactNames: deps.botContactNames },
-    );
-    return;
-  }
-
-  const operatorCmd = parseOperatorCommand(body);
-  if (operatorCmd.kind !== 'ignore') {
-    await handleOperatorCommand(operatorCmd, deps, wid);
-  }
-}
-
+/**
+ * @param {any} msg
+ * @returns {string|null}
+ */
 function incomingMessageId(msg) {
   if (!msg) return null;
   if (typeof msg.id === 'string') return msg.id;
   return msg?.id?._serialized || msg?.id?.id || null;
 }
 
+/**
+ * @param {WhatsAppMessage} msg
+ * @param {{transport: BotTransport, recentContext?: any, editedFrom?: string|null}} deps
+ * @returns {Promise<void>}
+ */
 async function recordOwnMessage(msg, { transport, recentContext, editedFrom = null }) {
   if (!recentContext) return;
   let chat;
@@ -561,6 +154,10 @@ async function recordOwnMessage(msg, { transport, recentContext, editedFrom = nu
 
 // The sender contact is best effort: when it cannot be read, the message is
 // still reviewed and its saved status is unknown, which never auto-acts.
+/**
+ * @param {WhatsAppMessage} msg
+ * @returns {Promise<any>}
+ */
 async function loadMessageContact(msg) {
   try {
     return (await msg.getContact()) || null;
@@ -570,6 +167,11 @@ async function loadMessageContact(msg) {
   }
 }
 
+/**
+ * @param {WhatsAppMessage} msg
+ * @param {BotDeps & {transport: BotTransport}} options
+ * @returns {Promise<any>}
+ */
 async function handleWaMessage(msg, {
   transport,
   pacer,
@@ -752,9 +354,19 @@ async function handleWaMessage(msg, {
   return result;
 }
 
+/**
+ * @param {BotTransport} transport
+ * @param {BotDeps} deps
+ * @returns {void}
+ */
 function attachHandlers(transport, deps) {
   const inFlight = new Map();
   let setupInFlight = false;
+  /**
+   * @param {WhatsAppMessage} msg
+   * @param {{bypassLlmCooldown?: boolean, editedFrom?: string|null}} [options]
+   * @returns {Promise<any>}
+   */
   async function handleCurrent(msg, options) {
     const id = incomingMessageId(msg);
     const revision = {};
@@ -908,6 +520,9 @@ function attachHandlers(transport, deps) {
   });
 }
 
+/**
+ * @returns {Promise<void>}
+ */
 async function main() {
   const maskClient = createMaskClient();
   const llmReview = createLlmReviewConfig();

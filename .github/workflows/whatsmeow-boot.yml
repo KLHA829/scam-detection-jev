@@ -8,6 +8,7 @@ on:
     paths:
       - wa-bridge/**
       - lib/wa-transport/**
+      - lib/operator-handlers.js
       - whatsapp-bot.js
       - stub-jevlike.js
       - package.json
