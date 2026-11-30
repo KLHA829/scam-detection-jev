@@ -2,9 +2,9 @@
 # Install CPU torch FIRST, then this file:
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu
 #   pip install -r requirements.txt
+# For the recommended FP32 ONNX Runtime CPU backend (Linux / Raspberry Pi / Windows / macOS 14+),
+# install requirements-onnx.txt instead (macOS 13 Apple Silicon lacks onnxruntime wheels; use PyTorch).
 # Pin is the jevlike commit used when wiring this worker.
 transformers>=5.24.1
 huggingface_hub>=2.5.0
 git+https://github.com/vinnylarouge/jevlike.git@94f5fd1b0b11d52bbdfdf4e0ee6aa96b568f8452
-onnxruntime>=1.24.0,<2
-onnx>=1.17.0,<2

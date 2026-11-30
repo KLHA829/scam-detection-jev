@@ -68,8 +68,9 @@ def validate_checkpoint(checkpoint: Path):
 
 
 def encoder_dir(cache_dir: Path, encoder_id: str) -> Path:
-    key = hashlib.sha256(encoder_id.encode("utf-8")).hexdigest()[:16]
-    return cache_dir / "encoders" / key
+    from pii_mask_head import encoder_cache_key
+
+    return cache_dir / "encoders" / encoder_cache_key(encoder_id)
 
 
 def head_paths(cache_dir: Path, checkpoint: Path) -> tuple[Path, Path, str]:
@@ -78,14 +79,9 @@ def head_paths(cache_dir: Path, checkpoint: Path) -> tuple[Path, Path, str]:
 
 
 def encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
-    required = [directory / "encoder.onnx", directory / "encoder.onnx.data", directory / "tokenizer.json", directory / "tokenizer_meta.json"]
-    if any(not path.is_file() for path in required):
-        return False
-    try:
-        meta = json.loads((directory / "tokenizer_meta.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    return meta.get("format_version") == FORMAT_VERSION and meta.get("encoder_id") == encoder_id
+    from pii_mask_head import onnx_encoder_cache_valid
+
+    return onnx_encoder_cache_valid(directory, encoder_id)
 
 
 def head_cache_valid(cache_dir: Path, checkpoint: Path) -> bool:
@@ -220,9 +216,14 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
             location="encoder.onnx.data",
         )
         tokenizer.backend_tokenizer.save(str(stage / "tokenizer.json"))
+        from pii_mask_head import encoder_source_identity
+
+        encoder_fingerprint, encoder_is_local = encoder_source_identity(encoder_id)
         meta = {
             "format_version": FORMAT_VERSION,
             "encoder_id": encoder_id,
+            "encoder_fingerprint": encoder_fingerprint,
+            "encoder_is_local": encoder_is_local,
             "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0,
             "padding_side": getattr(tokenizer, "padding_side", "right"),
             "hidden_size": hidden_size,

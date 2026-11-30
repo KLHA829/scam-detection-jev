@@ -112,8 +112,9 @@ def _onnx_deps_available() -> bool:
 
 
 def _encoder_cache_dir(cache_dir: Path, encoder_id: str) -> Path:
-    digest = hashlib.sha256(encoder_id.encode("utf-8")).hexdigest()[:16]
-    return cache_dir / "encoders" / digest
+    from pii_mask_head import encoder_cache_key
+
+    return cache_dir / "encoders" / encoder_cache_key(encoder_id)
 
 
 def _head_cache_paths(cache_dir: Path, checkpoint: Path) -> tuple[Path, Path]:
@@ -130,16 +131,9 @@ def _read_json_file(path: Path) -> dict:
 
 
 def _onnx_encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
-    paths = (
-        directory / "encoder.onnx",
-        directory / "encoder.onnx.data",
-        directory / "tokenizer.json",
-        directory / "tokenizer_meta.json",
-    )
-    if any(not path.is_file() for path in paths):
-        return False
-    meta = _read_json_file(directory / "tokenizer_meta.json")
-    return meta.get("format_version") == 1 and meta.get("encoder_id") == encoder_id
+    from pii_mask_head import onnx_encoder_cache_valid
+
+    return onnx_encoder_cache_valid(directory, encoder_id)
 
 
 class _OnnxEncoderAdapter:
@@ -158,15 +152,54 @@ class _OnnxEncoderAdapter:
 
 
 class _OnnxMaskHeadAdapter:
-    def __init__(self, arrays, rank: int, eps: float = 1e-5):
+    def __init__(self, arrays, rank: int, eps: float = 1e-5, hidden_size: int | None = None):
+        required = (
+            "context_norm_weight",
+            "context_norm_bias",
+            "option_norm_weight",
+            "option_norm_bias",
+            "query_weight",
+            "key_weight",
+        )
+        missing = [name for name in required if name not in arrays]
+        if missing:
+            raise ValueError(f"ONNX head cache is missing arrays: {', '.join(missing)}")
+        self.rank = int(rank)
+        if self.rank <= 0:
+            raise ValueError(f"ONNX head rank must be positive, got {self.rank}")
+        self.eps = float(eps)
         self.context_norm_weight = arrays["context_norm_weight"].astype("float32", copy=False)
         self.context_norm_bias = arrays["context_norm_bias"].astype("float32", copy=False)
         self.option_norm_weight = arrays["option_norm_weight"].astype("float32", copy=False)
         self.option_norm_bias = arrays["option_norm_bias"].astype("float32", copy=False)
         self.query_weight = arrays["query_weight"].astype("float32", copy=False)
         self.key_weight = arrays["key_weight"].astype("float32", copy=False)
-        self.rank = int(rank)
-        self.eps = float(eps)
+
+        if self.query_weight.ndim != 2 or self.query_weight.shape[0] != self.rank:
+            raise ValueError(
+                f"ONNX head query_weight shape {self.query_weight.shape} incompatible with rank {self.rank}"
+            )
+        head_hidden = int(self.query_weight.shape[1])
+        if head_hidden <= 0:
+            raise ValueError(f"ONNX head hidden_size must be positive, got {head_hidden}")
+        if hidden_size is not None and head_hidden != int(hidden_size):
+            raise ValueError(
+                f"ONNX head hidden_size {head_hidden} does not match encoder hidden_size {int(hidden_size)}"
+            )
+        if self.key_weight.shape != (self.rank, head_hidden):
+            raise ValueError(
+                f"ONNX head key_weight shape {self.key_weight.shape} != {(self.rank, head_hidden)}"
+            )
+        for norm_name in (
+            "context_norm_weight",
+            "context_norm_bias",
+            "option_norm_weight",
+            "option_norm_bias",
+        ):
+            arr = getattr(self, norm_name)
+            if arr.shape != (head_hidden,):
+                raise ValueError(f"ONNX head {norm_name} shape {arr.shape} != {(head_hidden,)}")
+        self.hidden_size = head_hidden
 
     def _layer_norm(self, value, weight, bias):
         import numpy as np
@@ -339,9 +372,25 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
             flush=True,
         )
     rank = int(head_meta.get("rank") or config.get("rank") or 32)
+    meta_hidden = tokenizer_meta.get("hidden_size")
+    if meta_hidden is not None and (not isinstance(meta_hidden, int) or isinstance(meta_hidden, bool) or meta_hidden <= 0):
+        raise ValueError(f"invalid ONNX encoder hidden_size metadata: {meta_hidden!r}")
+    if (
+        isinstance(meta_hidden, int)
+        and head_meta.get("hidden_size") is not None
+        and int(head_meta["hidden_size"]) != meta_hidden
+    ):
+        raise ValueError(
+            f"ONNX head hidden_size {head_meta['hidden_size']} does not match encoder hidden_size {meta_hidden}"
+        )
     with np.load(head_npz) as loaded:
         arrays = {name: loaded[name].astype("float32", copy=True) for name in loaded.files}
-    head = _OnnxMaskHeadAdapter(arrays, rank, float(head_meta.get("eps", 1e-5)))
+    head = _OnnxMaskHeadAdapter(
+        arrays,
+        rank,
+        float(head_meta.get("eps", 1e-5)),
+        hidden_size=meta_hidden if isinstance(meta_hidden, int) else None,
+    )
     tokenizer = _FastTokenizerAdapter(
         enc_dir / "tokenizer.json",
         int(tokenizer_meta.get("pad_token_id") or 0),
@@ -360,6 +409,28 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         sess_options=sess_opts,
         providers=["CPUExecutionProvider"],
     )
+    session_outputs = session.get_outputs() if hasattr(session, "get_outputs") else []
+    session_hidden = None
+    if session_outputs:
+        out_shape = getattr(session_outputs[0], "shape", None)
+        if (
+            isinstance(out_shape, (list, tuple))
+            and len(out_shape) >= 1
+            and isinstance(out_shape[-1], int)
+            and not isinstance(out_shape[-1], bool)
+        ):
+            session_hidden = int(out_shape[-1])
+    if isinstance(meta_hidden, int) and session_hidden is not None and session_hidden != meta_hidden:
+        raise ValueError(
+            f"ONNX encoder output width {session_hidden} disagrees with metadata hidden_size {meta_hidden}"
+        )
+    encoder_hidden = session_hidden if session_hidden is not None else meta_hidden
+    if not isinstance(encoder_hidden, int) or encoder_hidden <= 0:
+        raise ValueError("ONNX encoder hidden_size is missing or invalid")
+    if head.hidden_size != encoder_hidden:
+        raise ValueError(
+            f"ONNX head hidden_size {head.hidden_size} does not match encoder hidden_size {encoder_hidden}"
+        )
     return {
         "encoder": _OnnxEncoderAdapter(session),
         "tokenizer": tokenizer,
@@ -479,6 +550,8 @@ def load_runtime() -> None:
         try:
             runtime = _load_onnx_runtime(path, threads)
             selected = "onnx"
+        except ValueError:
+            raise
         except Exception as exc:
             if backend == "onnx":
                 raise

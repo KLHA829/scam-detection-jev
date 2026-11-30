@@ -25,7 +25,7 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
 npm run wa-bridge:build     # build default whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
@@ -61,7 +61,7 @@ source .venv/bin/activate
 
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-onnx.txt
 npm install
 npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
