@@ -114,6 +114,36 @@ const VALUE_FLAGS = new Set([
   '--watch-path',
 ]);
 
+const ENV_FILE_FLAGS = new Set(['--env-file', '--env-file-if-exists']);
+
+/**
+ * Node's `--env-file` would reload variables that UNSET_ENV just cleared,
+ * bypassing test isolation, so these flags are dropped from the forwarded args.
+ * Everything after a `--` terminator is positional and left untouched.
+ * @param {string[]} cliArgs
+ * @returns {{ args: string[], stripped: boolean }}
+ */
+function stripEnvFileArgs(cliArgs) {
+  const args = [];
+  let stripped = false;
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (arg === '--') {
+      args.push(arg, ...cliArgs.slice(i + 1));
+      break;
+    }
+    const eq = arg.indexOf('=');
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (ENV_FILE_FLAGS.has(flag)) {
+      stripped = true;
+      if (eq === -1) i += 1;
+      continue;
+    }
+    args.push(arg);
+  }
+  return { args, stripped };
+}
+
 /**
  * Return true when CLI arguments narrow which JS tests execute (positional
  * file/glob/dir arguments or test-filtering flags), as opposed to runner/reporter
@@ -146,7 +176,10 @@ function main() {
   const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
   for (const key of UNSET_ENV) delete env[key];
 
-  const cliArgs = process.argv.slice(2);
+  const { args: cliArgs, stripped: envFileStripped } = stripEnvFileArgs(process.argv.slice(2));
+  if (envFileStripped) {
+    console.error('[INFO] ignoring --env-file/--env-file-if-exists: test env isolation clears those variables');
+  }
 
   const jsRun = spawnSync(
     process.execPath,
@@ -180,4 +213,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { isTargetedJsRun };
+module.exports = { isTargetedJsRun, stripEnvFileArgs };

@@ -38,3 +38,13 @@ it('treats positional paths, globs, dirs, and test-filtering flags as targeted J
   assert.equal(isTargetedJsRun(['--test-shard=1/2']), true);
   assert.equal(isTargetedJsRun(['--watch']), true);
 });
+
+it('strips env-file flags that would bypass UNSET_ENV isolation', () => {
+  const { stripEnvFileArgs } = require('./run-tests');
+  assert.deepEqual(stripEnvFileArgs(['--test-reporter=tap']), { args: ['--test-reporter=tap'], stripped: false });
+  assert.deepEqual(stripEnvFileArgs(['--env-file=.env', 'lib/x.test.js']), { args: ['lib/x.test.js'], stripped: true });
+  assert.deepEqual(stripEnvFileArgs(['--env-file', '.env', 'lib/x.test.js']), { args: ['lib/x.test.js'], stripped: true });
+  assert.deepEqual(stripEnvFileArgs(['--env-file-if-exists=.env.local']), { args: [], stripped: true });
+  assert.deepEqual(stripEnvFileArgs(['--', '--env-file', 'x']), { args: ['--', '--env-file', 'x'], stripped: false });
+  assert.deepEqual(stripEnvFileArgs(['lib/x.test.js', '--', '--env-file=y']), { args: ['lib/x.test.js', '--', '--env-file=y'], stripped: false });
+});
