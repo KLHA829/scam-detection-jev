@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
+    NODE_OPTIONS=--max-old-space-size=256 \
     WA_TRANSPORT=whatsmeow \
     WA_BRIDGE_AUTO_START=1 \
     WA_BRIDGE_BIN=/app/wa-bridge/wa-bridge \

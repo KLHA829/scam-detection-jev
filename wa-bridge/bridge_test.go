@@ -3863,3 +3863,48 @@ INSERT INTO bridge_archive_state_old (chat_jid, archived, updated_at) VALUES ('8
 		}
 	}
 }
+
+func TestEventHubHistoryBackingStoreBoundedAndCleared(t *testing.T) {
+	hub := NewEventHub()
+	for i := 0; i < maxReplayEvents+50; i++ {
+		hub.Publish(BridgeEvent{Type: "test", Data: "chat@c.us"})
+	}
+	if got := len(hub.history); got != maxReplayEvents {
+		t.Fatalf("history length = %d, want %d", got, maxReplayEvents)
+	}
+	if got := cap(hub.history); got > maxReplayEvents*2 {
+		t.Fatalf("history capacity = %d, want bounded near %d", got, maxReplayEvents)
+	}
+	backing := hub.history[:cap(hub.history)]
+	for i := maxReplayEvents; i < len(backing); i++ {
+		if backing[i].Type != "" || backing[i].Data != nil {
+			t.Fatalf("evicted backing slot %d was not cleared: %#v", i, backing[i])
+		}
+	}
+}
+
+func TestParseMemoryLimit(t *testing.T) {
+	valid := map[string]int64{
+		"64MiB":   64 * 1024 * 1024,
+		"128MB":   128 * 1000 * 1000,
+		"1048576": 1048576,
+		"1GiB":    1024 * 1024 * 1024,
+	}
+	for raw, want := range valid {
+		got, enabled, err := parseMemoryLimit(raw)
+		if err != nil || !enabled || got != want {
+			t.Fatalf("parseMemoryLimit(%q) = (%d, %v, %v), want (%d, true, nil)", raw, got, enabled, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "off", "none"} {
+		got, enabled, err := parseMemoryLimit(raw)
+		if err != nil || enabled || got != 0 {
+			t.Fatalf("parseMemoryLimit(%q) = (%d, %v, %v), want disabled", raw, got, enabled, err)
+		}
+	}
+	for _, raw := range []string{"-5MiB", "abc", "MiB", "0MiB"} {
+		if got, enabled, err := parseMemoryLimit(raw); err == nil || enabled || got != 0 {
+			t.Fatalf("parseMemoryLimit(%q) = (%d, %v, %v), want error", raw, got, enabled, err)
+		}
+	}
+}

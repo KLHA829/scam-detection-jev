@@ -780,6 +780,702 @@ class UnloadedWorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+class OnnxRuntimeSettingsTests(unittest.TestCase):
+    def test_resolve_backend_defaults_and_validation(self):
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": ""}):
+            self.assertEqual(serve.resolve_backend(), "auto")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": " ONNX "}):
+            self.assertEqual(serve.resolve_backend(), "onnx")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": "torch"}):
+            self.assertEqual(serve.resolve_backend(), "torch")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": "bogus"}):
+            with self.assertRaises(ValueError):
+                serve.resolve_backend()
+
+    def test_resolve_threads_and_cache_dir_defaults(self):
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "", "JEVLIKE_ONNX_CACHE_DIR": ""}):
+            self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+            self.assertEqual(
+                serve.resolve_onnx_cache_dir(),
+                Path.home() / ".cache" / "scam-detection-jev" / "onnx",
+            )
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "7", "JEVLIKE_ONNX_CACHE_DIR": " /tmp/onnx-cache "}):
+            self.assertEqual(serve.resolve_threads(), 7)
+            self.assertEqual(serve.resolve_onnx_cache_dir(), Path("/tmp/onnx-cache"))
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "0"}):
+            self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+
+
+class OnnxMaskHeadParityTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_numpy_logits_match_torch_mask_option_logits(self):
+        import numpy as np
+        import torch
+        from pii_mask_head import mask_option_logits
+
+        rng = np.random.default_rng(17)
+        hidden = 8
+        rank = 4
+        torch.manual_seed(17)
+
+        class Head(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.context_norm = torch.nn.LayerNorm(hidden)
+                self.option_norm = torch.nn.LayerNorm(hidden)
+                self.query = torch.nn.Linear(hidden, rank, bias=False)
+                self.key = torch.nn.Linear(hidden, rank, bias=False)
+                self.rank = rank
+
+        head = Head()
+        with torch.no_grad():
+            for parameter in head.parameters():
+                parameter.copy_(torch.randn_like(parameter) * 0.2)
+        arrays = {
+            "context_norm_weight": head.context_norm.weight.detach().numpy(),
+            "context_norm_bias": head.context_norm.bias.detach().numpy(),
+            "option_norm_weight": head.option_norm.weight.detach().numpy(),
+            "option_norm_bias": head.option_norm.bias.detach().numpy(),
+            "query_weight": head.query.weight.detach().numpy(),
+            "key_weight": head.key.weight.detach().numpy(),
+        }
+        adapter = serve._OnnxMaskHeadAdapter(arrays, rank)
+        context_np = rng.normal(size=(2, 5, hidden)).astype("float32")
+        options_np = rng.normal(size=(2, hidden)).astype("float32")
+        expected = mask_option_logits(
+            head,
+            torch.from_numpy(context_np),
+            torch.from_numpy(options_np),
+        ).detach().numpy()
+        actual = adapter.mask_option_logits_np(context_np, options_np)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertLess(float(np.max(np.abs(actual - expected))), 1e-5)
+        sigmoid = adapter.sigmoid(np.array([-100.0, -1.0, 0.0, 1.0, 100.0], dtype=np.float32))
+        self.assertTrue(np.all(np.isfinite(sigmoid)))
+        self.assertAlmostEqual(float(sigmoid[2]), 0.5, places=6)
+
+
+class _MockFastTokenizer(serve._FastTokenizerAdapter):
+    def __init__(self):
+        self.pad_token_id = 0
+        self.padding_side = "right"
+        self.option_calls = 0
+        self.window_shapes = []
+
+    def _rows_for_text(self, text, limit, stride):
+        chars = [(ord(ch) % 97 + 1, (i, i + 1)) for i, ch in enumerate(text) if not ch.isspace()]
+        size = limit - 2
+        if len(chars) <= size:
+            starts = [0]
+        else:
+            step = max(1, size - stride)
+            starts = list(range(0, len(chars) - size + 1, step))
+            final = len(chars) - size
+            if starts[-1] != final:
+                starts.append(final)
+        rows = []
+        for start in starts:
+            row = [(3, (0, 0))] + chars[start : start + size] + [(3, (0, 0))]
+            rows.append(
+                SimpleNamespace(
+                    ids=[token for token, _ in row],
+                    attention_mask=[1] * len(row),
+                    offsets=[span for _, span in row],
+                    overflowing=[],
+                )
+            )
+        return rows
+
+    def encode_windows(self, text, limit, stride):
+        self.window_shapes.append((len(text), limit, stride))
+        return self._rows_for_text(text, limit, stride)
+
+    def encode_options(self, options, max_length=16):
+        import numpy as np
+
+        self.option_calls += 1
+        rows = [[3] + [(ord(ch) % 97 + 1) for ch in text[: max_length - 2]] + [3] for text in options]
+        width = max(map(len, rows))
+        ids = np.full((len(rows), width), self.pad_token_id, dtype=np.int64)
+        mask = np.zeros((len(rows), width), dtype=np.int64)
+        for row, values in enumerate(rows):
+            ids[row, : len(values)] = values
+            mask[row, : len(values)] = 1
+        return ids, mask
+
+    def has_tokens(self, text):
+        return any(not ch.isspace() for ch in text)
+
+
+class OnnxBatchPathTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def _runtime(self):
+        import numpy as np
+
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+                self.seen_inputs = []
+
+            def run(self, outputs, inputs):
+                ids = inputs["input_ids"]
+                mask = inputs["attention_mask"]
+                self.calls.append((outputs, ids.shape, mask.shape))
+                self.seen_inputs.append((ids.copy(), mask.copy()))
+                hidden = ids.astype(np.float32)[..., None] + np.arange(8, dtype=np.float32)
+                return [hidden]
+
+        rng = np.random.default_rng(23)
+        arrays = {
+            "context_norm_weight": np.ones(8, dtype=np.float32),
+            "context_norm_bias": np.zeros(8, dtype=np.float32),
+            "option_norm_weight": np.ones(8, dtype=np.float32),
+            "option_norm_bias": np.zeros(8, dtype=np.float32),
+            "query_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
+            "key_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
+        }
+        session = FakeSession()
+        tokenizer = _MockFastTokenizer()
+        return {
+            "_ENCODER": serve._OnnxEncoderAdapter(session),
+            "_TOKENIZER": tokenizer,
+            "_DEVICE": "cpu",
+            "_MASK_HEAD": serve._OnnxMaskHeadAdapter(arrays, 4),
+            "_MASK_CFG": {"context_tokens": 96},
+            "_MASK_THRESHOLD": 0.5,
+            "_MASK_OPTION_CACHE": None,
+            "session": session,
+        }
+
+    def test_onnx_batch_matches_individual_and_never_imports_torch(self):
+        import builtins
+
+        runtime = self._runtime()
+        rows = [
+            "電話91234567",
+            "",
+            "😀 驗證碼123456",
+            "ab",
+            "\ud800郵件abc@example.com",
+            "你" * 110 + "電話91234567",
+        ]
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            with patch.object(builtins, "__import__", side_effect=no_torch_import):
+                batched = serve.mask_payload(rows)["messages"]
+                individual = [{"spans": serve.model_mask_spans(row)} for row in rows]
+                surrogate_free = serve.model_mask_spans("\ufffd郵件abc@example.com")
+                again = serve.mask_payload(rows)["messages"]
+        self.assertEqual(batched, individual)
+        self.assertEqual(again, batched)
+        self.assertEqual(batched[1]["spans"], [])
+        self.assertEqual(batched[4]["spans"], surrogate_free)
+        self.assertTrue(any(row["spans"] for row in batched))
+        self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
+        for ids, mask in runtime["session"].seen_inputs[1:]:
+            self.assertTrue((ids[mask == 0] == 0).all())
+            self.assertTrue((mask[ids != 0] == 1).all())
+
+    def test_onnx_option_cache_invalidates_on_option_change(self):
+        runtime = self._runtime()
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            serve.model_mask_spans("電話91234567")
+            serve.model_mask_spans("普通訊息")
+            self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
+            serve._MASK_CFG = {"context_tokens": 96, "mask_option": "custom mask"}
+            serve.model_mask_spans("普通訊息")
+            self.assertEqual(runtime["_TOKENIZER"].option_calls, 2)
+
+    def test_onnx_truncation_fails_before_encoder_call(self):
+        runtime = self._runtime()
+
+        class TruncatingTokenizer(_MockFastTokenizer):
+            def encode_windows(self, text, limit, stride):
+                rows = super().encode_windows(text[:2], limit, stride)
+                return rows
+
+        runtime["_TOKENIZER"] = TruncatingTokenizer()
+        before = len(runtime["session"].calls)
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            with self.assertRaises(serve.MaskTruncated):
+                serve.mask_payload(["ok", "x" * 100])
+        self.assertEqual(len(runtime["session"].calls), before)
+
+
+class ExportPiiMaskOnnxTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_head_extraction_and_cache_key_determinism(self):
+        import hashlib
+        import importlib.util
+
+        import numpy as np
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_under_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "tiny.pt"
+            state = {
+                "head.context_norm.weight": torch.ones(8),
+                "head.context_norm.bias": torch.zeros(8),
+                "head.option_norm.weight": torch.ones(8),
+                "head.option_norm.bias": torch.zeros(8),
+                "head.query.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 100,
+                "head.key.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 200,
+                "head.value.weight": torch.ones(4, 8),
+                "encoder.weight": torch.ones(1),
+            }
+            config = {"task": "pii_mask", "rank": 4, "hf_model": "tiny/encoder", "mask_threshold": 0.6}
+            torch.save({"config": config, "state_dict": state}, checkpoint)
+            _payload, loaded_config, head_state = exporter.validate_checkpoint(checkpoint)
+            cache = root / "cache"
+            npz_path, json_path, exported = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            self.assertTrue(exported)
+            digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()[:16]
+            self.assertEqual(npz_path, cache / "heads" / f"{digest}.npz")
+            self.assertEqual(json_path, cache / "heads" / f"{digest}.json")
+            self.assertTrue(npz_path.is_file())
+            self.assertTrue(json_path.is_file())
+            with np.load(npz_path) as arrays:
+                self.assertNotIn("value_weight", arrays.files)
+                self.assertTrue(np.array_equal(arrays["query_weight"], state["head.query.weight"].numpy()))
+                self.assertEqual(arrays["query_weight"].dtype, np.dtype("float32"))
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["format_version"], 1)
+            self.assertEqual(meta["rank"], 4)
+            self.assertEqual(meta["hidden_size"], 8)
+            self.assertEqual(meta["config"], config)
+
+            _npz2, _json2, exported2 = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            self.assertFalse(exported2)
+            _npz3, _json3, exported3 = exporter.export_head(cache, checkpoint, loaded_config, head_state, force=True)
+            self.assertTrue(exported3)
+
+            same_bytes = root / "same-bytes.pt"
+            same_bytes.write_bytes(checkpoint.read_bytes())
+            self.assertEqual(exporter.head_paths(cache, same_bytes)[:2], exporter.head_paths(cache, checkpoint)[:2])
+            changed = root / "changed.pt"
+            changed.write_bytes(checkpoint.read_bytes() + b"x")
+            self.assertNotEqual(exporter.head_paths(cache, changed)[0], npz_path)
+
+
+def _save_tiny_bert_and_checkpoint(
+    root: Path,
+    *,
+    hidden_size: int = 16,
+    rank: int = 4,
+    context_tokens: int = 12,
+    mask_threshold: float = 0.5,
+    seed: int = 7,
+    extra_tokens: list[str] | None = None,
+):
+    import torch
+    from jevlike.model import AttentionHead
+    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
+    from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
+
+    torch.manual_seed(seed)
+    enc_dir = root / "encoder"
+    enc_dir.mkdir(parents=True, exist_ok=True)
+
+    chars = list("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ@._+-電話普通訊息驗證碼😀")
+    vocab = {"[UNK]": 0, "[PAD]": 1, "[CLS]": 2, "[SEP]": 3}
+    for tok in [*chars, *(extra_tokens or [])]:
+        if tok not in vocab:
+            vocab[tok] = len(vocab)
+
+    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    tok.normalizer = normalizers.Sequence([])
+    tok.pre_tokenizer = pre_tokenizers.Split("", behavior="isolated")
+    tok.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]",
+        special_tokens=[("[CLS]", vocab["[CLS]"]), ("[SEP]", vocab["[SEP]"])],
+    )
+    fast_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="[UNK]",
+        pad_token="[PAD]",
+        cls_token="[CLS]",
+        sep_token="[SEP]",
+    )
+    fast_tok.save_pretrained(str(enc_dir))
+
+    cfg = BertConfig(
+        vocab_size=len(vocab),
+        hidden_size=hidden_size,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=hidden_size * 2,
+        max_position_embeddings=64,
+        type_vocab_size=2,
+        pad_token_id=vocab["[PAD]"],
+    )
+    model = BertModel(cfg).eval()
+    model.save_pretrained(str(enc_dir))
+
+    head = AttentionHead(hidden_size, rank)
+    with torch.no_grad():
+        for name, param in head.named_parameters():
+            if "bias" in name:
+                param.fill_(0.0)
+            else:
+                param.copy_(torch.randn_like(param) * 0.4)
+    state = {f"head.{k}": v.detach().cpu() for k, v in head.state_dict().items()}
+    ckpt = root / f"head-{hidden_size}.pt"
+    torch.save(
+        {
+            "config": {
+                "task": "pii_mask",
+                "rank": rank,
+                "hf_model": str(enc_dir),
+                "context_tokens": context_tokens,
+                "mask_threshold": mask_threshold,
+            },
+            "state_dict": state,
+        },
+        ckpt,
+    )
+    return enc_dir, ckpt
+
+
+def _save_serve_globals():
+    return {
+        "encoder": serve._ENCODER,
+        "tokenizer": serve._TOKENIZER,
+        "encoder_id": serve._ENCODER_ID,
+        "device": serve._DEVICE,
+        "head": serve._MASK_HEAD,
+        "threshold": serve._MASK_THRESHOLD,
+        "cfg": serve._MASK_CFG,
+        "path": serve._MASK_PATH,
+        "cache": serve._MASK_OPTION_CACHE,
+        "backend": serve._BACKEND,
+    }
+
+
+def _restore_serve_globals(saved):
+    serve._ENCODER = saved["encoder"]
+    serve._TOKENIZER = saved["tokenizer"]
+    serve._ENCODER_ID = saved["encoder_id"]
+    serve._DEVICE = saved["device"]
+    serve._MASK_HEAD = saved["head"]
+    serve._MASK_THRESHOLD = saved["threshold"]
+    serve._MASK_CFG = saved["cfg"]
+    serve._MASK_PATH = saved["path"]
+    serve._MASK_OPTION_CACHE = saved["cache"]
+    serve._BACKEND = saved["backend"]
+
+
+class OnnxValidationAndCacheTests(unittest.TestCase):
+    def test_head_adapter_rejects_missing_or_mismatched_shapes(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+        valid = {
+            "context_norm_weight": np.ones(8, dtype=np.float32),
+            "context_norm_bias": np.zeros(8, dtype=np.float32),
+            "option_norm_weight": np.ones(8, dtype=np.float32),
+            "option_norm_bias": np.zeros(8, dtype=np.float32),
+            "query_weight": np.ones((4, 8), dtype=np.float32),
+            "key_weight": np.ones((4, 8), dtype=np.float32),
+        }
+        with self.assertRaises(ValueError):
+            serve._OnnxMaskHeadAdapter({k: v for k, v in valid.items() if k != "key_weight"}, 4, hidden_size=8)
+        with self.assertRaises(ValueError):
+            serve._OnnxMaskHeadAdapter(valid, 4, hidden_size=16)
+        bad_norm = dict(valid, option_norm_bias=np.zeros(4, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            serve._OnnxMaskHeadAdapter(bad_norm, 4, hidden_size=8)
+        bad_key = dict(valid, key_weight=np.ones((3, 8), dtype=np.float32))
+        with self.assertRaises(ValueError):
+            serve._OnnxMaskHeadAdapter(bad_key, 4, hidden_size=8)
+
+    def test_mismatched_encoder_width_fails_on_onnx_and_auto_without_becoming_ready(self):
+        try:
+            import numpy  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _enc16, ckpt16 = _save_tiny_bert_and_checkpoint(root / "w16", hidden_size=16, rank=4, seed=11)
+                enc32, _ckpt32 = _save_tiny_bert_and_checkpoint(root / "w32", hidden_size=32, rank=4, seed=12)
+                cache = root / "onnx-cache"
+
+                for backend in ("onnx", "auto"):
+                    serve._ENCODER = None
+                    serve._MASK_HEAD = None
+                    serve._BACKEND = None
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt16),
+                            "JEVLIKE_ENCODER": str(enc32),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": backend,
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ):
+                        with self.assertRaises(ValueError):
+                            serve.load_runtime()
+                    self.assertIsNone(serve._ENCODER)
+                    self.assertIsNone(serve._MASK_HEAD)
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_corrupt_onnx_head_cache_falls_back_to_torch_in_auto_mode(self):
+        try:
+            import numpy as np  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(root / "m", hidden_size=16, rank=4, seed=21)
+                cache = root / "onnx-cache"
+
+                env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                    "JEVLIKE_BACKEND": "onnx",
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                with patch.dict(os.environ, env):
+                    serve.load_runtime()
+
+                head_npz, _head_json = serve._head_cache_paths(cache, ckpt)
+                with np.load(head_npz, allow_pickle=False) as loaded:
+                    incomplete = {name: loaded[name] for name in loaded.files if name != "key_weight"}
+
+                # Case 1: readable archive missing a required head array (raises ValueError).
+                np.savez(head_npz, **incomplete)
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
+                    with self.assertRaises(ValueError):
+                        serve.load_runtime()
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="auto")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    self.assertIsNotNone(serve._MASK_HEAD)
+                    self.assertIsInstance(serve.model_mask_spans("電話91234567"), list)
+
+                # Case 2: unreadable archive bytes (wrapped as RuntimeError).
+                head_npz.write_bytes(b"corrupt-archive-header")
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
+                    with self.assertRaises(RuntimeError):
+                        serve.load_runtime()
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="auto")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    self.assertIsNotNone(serve._MASK_HEAD)
+                    self.assertIsInstance(serve.model_mask_spans("電話91234567"), list)
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_same_path_encoder_upgrade_invalidates_onnx_cache_and_reexports(self):
+        try:
+            import importlib.util
+            import numpy  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_upgrade_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(root / "v1", hidden_size=16, rank=4, seed=31)
+                # Copy into a stable mutable path to simulate in-place encoder replacement.
+                import shutil
+
+                mutable_enc = root / "mutable-encoder"
+                shutil.copytree(enc_dir, mutable_enc)
+                cache = root / "onnx-cache"
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_MASK_CKPT": str(ckpt),
+                        "JEVLIKE_ENCODER": str(mutable_enc),
+                        "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                        "JEVLIKE_BACKEND": "onnx",
+                        "JEVLIKE_DEVICE": "cpu",
+                    },
+                ):
+                    serve.load_runtime()
+                    export_dir = serve._encoder_cache_dir(cache, str(mutable_enc))
+                    self.assertTrue(serve._onnx_encoder_cache_valid(export_dir, str(mutable_enc)))
+                    self.assertTrue(exporter.encoder_cache_valid(export_dir, str(mutable_enc)))
+                    first_meta = json.loads((export_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
+                    first_fp = first_meta["encoder_fingerprint"]
+                    self.assertTrue(first_fp)
+                    self.assertIsNone(serve._TOKENIZER.tokenizer.token_to_id("新"))
+                    self.assertEqual(
+                        serve._TOKENIZER.tokenizer.encode("新", add_special_tokens=False).tokens,
+                        ["[UNK]"],
+                    )
+
+                    # Replace encoder + tokenizer files in-place at the exact same path.
+                    enc_v2, _ = _save_tiny_bert_and_checkpoint(
+                        root / "v2",
+                        hidden_size=16,
+                        rank=4,
+                        seed=99,
+                        extra_tokens=["新"],
+                    )
+                    shutil.rmtree(mutable_enc)
+                    shutil.copytree(enc_v2, mutable_enc)
+
+                    self.assertFalse(serve._onnx_encoder_cache_valid(export_dir, str(mutable_enc)))
+                    self.assertFalse(exporter.encoder_cache_valid(export_dir, str(mutable_enc)))
+
+                    serve.load_runtime()
+                    second_meta = json.loads((export_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
+                    self.assertNotEqual(second_meta["encoder_fingerprint"], first_fp)
+                    new_token_id = serve._TOKENIZER.tokenizer.token_to_id("新")
+                    self.assertIsNotNone(new_token_id)
+                    self.assertNotEqual(new_token_id, serve._TOKENIZER.tokenizer.token_to_id("[UNK]"))
+                    self.assertEqual(
+                        serve._TOKENIZER.tokenizer.encode("新", add_special_tokens=False).tokens,
+                        ["新"],
+                    )
+        finally:
+            _restore_serve_globals(saved)
+
+
+class OnnxEndToEndParityTests(unittest.TestCase):
+    def test_exported_onnx_runtime_matches_torch_spans_across_mixed_and_windowed_batches(self):
+        try:
+            import numpy  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(
+                    root / "model",
+                    hidden_size=16,
+                    rank=4,
+                    context_tokens=12,
+                    mask_threshold=0.45,
+                    seed=17,
+                )
+                cache = root / "onnx-cache"
+                rows = [
+                    "電話91234567",
+                    "",
+                    "😀 驗證碼123456",
+                    "ab",
+                    "\ud800abc@example.com",
+                    "普通訊息" * 5 + "電話91234567",
+                ]
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_MASK_CKPT": str(ckpt),
+                        "JEVLIKE_ENCODER": str(enc_dir),
+                        "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                        "JEVLIKE_BACKEND": "torch",
+                        "JEVLIKE_DEVICE": "cpu",
+                    },
+                ):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    torch_spans = serve.model_mask_spans_batch(rows)
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_MASK_CKPT": str(ckpt),
+                        "JEVLIKE_ENCODER": str(enc_dir),
+                        "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                        "JEVLIKE_BACKEND": "onnx",
+                        "JEVLIKE_DEVICE": "cpu",
+                    },
+                ):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "onnx")
+                    self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+                    self.assertIsInstance(serve._TOKENIZER, serve._FastTokenizerAdapter)
+                    self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+                    onnx_spans = serve.model_mask_spans_batch(rows)
+                    onnx_single = [serve.model_mask_spans(row) for row in rows]
+
+                self.assertEqual(onnx_spans, torch_spans)
+                self.assertEqual(onnx_single, torch_spans)
+                self.assertEqual(onnx_spans[1], [])
+                self.assertTrue(any(onnx_spans))
+        finally:
+            _restore_serve_globals(saved)
+
 
 def _install_jevlike_stub():
     import sys
@@ -787,6 +1483,11 @@ def _install_jevlike_stub():
 
     if "jevlike" in sys.modules and hasattr(sys.modules["jevlike"], "model"):
         return
+    try:
+        import jevlike.model  # noqa: F401
+        return
+    except ImportError:
+        pass
     jevlike = types.ModuleType("jevlike")
     model = types.ModuleType("jevlike.model")
 
@@ -1060,6 +1761,7 @@ class MaskHeadLoadTests(unittest.TestCase):
             "path": serve._MASK_PATH,
             "threshold": serve._MASK_THRESHOLD,
             "cache": serve._MASK_OPTION_CACHE,
+            "backend": serve._BACKEND,
             "transformers": sys.modules.get("transformers"),
         }
 
@@ -1106,13 +1808,14 @@ class MaskHeadLoadTests(unittest.TestCase):
         transformers_stub.AutoModel = StubAutoModel
         transformers_stub.AutoTokenizer = StubAutoTokenizer
 
+        saved_attention_head = sys.modules["jevlike.model"].AttentionHead
         sys.modules["jevlike.model"].AttentionHead = Head
         sys.modules["transformers"] = transformers_stub
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 wrong = Path(tmp) / "wrong.pt"
                 torch.save({"config": {"task": "scam"}, "state_dict": {}}, wrong)
-                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(wrong)}):
+                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(wrong), "JEVLIKE_BACKEND": "torch"}):
                     with self.assertRaises(ValueError):
                         serve.load_runtime()
                 self.assertEqual(calls, [])
@@ -1130,7 +1833,7 @@ class MaskHeadLoadTests(unittest.TestCase):
                     },
                     good,
                 )
-                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(good)}):
+                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(good), "JEVLIKE_BACKEND": "torch"}):
                     serve.load_runtime()
                 self.assertEqual(serve._MASK_THRESHOLD, 0.42)
                 self.assertEqual(serve._MASK_HEAD.state, {"query.weight": 1})
@@ -1139,6 +1842,7 @@ class MaskHeadLoadTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     serve.mask_payload(["ok", 1])
         finally:
+            sys.modules["jevlike.model"].AttentionHead = saved_attention_head
             if saved["transformers"] is None:
                 sys.modules.pop("transformers", None)
             else:
@@ -1152,6 +1856,7 @@ class MaskHeadLoadTests(unittest.TestCase):
             serve._MASK_PATH = saved["path"]
             serve._MASK_THRESHOLD = saved["threshold"]
             serve._MASK_OPTION_CACHE = saved["cache"]
+            serve._BACKEND = saved["backend"]
 
     def test_main_stops_before_listen_when_the_checkpoint_is_not_a_head(self):
         torch = self.torch

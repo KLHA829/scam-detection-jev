@@ -1,0 +1,6 @@
+# Optional FP32 ONNX Runtime CPU backend (recommended on Linux / Raspberry Pi / Windows / macOS 14+):
+# Reduces worker RAM without accuracy loss. Apple Silicon macOS 13 lacks compatible onnxruntime
+# wheels; use requirements.txt with JEVLIKE_BACKEND=torch on macOS 13.
+-r requirements.txt
+onnxruntime>=1.24.0,<2
+onnx>=1.17.0,<2

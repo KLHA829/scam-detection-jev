@@ -25,7 +25,7 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
 npm run wa-bridge:build     # build default whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
@@ -61,7 +61,7 @@ source .venv/bin/activate
 
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-onnx.txt
 npm install
 npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
@@ -132,6 +132,9 @@ relative to the working directory; worker checkpoint defaults are repo-relative.
 | `JEVLIKE_DEVICE` | `cpu` | Worker device. Only exactly `cuda` checks CUDA availability and falls back to CPU when unavailable; `cuda:0` and other device strings bypass that check. |
 | `JEVLIKE_ENCODER`, `JEVLIKE_HF_MODEL` | Checkpoint `hf_model`, then `hfl/chinese-roberta-wwm-ext` | Encoder overrides, in that precedence order. |
 | `JEVLIKE_MASK_CKPT` | `models/jevlike_hf_pii_mask.pt` | Required PII mask head; a missing or invalid checkpoint stops `jevlike_serve.py` startup before listening. |
+| `JEVLIKE_BACKEND` | `auto` | Worker inference backend: exact-FP32 ONNX Runtime on CPU when available, falling back to PyTorch; accepts `auto`, `onnx`, or `torch`. |
+| `JEVLIKE_THREADS` | `min(4, cpu_count)` | Worker CPU intra-op thread cap, reducing thread-pool RAM overhead. |
+| `JEVLIKE_ONNX_CACHE_DIR` | `~/.cache/scam-detection-jev/onnx` | Cache directory for exported FP32 ONNX encoder and head artifacts. |
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
@@ -164,6 +167,7 @@ relative to the working directory; worker checkpoint defaults are repo-relative.
 | `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | Persisted SSE replay cursor and handled self-message IDs for the `whatsmeow` adapter. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
+| `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
 
 ### PII mask checkpoint download helper settings
 
