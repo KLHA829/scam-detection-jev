@@ -9,6 +9,8 @@
  */
 
 const { spawnSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 
 const UNSET_ENV = [
   'BLOCK_ENABLED',
@@ -146,6 +148,246 @@ function stripEnvFileArgs(cliArgs) {
   return { args, stripped };
 }
 
+// Subset of TARGETING_FLAGS that consume a separate value token.
+const VALUE_TAKING_TARGETING = new Set([
+  '--test-name-pattern',
+  '--test-skip-pattern',
+  '--test-shard',
+  '--test-rerun-failures',
+  '--experimental-test-tag-filter',
+]);
+
+/**
+ * Positional (non-flag) arguments that select JS test files, skipping only
+ * options that take a separate value argument.
+ * @param {string[]} cliArgs
+ * @returns {string[]}
+ */
+function positionalArgs(cliArgs) {
+  const out = [];
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (arg === '--') {
+      out.push(...cliArgs.slice(i + 1));
+      break;
+    }
+    if (!arg.startsWith('-')) {
+      out.push(arg);
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (eq === -1 && (VALUE_FLAGS.has(flag) || VALUE_TAKING_TARGETING.has(flag)) && i + 1 < cliArgs.length) {
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Expand brace alternatives containing top-level commas (`{a,b}`), matching
+ * Node's test-runner glob expansion while leaving single-item `{a}` literal.
+ * @param {string} pattern
+ * @param {number} [limit]
+ * @returns {string[]}
+ */
+function expandBraces(pattern, limit = 256) {
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern[i] !== '{') continue;
+    let depth = 1;
+    const parts = [];
+    let partStart = i + 1;
+    let j = i + 1;
+    for (; j < pattern.length && depth > 0; j += 1) {
+      if (pattern[j] === '{') depth += 1;
+      else if (pattern[j] === '}') {
+        depth -= 1;
+        if (depth === 0) parts.push(pattern.slice(partStart, j));
+      } else if (pattern[j] === ',' && depth === 1) {
+        parts.push(pattern.slice(partStart, j));
+        partStart = j + 1;
+      }
+    }
+    if (depth !== 0 || parts.length < 2) continue;
+    const prefix = pattern.slice(0, i);
+    const suffix = pattern.slice(j);
+    const out = [];
+    for (const part of parts) {
+      for (const expanded of expandBraces(`${prefix}${part}${suffix}`, limit - out.length)) {
+        out.push(expanded);
+        if (out.length >= limit) return out;
+      }
+    }
+    return out;
+  }
+  return [pattern];
+}
+
+/**
+ * Compile one path segment (no `/`) of a glob pattern into a RegExp.
+ * Translates `[!...]` negated glob classes to `[^...]`.
+ * @param {string} seg
+ * @returns {RegExp}
+ */
+function segmentToRegExp(seg) {
+  let re = '';
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === '*') {
+      while (seg[i + 1] === '*') i += 1;
+      re += '.*';
+    } else if (c === '?') {
+      re += '.';
+    } else if (c === '[') {
+      const close = seg.indexOf(']', i + 1);
+      if (close === -1) {
+        re += '\\[';
+      } else {
+        const body = seg.slice(i + 1, close);
+        if (body === '!') {
+          re += '\\[!\\]';
+        } else {
+          re += `[${body.startsWith('!') ? `^${body.slice(1)}` : body}]`;
+        }
+        i = close;
+      }
+    } else {
+      re += c.replace(/[.+^${}()|\\]/g, '\\$&');
+    }
+  }
+  try {
+    return new RegExp(`^${re}$`);
+  } catch {
+    // Uncompilable classes (e.g. descending ranges like [z-a]) never match,
+    // so the selector loop can move on to the next argument.
+    return /$^/;
+  }
+}
+
+/**
+ * Whether a single brace-free normalized pattern matches at least one path.
+ * Splits at the first magic segment so `./`, `../`, and absolute prefixes form
+ * `baseDir` and shallow globs never walk deeper than the pattern allows.
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function globExists(pattern) {
+  if (!/[*?[]/.test(pattern)) return fs.existsSync(pattern);
+  const matchDirOnly = pattern !== '/' && (pattern.endsWith('/') || pattern.endsWith('/.'));
+  let trimmed = pattern.replace(/\/+$/, '');
+  if (matchDirOnly && trimmed.endsWith('/.')) trimmed = trimmed.slice(0, -2);
+  const allSegments = trimmed.split('/');
+  const firstMagic = allSegments.findIndex((seg) => /[*?[]/.test(seg));
+  let baseDir;
+  if (firstMagic === 0) {
+    baseDir = '.';
+  } else if (firstMagic === 1 && allSegments[0] === '') {
+    baseDir = '/';
+  } else if (firstMagic === 1 && /^[A-Za-z]:$/.test(allSegments[0])) {
+    baseDir = `${allSegments[0]}/`;
+  } else {
+    baseDir = allSegments.slice(0, firstMagic).join('/');
+  }
+
+  /** @type {(string | RegExp)[]} */
+  const compiled = [];
+  for (const seg of allSegments.slice(firstMagic)) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '**' && compiled[compiled.length - 1] === '**') continue;
+    compiled.push(seg === '**' ? '**' : segmentToRegExp(seg));
+  }
+  if (compiled.length === 0) return fs.existsSync(baseDir);
+
+  const visited = new Set();
+
+  /**
+   * @param {string} dir
+   * @param {fs.Dirent[]} entries
+   * @param {number} segIdx
+   * @returns {boolean}
+   */
+  function matchInEntries(dir, entries, segIdx) {
+    const re = compiled[segIdx];
+    if (typeof re === 'string') return false;
+    const isLast = segIdx === compiled.length - 1;
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      if (!re.test(entry.name)) continue;
+      if (isLast) {
+        if (!matchDirOnly || entry.isDirectory()) return true;
+      } else if (entry.isDirectory()) {
+        if (matchSegments(path.join(dir, entry.name), segIdx + 1)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @param {string} dir
+   * @param {number} segIdx
+   * @returns {boolean}
+   */
+  function matchSegments(dir, segIdx) {
+    const key = `${dir}\0${segIdx}`;
+    if (visited.has(key)) return false;
+    visited.add(key);
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+
+    const current = compiled[segIdx];
+    const isLast = segIdx === compiled.length - 1;
+    if (current === '**') {
+      if (!isLast && matchInEntries(dir, entries, segIdx + 1)) return true;
+      if (isLast) {
+        return entries.some((entry) => {
+          if (entry.name === 'node_modules' || entry.name === '.git') return false;
+          return !matchDirOnly || entry.isDirectory();
+        });
+      }
+      for (const entry of entries) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        if (entry.isDirectory() && matchSegments(path.join(dir, entry.name), segIdx)) return true;
+      }
+      return false;
+    }
+
+    return matchInEntries(dir, entries, segIdx);
+  }
+
+  return matchSegments(baseDir, 0);
+}
+
+/**
+ * Whether a positional test selector matches at least one path on disk.
+ * @param {string} arg
+ * @returns {boolean}
+ */
+function targetExists(arg) {
+  const pattern = arg.replace(/\\/g, '/');
+  // Node >= 22 ships the same glob engine `node --test` uses, so prefer it
+  // over the hand-rolled matcher to avoid semantic drift. @types/node may
+  // lag the runtime API, hence the any-cast.
+  const nodeGlobSync = /** @type {any} */ (fs).globSync;
+  if (typeof nodeGlobSync === 'function') {
+    try {
+      return nodeGlobSync(pattern, {
+        exclude: (name) => name === 'node_modules' || name === '.git',
+      }).length > 0;
+    } catch {
+      return true;
+    }
+  }
+  // Syntax the matcher does not model — extglobs (@(...), !(...)) and brace
+  // ranges ({a..c}) — defers to Node rather than risk a false rejection.
+  if (/[?*+@!]\(/.test(pattern) || /\{[^{}]*\.\.[^{}]*\}/.test(pattern)) return true;
+  return expandBraces(pattern).some(globExists);
+}
+
 /**
  * Return true when CLI arguments narrow which JS tests execute (positional
  * file/glob/dir arguments or test-filtering flags), as opposed to runner/reporter
@@ -196,6 +438,11 @@ function main() {
     process.exit(jsRun.status === null ? 1 : jsRun.status);
   }
   if (isTargetedJsRun(cliArgs)) {
+    const targets = positionalArgs(cliArgs);
+    if (targets.length > 0 && !targets.some(targetExists)) {
+      console.error(`[ERROR] targeted test selector matched no files: ${targets.join(', ')}`);
+      process.exit(1);
+    }
     process.exit(0);
   }
 
@@ -215,4 +462,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { isTargetedJsRun, stripEnvFileArgs };
+module.exports = { isTargetedJsRun, stripEnvFileArgs, positionalArgs, targetExists };
