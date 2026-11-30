@@ -197,9 +197,9 @@ function isAllowedUiOrigin(originHeader, expectedPort) {
 
 async function stopChildProcess(proc) {
   if (!proc || proc.exitCode != null) return;
-  const exited = new Promise((resolve) => {
+  const exited = /** @type {Promise<void>} */ (new Promise((resolve) => {
     proc.once('exit', () => resolve());
-  });
+  }));
   try {
     proc.kill();
   } catch {}
@@ -340,7 +340,7 @@ async function runCli(argv = process.argv.slice(2)) {
         res.end(JSON.stringify({ error: err && err.message ? err.message : String(err) }));
       }
     });
-    await new Promise((resolve, reject) => {
+    await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
       uiServer.once('error', reject);
       uiServer.listen(args.uiPort, '127.0.0.1', () => {
         const addr = uiServer.address();
@@ -349,7 +349,7 @@ async function runCli(argv = process.argv.slice(2)) {
         uiUrl = `http://127.0.0.1:${port}`;
         resolve();
       });
-    });
+    }));
   }
 
   if (args.withStub) {
@@ -407,15 +407,15 @@ async function runCli(argv = process.argv.slice(2)) {
     if (uiServer) {
       for (const r of [...uiSseClients]) { try { r.end(); } catch {} }
       if (typeof uiServer.closeAllConnections === 'function') uiServer.closeAllConnections();
-      await new Promise((resolve) => uiServer.close(() => resolve()));
+      await /** @type {Promise<void>} */ (new Promise((resolve) => uiServer.close(() => resolve())));
     }
     if (mockLlm && mockLlm.server) {
       if (typeof mockLlm.server.closeAllConnections === 'function') mockLlm.server.closeAllConnections();
-      await new Promise((resolve) => mockLlm.server.close(() => resolve()));
+      await /** @type {Promise<void>} */ (new Promise((resolve) => mockLlm.server.close(() => resolve())));
     }
     if (stubServer) {
       if (typeof stubServer.closeAllConnections === 'function') stubServer.closeAllConnections();
-      await new Promise((resolve) => stubServer.close(() => resolve()));
+      await /** @type {Promise<void>} */ (new Promise((resolve) => stubServer.close(() => resolve())));
     }
     await sandbox.close();
     if (tempStateDir) {
