@@ -58,7 +58,7 @@ async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'),
     const secondPending = !queue.get(polls[1].pollId).resolved;
     const bareTarget = resolveUnblockTarget(null, { openUnblockPolls: queue.findOpenUnblock(), recentBlocks: [] }).kind;
     await transport.handlers.message_create({
-      fromMe: true, body: '解除', hasQuotedMsg: false,
+      fromMe: true, type: 'chat', body: '解除', hasQuotedMsg: false,
       async getChat() { return { id: 'me@c.us' }; },
       async getContact() { return { isMe: true }; },
     });
