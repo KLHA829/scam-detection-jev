@@ -225,7 +225,7 @@ func openBridgeSQLite(ctx context.Context, dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE;`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
@@ -343,6 +343,9 @@ func (b *WhatsmeowBridge) fetchContactAppState(ctx context.Context, fullSync boo
 		if err := b.store.SetMeta(ctx, metaKeyContactImportRevision, lidContactImportRevision); err != nil {
 			return fmt.Errorf("persist contact import revision: %w", err)
 		}
+	}
+	if b.db != nil {
+		_, _ = b.db.ExecContext(ctx, "PRAGMA shrink_memory;")
 	}
 	return nil
 }
@@ -864,7 +867,10 @@ func (b *WhatsmeowBridge) recordPutArchived(chatID string, prevFound, prevArchiv
 		archived:     newArchived,
 	})
 	if len(q) > maxArchiveTransitionsPerChat {
-		q = q[len(q)-maxArchiveTransitionsPerChat:]
+		drop := len(q) - maxArchiveTransitionsPerChat
+		copy(q, q[drop:])
+		clear(q[maxArchiveTransitionsPerChat:])
+		q = q[:maxArchiveTransitionsPerChat]
 	}
 	b.putArchiveQueue[chatID] = q
 }

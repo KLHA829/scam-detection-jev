@@ -148,7 +148,9 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		if len(h.history) > maxReplayEvents {
 			evicted := len(h.history) - maxReplayEvents
 			h.evictedThrough = h.history[evicted-1].Seq
-			h.history = h.history[evicted:]
+			copy(h.history, h.history[evicted:])
+			clear(h.history[maxReplayEvents:])
+			h.history = h.history[:maxReplayEvents]
 		}
 	}
 

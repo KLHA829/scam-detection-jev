@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Export the frozen PII encoder and AttentionHead into the ONNX cache."""
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
+FORMAT_VERSION = 1
+HEAD_ARRAYS = {
+    "context_norm.weight": "context_norm_weight",
+    "context_norm.bias": "context_norm_bias",
+    "option_norm.weight": "option_norm_weight",
+    "option_norm.bias": "option_norm_bias",
+    "query.weight": "query_weight",
+    "key.weight": "key_weight",
+}
+
+
+def env_str(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    return str(raw).strip()
+
+
+def default_cache_dir() -> Path:
+    configured = env_str("JEVLIKE_ONNX_CACHE_DIR", "")
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".cache" / "scam-detection-jev" / "onnx"
+
+
+def resolve_encoder_id(config: dict, override: str | None = None) -> str:
+    return (
+        override
+        or os.environ.get("JEVLIKE_ENCODER")
+        or os.environ.get("JEVLIKE_HF_MODEL")
+        or config.get("hf_model")
+        or DEFAULT_ENCODER
+    )
+
+
+def validate_checkpoint(checkpoint: Path):
+    import torch
+
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or "config" not in payload or "state_dict" not in payload:
+        raise ValueError(f"{checkpoint} is not a valid pii_mask checkpoint")
+    config = dict(payload.get("config") or {})
+    if config.get("task") != "pii_mask":
+        raise ValueError(f"{checkpoint} is not a pii_mask checkpoint")
+    from pii_mask_head import head_state_from_checkpoint
+
+    head_state = head_state_from_checkpoint(payload["state_dict"])
+    return payload, config, head_state
+
+
+def encoder_dir(cache_dir: Path, encoder_id: str) -> Path:
+    key = hashlib.sha256(encoder_id.encode("utf-8")).hexdigest()[:16]
+    return cache_dir / "encoders" / key
+
+
+def head_paths(cache_dir: Path, checkpoint: Path) -> tuple[Path, Path, str]:
+    digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()[:16]
+    return cache_dir / "heads" / f"{digest}.npz", cache_dir / "heads" / f"{digest}.json", digest
+
+
+def encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
+    required = [directory / "encoder.onnx", directory / "encoder.onnx.data", directory / "tokenizer.json", directory / "tokenizer_meta.json"]
+    if any(not path.is_file() for path in required):
+        return False
+    try:
+        meta = json.loads((directory / "tokenizer_meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return meta.get("format_version") == FORMAT_VERSION and meta.get("encoder_id") == encoder_id
+
+
+def head_cache_valid(cache_dir: Path, checkpoint: Path) -> bool:
+    npz_path, json_path, _digest = head_paths(cache_dir, checkpoint)
+    if not npz_path.is_file() or not json_path.is_file():
+        return False
+    try:
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return meta.get("format_version") == FORMAT_VERSION
+
+
+def _replace_file(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
+def _install_tree(stage: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.parent / f".{target.name}.backup-{os.getpid()}"
+    shutil.rmtree(backup, ignore_errors=True)
+    try:
+        if target.exists():
+            os.replace(target, backup)
+        try:
+            os.replace(stage, target)
+        except Exception:
+            if backup.exists() and not target.exists():
+                os.replace(backup, target)
+            raise
+    finally:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def export_head(cache_dir: Path, checkpoint: Path, config: dict, head_state: dict, force: bool = False) -> tuple[Path, Path, bool]:
+    npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
+    if not force and head_cache_valid(cache_dir, checkpoint):
+        return npz_path, json_path, False
+
+    import numpy as np
+
+    arrays = {}
+    for source, dest in HEAD_ARRAYS.items():
+        if source not in head_state:
+            raise ValueError(f"checkpoint is missing {source}")
+        arrays[dest] = head_state[source].detach().cpu().numpy().astype("float32", copy=False)
+    rank = int(config.get("rank") or arrays["query_weight"].shape[0])
+    hidden_size = int(arrays["query_weight"].shape[1])
+    meta = {
+        "format_version": FORMAT_VERSION,
+        "config": config,
+        "rank": rank,
+        "hidden_size": hidden_size,
+        "eps": 1e-5,
+    }
+
+    head_dir = cache_dir / "heads"
+    head_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_npz = tempfile.mkstemp(prefix=f"{digest}.", suffix=".npz.tmp", dir=head_dir)
+    os.close(fd)
+    try:
+        with open(tmp_npz, "wb") as handle:
+            np.savez(handle, **arrays)
+        os.replace(tmp_npz, npz_path)
+    finally:
+        Path(tmp_npz).unlink(missing_ok=True)
+    _replace_file(json_path, (json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+    return npz_path, json_path, True
+
+
+def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tuple[Path, bool]:
+    target = encoder_dir(cache_dir, encoder_id)
+    if not force and encoder_cache_valid(target, encoder_id):
+        return target, False
+
+    import onnx
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(encoder_id, use_fast=True)
+    try:
+        model = AutoModel.from_pretrained(encoder_id, add_pooling_layer=False, low_cpu_mem_usage=True)
+    except TypeError:
+        model = AutoModel.from_pretrained(encoder_id, low_cpu_mem_usage=True)
+    model.eval().requires_grad_(False)
+
+    class EncoderModule(torch.nn.Module):
+        def __init__(self, encoder):
+            super().__init__()
+            self.encoder = encoder
+
+        def forward(self, input_ids, attention_mask):
+            return self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{target.name}.stage-", dir=target.parent))
+    try:
+        onnx_path = stage / "encoder.onnx"
+        hidden_size = int(model.config.hidden_size)
+        ids = torch.ones(2, 8, dtype=torch.long)
+        mask = torch.ones(2, 8, dtype=torch.long)
+        with torch.inference_mode():
+            torch.onnx.export(
+                EncoderModule(model),
+                (ids, mask),
+                str(onnx_path),
+                dynamo=False,
+                opset_version=17,
+                input_names=["input_ids", "attention_mask"],
+                output_names=["last_hidden_state"],
+                dynamic_axes={
+                    "input_ids": {0: "batch", 1: "sequence"},
+                    "attention_mask": {0: "batch", 1: "sequence"},
+                    "last_hidden_state": {0: "batch", 1: "sequence"},
+                },
+            )
+        del model, ids, mask
+        gc.collect()
+        exported = onnx.load(str(onnx_path))
+        onnx.save_model(
+            exported,
+            str(onnx_path),
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location="encoder.onnx.data",
+        )
+        tokenizer.backend_tokenizer.save(str(stage / "tokenizer.json"))
+        meta = {
+            "format_version": FORMAT_VERSION,
+            "encoder_id": encoder_id,
+            "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0,
+            "padding_side": getattr(tokenizer, "padding_side", "right"),
+            "hidden_size": hidden_size,
+        }
+        (stage / "tokenizer_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        _install_tree(stage, target)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    return target, True
+
+
+def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None = None, force: bool = False) -> dict:
+    _payload, config, head_state = validate_checkpoint(checkpoint)
+    encoder_id = resolve_encoder_id(config, encoder_override)
+    npz_path, head_json, head_exported = export_head(cache_dir, checkpoint, config, head_state, force)
+    enc_dir, encoder_exported = export_encoder(cache_dir, encoder_id, force)
+    meta = json.loads((enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
+    return {
+        "ok": True,
+        "checkpoint": str(checkpoint),
+        "encoder_id": encoder_id,
+        "cache_dir": str(cache_dir),
+        "encoder_dir": str(enc_dir),
+        "encoder_onnx": str(enc_dir / "encoder.onnx"),
+        "tokenizer_json": str(enc_dir / "tokenizer.json"),
+        "tokenizer_meta": meta,
+        "head_npz": str(npz_path),
+        "head_json": str(head_json),
+        "head_exported": head_exported,
+        "encoder_exported": encoder_exported,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--encoder", default=None)
+    parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    cache_dir = (args.cache_dir or default_cache_dir()).expanduser()
+    summary = export_all(args.checkpoint.expanduser(), cache_dir, args.encoder, args.force)
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+    else:
+        action = "exported" if summary["encoder_exported"] or summary["head_exported"] else "cached"
+        print(f"[OK] pii mask ONNX cache {action}: {summary['encoder_onnx']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

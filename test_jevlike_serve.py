@@ -780,6 +780,313 @@ class UnloadedWorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+class OnnxRuntimeSettingsTests(unittest.TestCase):
+    def test_resolve_backend_defaults_and_validation(self):
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": ""}):
+            self.assertEqual(serve.resolve_backend(), "auto")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": " ONNX "}):
+            self.assertEqual(serve.resolve_backend(), "onnx")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": "torch"}):
+            self.assertEqual(serve.resolve_backend(), "torch")
+        with patch.dict(os.environ, {"JEVLIKE_BACKEND": "bogus"}):
+            with self.assertRaises(ValueError):
+                serve.resolve_backend()
+
+    def test_resolve_threads_and_cache_dir_defaults(self):
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "", "JEVLIKE_ONNX_CACHE_DIR": ""}):
+            self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+            self.assertEqual(
+                serve.resolve_onnx_cache_dir(),
+                Path.home() / ".cache" / "scam-detection-jev" / "onnx",
+            )
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "7", "JEVLIKE_ONNX_CACHE_DIR": " /tmp/onnx-cache "}):
+            self.assertEqual(serve.resolve_threads(), 7)
+            self.assertEqual(serve.resolve_onnx_cache_dir(), Path("/tmp/onnx-cache"))
+        with patch.dict(os.environ, {"JEVLIKE_THREADS": "0"}):
+            self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+
+
+class OnnxMaskHeadParityTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_numpy_logits_match_torch_mask_option_logits(self):
+        import numpy as np
+        import torch
+        from pii_mask_head import mask_option_logits
+
+        rng = np.random.default_rng(17)
+        hidden = 8
+        rank = 4
+        torch.manual_seed(17)
+
+        class Head(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.context_norm = torch.nn.LayerNorm(hidden)
+                self.option_norm = torch.nn.LayerNorm(hidden)
+                self.query = torch.nn.Linear(hidden, rank, bias=False)
+                self.key = torch.nn.Linear(hidden, rank, bias=False)
+                self.rank = rank
+
+        head = Head()
+        with torch.no_grad():
+            for parameter in head.parameters():
+                parameter.copy_(torch.randn_like(parameter) * 0.2)
+        arrays = {
+            "context_norm_weight": head.context_norm.weight.detach().numpy(),
+            "context_norm_bias": head.context_norm.bias.detach().numpy(),
+            "option_norm_weight": head.option_norm.weight.detach().numpy(),
+            "option_norm_bias": head.option_norm.bias.detach().numpy(),
+            "query_weight": head.query.weight.detach().numpy(),
+            "key_weight": head.key.weight.detach().numpy(),
+        }
+        adapter = serve._OnnxMaskHeadAdapter(arrays, rank)
+        context_np = rng.normal(size=(2, 5, hidden)).astype("float32")
+        options_np = rng.normal(size=(2, hidden)).astype("float32")
+        expected = mask_option_logits(
+            head,
+            torch.from_numpy(context_np),
+            torch.from_numpy(options_np),
+        ).detach().numpy()
+        actual = adapter.mask_option_logits_np(context_np, options_np)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertLess(float(np.max(np.abs(actual - expected))), 1e-5)
+        sigmoid = adapter.sigmoid(np.array([-100.0, -1.0, 0.0, 1.0, 100.0], dtype=np.float32))
+        self.assertTrue(np.all(np.isfinite(sigmoid)))
+        self.assertAlmostEqual(float(sigmoid[2]), 0.5, places=6)
+
+
+class _MockFastTokenizer(serve._FastTokenizerAdapter):
+    def __init__(self):
+        self.pad_token_id = 0
+        self.padding_side = "right"
+        self.option_calls = 0
+        self.window_shapes = []
+
+    def _rows_for_text(self, text, limit, stride):
+        chars = [(ord(ch) % 97 + 1, (i, i + 1)) for i, ch in enumerate(text) if not ch.isspace()]
+        size = limit - 2
+        if len(chars) <= size:
+            starts = [0]
+        else:
+            step = max(1, size - stride)
+            starts = list(range(0, len(chars) - size + 1, step))
+            final = len(chars) - size
+            if starts[-1] != final:
+                starts.append(final)
+        rows = []
+        for start in starts:
+            row = [(3, (0, 0))] + chars[start : start + size] + [(3, (0, 0))]
+            rows.append(
+                SimpleNamespace(
+                    ids=[token for token, _ in row],
+                    attention_mask=[1] * len(row),
+                    offsets=[span for _, span in row],
+                    overflowing=[],
+                )
+            )
+        return rows
+
+    def encode_windows(self, text, limit, stride):
+        self.window_shapes.append((len(text), limit, stride))
+        return self._rows_for_text(text, limit, stride)
+
+    def encode_options(self, options, max_length=16):
+        import numpy as np
+
+        self.option_calls += 1
+        rows = [[3] + [(ord(ch) % 97 + 1) for ch in text[: max_length - 2]] + [3] for text in options]
+        width = max(map(len, rows))
+        ids = np.full((len(rows), width), self.pad_token_id, dtype=np.int64)
+        mask = np.zeros((len(rows), width), dtype=np.int64)
+        for row, values in enumerate(rows):
+            ids[row, : len(values)] = values
+            mask[row, : len(values)] = 1
+        return ids, mask
+
+    def has_tokens(self, text):
+        return any(not ch.isspace() for ch in text)
+
+
+class OnnxBatchPathTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def _runtime(self):
+        import numpy as np
+
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+                self.seen_inputs = []
+
+            def run(self, outputs, inputs):
+                ids = inputs["input_ids"]
+                mask = inputs["attention_mask"]
+                self.calls.append((outputs, ids.shape, mask.shape))
+                self.seen_inputs.append((ids.copy(), mask.copy()))
+                hidden = ids.astype(np.float32)[..., None] + np.arange(8, dtype=np.float32)
+                return [hidden]
+
+        rng = np.random.default_rng(23)
+        arrays = {
+            "context_norm_weight": np.ones(8, dtype=np.float32),
+            "context_norm_bias": np.zeros(8, dtype=np.float32),
+            "option_norm_weight": np.ones(8, dtype=np.float32),
+            "option_norm_bias": np.zeros(8, dtype=np.float32),
+            "query_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
+            "key_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
+        }
+        session = FakeSession()
+        tokenizer = _MockFastTokenizer()
+        return {
+            "_ENCODER": serve._OnnxEncoderAdapter(session),
+            "_TOKENIZER": tokenizer,
+            "_DEVICE": "cpu",
+            "_MASK_HEAD": serve._OnnxMaskHeadAdapter(arrays, 4),
+            "_MASK_CFG": {"context_tokens": 96},
+            "_MASK_THRESHOLD": 0.5,
+            "_MASK_OPTION_CACHE": None,
+            "session": session,
+        }
+
+    def test_onnx_batch_matches_individual_and_never_imports_torch(self):
+        import builtins
+
+        runtime = self._runtime()
+        rows = [
+            "電話91234567",
+            "",
+            "😀 驗證碼123456",
+            "ab",
+            "\ud800郵件abc@example.com",
+            "你" * 110 + "電話91234567",
+        ]
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            with patch.object(builtins, "__import__", side_effect=no_torch_import):
+                batched = serve.mask_payload(rows)["messages"]
+                individual = [{"spans": serve.model_mask_spans(row)} for row in rows]
+                surrogate_free = serve.model_mask_spans("\ufffd郵件abc@example.com")
+                again = serve.mask_payload(rows)["messages"]
+        self.assertEqual(batched, individual)
+        self.assertEqual(again, batched)
+        self.assertEqual(batched[1]["spans"], [])
+        self.assertEqual(batched[4]["spans"], surrogate_free)
+        self.assertTrue(any(row["spans"] for row in batched))
+        self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
+        for ids, mask in runtime["session"].seen_inputs[1:]:
+            self.assertTrue((ids[mask == 0] == 0).all())
+            self.assertTrue((mask[ids != 0] == 1).all())
+
+    def test_onnx_option_cache_invalidates_on_option_change(self):
+        runtime = self._runtime()
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            serve.model_mask_spans("電話91234567")
+            serve.model_mask_spans("普通訊息")
+            self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
+            serve._MASK_CFG = {"context_tokens": 96, "mask_option": "custom mask"}
+            serve.model_mask_spans("普通訊息")
+            self.assertEqual(runtime["_TOKENIZER"].option_calls, 2)
+
+    def test_onnx_truncation_fails_before_encoder_call(self):
+        runtime = self._runtime()
+
+        class TruncatingTokenizer(_MockFastTokenizer):
+            def encode_windows(self, text, limit, stride):
+                rows = super().encode_windows(text[:2], limit, stride)
+                return rows
+
+        runtime["_TOKENIZER"] = TruncatingTokenizer()
+        before = len(runtime["session"].calls)
+        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
+            with self.assertRaises(serve.MaskTruncated):
+                serve.mask_payload(["ok", "x" * 100])
+        self.assertEqual(len(runtime["session"].calls), before)
+
+
+class ExportPiiMaskOnnxTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_head_extraction_and_cache_key_determinism(self):
+        import hashlib
+        import importlib.util
+
+        import numpy as np
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_under_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "tiny.pt"
+            state = {
+                "head.context_norm.weight": torch.ones(8),
+                "head.context_norm.bias": torch.zeros(8),
+                "head.option_norm.weight": torch.ones(8),
+                "head.option_norm.bias": torch.zeros(8),
+                "head.query.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 100,
+                "head.key.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 200,
+                "head.value.weight": torch.ones(4, 8),
+                "encoder.weight": torch.ones(1),
+            }
+            config = {"task": "pii_mask", "rank": 4, "hf_model": "tiny/encoder", "mask_threshold": 0.6}
+            torch.save({"config": config, "state_dict": state}, checkpoint)
+            _payload, loaded_config, head_state = exporter.validate_checkpoint(checkpoint)
+            cache = root / "cache"
+            npz_path, json_path, exported = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            self.assertTrue(exported)
+            digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()[:16]
+            self.assertEqual(npz_path, cache / "heads" / f"{digest}.npz")
+            self.assertEqual(json_path, cache / "heads" / f"{digest}.json")
+            self.assertTrue(npz_path.is_file())
+            self.assertTrue(json_path.is_file())
+            with np.load(npz_path) as arrays:
+                self.assertNotIn("value_weight", arrays.files)
+                self.assertTrue(np.array_equal(arrays["query_weight"], state["head.query.weight"].numpy()))
+                self.assertEqual(arrays["query_weight"].dtype, np.dtype("float32"))
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["format_version"], 1)
+            self.assertEqual(meta["rank"], 4)
+            self.assertEqual(meta["hidden_size"], 8)
+            self.assertEqual(meta["config"], config)
+
+            _npz2, _json2, exported2 = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            self.assertFalse(exported2)
+            _npz3, _json3, exported3 = exporter.export_head(cache, checkpoint, loaded_config, head_state, force=True)
+            self.assertTrue(exported3)
+
+            same_bytes = root / "same-bytes.pt"
+            same_bytes.write_bytes(checkpoint.read_bytes())
+            self.assertEqual(exporter.head_paths(cache, same_bytes)[:2], exporter.head_paths(cache, checkpoint)[:2])
+            changed = root / "changed.pt"
+            changed.write_bytes(checkpoint.read_bytes() + b"x")
+            self.assertNotEqual(exporter.head_paths(cache, changed)[0], npz_path)
+
 
 def _install_jevlike_stub():
     import sys
