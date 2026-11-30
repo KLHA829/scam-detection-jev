@@ -2334,6 +2334,15 @@ func TestExtractMessageContentReviewableKinds(t *testing.T) {
 			wantMeta: true,
 		},
 		{
+			name: "contact card keeps URI values whole",
+			msg: &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+				DisplayName: proto.String("報案中心"),
+				Vcard:       proto.String("BEGIN:VCARD\nFN:報案中心\nURL:https://example.org/report;hutong.biz\nADR:;;旺角彌敦道 1 號;九龍;;;香港\nEND:VCARD"),
+			}},
+			wantType: "vcard",
+			wantBody: "報案中心\nhttps://example.org/report;hutong.biz\n旺角彌敦道 1 號 九龍 香港",
+		},
+		{
 			name: "contact card array",
 			msg: &waE2E.Message{ContactsArrayMessage: &waE2E.ContactsArrayMessage{
 				DisplayName: proto.String("2 個聯絡人"),
@@ -2405,6 +2414,17 @@ func TestExtractMessageContentReviewableKinds(t *testing.T) {
 			wantBody: "投資計劃\n每日回報 5%\n揀計劃\nVIP\n黃金\nhttps://evil.example/gold\n名額有限",
 		},
 		{
+			name: "product list",
+			msg: &waE2E.Message{ListMessage: &waE2E.ListMessage{
+				Title: proto.String("精選"),
+				ProductListInfo: &waE2E.ListMessage_ProductListInfo{
+					ProductSections: []*waE2E.ListMessage_ProductSection{{Title: proto.String("限時優惠 https://evil.example/shop")}},
+				},
+			}},
+			wantType: "list",
+			wantBody: "精選\n限時優惠 https://evil.example/shop",
+		},
+		{
 			name: "template",
 			msg: &waE2E.Message{TemplateMessage: &waE2E.TemplateMessage{
 				HydratedTemplate: &waE2E.TemplateMessage_HydratedFourRowTemplate{
@@ -2453,6 +2473,17 @@ func TestExtractMessageContentReviewableKinds(t *testing.T) {
 			}},
 			wantType: "poll_creation",
 			wantBody: "領取獎金方式 https://evil.example/prize\n轉數快\n現金",
+		},
+		{
+			name: "wrapped poll creation",
+			msg: &waE2E.Message{PollCreationMessageV4: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+				PollCreationMessage: &waE2E.PollCreationMessage{
+					Name:    proto.String("揀獎品 https://evil.example/prize"),
+					Options: []*waE2E.PollCreationMessage_Option{{OptionName: proto.String("iPhone")}},
+				},
+			}}},
+			wantType: "poll_creation",
+			wantBody: "揀獎品 https://evil.example/prize\niPhone",
 		},
 		{
 			name: "event",
