@@ -19,18 +19,47 @@ branches:
   base: "main"            # branch from main; never force-push
 
 # Files factory workers may not edit without explicit owner approval.
-# A "!" entry is an allowlist exception to the pattern above it.
+# Matching semantics (gitignore-style, ordered):
+#   - Patterns match repo-relative POSIX paths. `*` matches within a path
+#     segment, `**` crosses any number of directories, `?` matches one char.
+#   - Entries are evaluated top to bottom and the LAST matching pattern
+#     wins. A leading `!` negates the match (un-protects the path); it is
+#     only meaningful after a broader protective pattern above it.
+#   - Example below: ".env" and ".env.*" protect every dotenv file;
+#     "!.env.example" then un-protects the committed template.
 protected_paths:
   - ".github/workflows/**"
   - "factory-policy.yaml"
+  - "AGENTS.md"
+  - "PRODUCT.md"
+  - "ARCHITECTURE.md"
   - "fixtures/**"
   - "data/corpus/**"
   - "data/malicious-hosts.json"
   - "data/threat-feed-hosts.json"
   - "models/**"
+  - "package.json"
+  - "package-lock.json"
+  - "requirements.txt"
+  - "requirements-onnx.txt"
+  - "eslint.config.js"
+  - "tsconfig.json"
+  - "ruff.toml"
+  - "scripts/run-tests.js"
+  - "scripts/run-py-tests.js"
+  - "scripts/block-log-test-setup.js"
+  - "scripts/ci-verify-smoke.sh"
+  - "scripts/ci-static-gates.js"
+  - "scripts/review-eval.js"
+  - "scripts/legit-fpr.js"
+  - "scripts/eval_pii_mask.py"
   - "lib/agent-trust.test.js"
   - "lib/agents-invariants.test.js"
-  - "scripts/ci-static-gates.js"
+  - "lib/legit-fpr.test.js"
+  - "test/support/legit-fpr.js"
+  - "test/support/mask-spans-stub.js"
+  - "stub-jevlike.js"
+  - ".cursor/skills/verify-scam-bot/**"
   - ".env"
   - ".env.*"
   - "!.env.example"
@@ -54,8 +83,19 @@ owner_approval_required:
   - "product-scope ambiguity (PRODUCT.md OWNER TODO / Not yet specified gaps)"
   - "high-risk changes (auth-adjacent state, transport/session handling, PII mask contract)"
 
-# Verification gate every factory PR must pass locally and in CI.
+# Verification gates every factory PR must pass. `local_required` commands
+# run in the worktree before a PR is opened or updated; `github_required`
+# names required status checks; `conditional` gates apply only when the PR
+# touches the listed paths.
 verification:
-  command: "npm run check"
-  smoke: "node scripts/review-eval.js --llm dry --mode all"
+  local_required:
+    - "npm run check"
+    - "ruff check ."
+  local_required_smoke:
+    - "node scripts/review-eval.js --llm dry --mode all"
+  github_required:
+    - "ci-gate"
+  conditional:
+    - when: "wa-bridge/**"
+      run: "(cd wa-bridge && go vet ./... && go test ./...)"
   notes: "Never weaken a check to make it pass; report failures against the base branch instead."

@@ -12,7 +12,9 @@ It screens inbound 1:1 direct messages for scams: PII is masked on the local
 machine by a jevlike worker (`POST /v1/mask`), the masked text is judged by an
 OpenAI-compatible LLM, suspicious DMs are archived, and unsaved contacts are
 auto-blocked only on a curated malicious-host URL match confirmed by AI.
-Everything else routes to the operator's self-chat for review.
+Benign, `no_action`, and fail-closed outcomes produce no action at all; only
+suspicious cases that fall outside the automatic-action rules route to the
+operator's self-chat for review.
 
 ## Target users
 
@@ -43,7 +45,12 @@ Documented behavior the product must deliver:
    mode), or hold them for the operator (guided mode, saved senders, unknown
    saved status, user-restored chats).
 4. Auto-block **only** the narrow case: unsaved contact + current-message
-   curated malicious-host URL + AI-confirmed scam.
+   curated malicious-host URL + AI-confirmed archive/scam recommendation +
+   an operator mode already chosen (`OPERATOR_MODE` set, or the first
+   self-chat setup poll answered). Before setup that same case is
+   downgraded to the automatic archive path — nobody is blocked
+   automatically; guided mode still waits for operator approval on the
+   review card.
 5. Give the operator a local audit trail: self-chat review cards, receipts
    with chat name and phone, `blocks.jsonl`, and operator commands
    (`unblock` / `list` / `help`).
@@ -62,8 +69,10 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
 - **A false archive is cheaper than a block** but still guarded: LLM archive
   requires `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`); a first
   message from an unsaved sender also needs `strong: true` or a
-  current-message curated malicious-host match; user-restored chats defer
-  ordinary verdicts to review.
+  current-message curated malicious-host match; ordinary verdicts in
+  user-restored chats defer to review, though an unsaved sender with a
+  current-message curated malicious-host match can clear that deferral
+  after AI confirmation (guided mode still asks).
 - **A false negative (missed scam) is the accepted trade-off**: mask failure,
   LLM errors, `unknown`, and low confidence all produce no action rather
   than a guess (fail closed).
@@ -75,8 +84,10 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   `fixtures/legit-fpr-baseline.json` in `npm test`.
 - **OWNER TODO:** no numeric FPR/FN budget or recall target is documented.
   The baseline fixture gates *changes* in the false-positive set, not an
-  absolute rate. Scam-side recall is evaluated only in the lab
-  (`scripts/eval_pii_mask.py`, `--llm live` review-eval runs), not in CI.
+  absolute rate. `scripts/eval_pii_mask.py` measures PII-mask
+  recall/overmasking against the real checkpoint (lab only); scam/LLM
+  judgment is evaluated by the `scripts/review-eval.js --llm live`
+  harness, which is also outside offline CI.
 
 ## Non-goals (documented)
 

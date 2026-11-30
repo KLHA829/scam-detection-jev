@@ -6,8 +6,12 @@ the enforced invariants.
 
 ## Processes
 
-Three cooperating processes on one machine; the only off-machine component is
-the operator-configured OpenAI-compatible LLM API.
+Three cooperating processes run on one machine. What leaves the machine:
+WhatsApp Web itself (the external service `wa-bridge` connects to), the
+operator-configured OpenAI-compatible LLM API, and one-time setup downloads
+(the HF encoder `hfl/chinese-roberta-wwm-ext` and the PII head checkpoint).
+At runtime nothing else is sent off-machine — all state and the mask worker
+stay local.
 
 1. **Bot** — `node whatsapp-bot.js` (Node.js 20+). Transport-agnostic
    orchestration; owns the inbound pipeline and all WhatsApp writes.
@@ -57,12 +61,21 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
 6. **Block policy** (`lib/block-policy.js`): an archive recommendation
    upgrades to block (`封鎖·惡意域名` + mute + `blocks.jsonl` entry via
    `BLOCK_LOG_PATH`) only for an unsaved sender with a current-message
-   malicious-host URL match and AI-confirmed scam. Models never auto-block.
+   malicious-host URL match and AI-confirmed scam, and only once an
+   operator mode is configured. While the first-run setup poll is
+   unanswered (`whatsapp-bot.js` passes `holdBlock` from
+   `operator.awaitingChoice()`), `lib/handle-incoming.js` downgrades a
+   block to the automatic archive path (`heldBlock`) — nobody is blocked
+   automatically before setup. Guided mode still waits for operator
+   approval. Models never auto-block.
 7. **Operator policy** (`lib/operator-mode.js`, `lib/review-queue.js`,
    `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
    unknown saved status (unresolved `@lid`, failed contact sync),
    user-restored chats (`USER_RESTORED_CHATS_PATH`), and guided mode all
-   defer to the self-chat review card (封鎖並封存 / 只封存 / 留低).
+   defer to the self-chat review card (封鎖並封存 / 只封存 / 留低). The
+   restored-chat deferral covers ordinary verdicts only: for an unsaved
+   sender, a current-message curated malicious-host match clears it after
+   AI confirmation, while guided mode still asks first.
    Guided-mode Cantonese explanations are masked before their LLM call and
    can never act. Automatic mode executes the decision and sends a receipt.
    All WhatsApp writes are paced serially (`lib/wa-actions.js`,
@@ -126,6 +139,10 @@ rejects and requires owner approval (see `factory-policy.yaml`):
 smoke, python-torch (skipped tests fail the job), verify-smoke on Ubuntu and
 Windows, lint (eslint + ruff), typecheck, e2e, wa-bridge `go vet`/`go test
 -race` + cross-compile, a Docker build smoke, `npm audit` + `govulncheck`,
-then a `ci-gate` aggregator job. `update-threat-feeds.yml` and
-`whatsmeow-boot.yml` are auxiliary manual/scheduled flows. CI never runs live
+then a `ci-gate` aggregator job. `update-threat-feeds.yml` is an auxiliary
+manual/scheduled flow; `whatsmeow-boot.yml` is manual/scheduled and also runs
+on PRs that touch its listed transport/boot paths (`wa-bridge/**`,
+`lib/wa-transport/**`, `whatsapp-bot.js`, `lib/operator-handlers.js`,
+`stub-jevlike.js`, `package*.json`, `scripts/e2e-boot-qr.js`,
+`scripts/build-wa-bridge.js`). CI never runs live
 WhatsApp or live encoder weights.
