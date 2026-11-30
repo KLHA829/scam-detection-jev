@@ -66,6 +66,20 @@ it('does not leak --env-file variables into the JS test child', () => {
       'test/support/env-file-sentinel.test.js',
     ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', env });
     assert.equal(result.status, 0, result.stderr + result.stdout);
+
+    // Stripping the env-file flag and its separate value leaves the unmatched
+    // selector for the vacuous-run guard, which must still fail the run.
+    const miss = spawnSync(process.execPath, [
+      'scripts/run-tests.js',
+      '--env-file', envFile,
+      'test/support/does-not-exist-*.test.js',
+    ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', env });
+    assert.equal(miss.status, 1, miss.stderr + miss.stdout);
+    // Node 20's `node --test` rejects the unmatched glob before the guard runs,
+    // so the launcher diagnostic is only pinned on glob-capable Node.
+    if (typeof fs.globSync === 'function') {
+      assert.match(miss.stderr, /matched no files/);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
