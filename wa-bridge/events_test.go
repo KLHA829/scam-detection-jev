@@ -50,6 +50,7 @@ func publishMessage(h *EventHub, id string) BridgeEvent {
 
 func TestEventHubSignalsGapWhenCursorPredatesReplayRing(t *testing.T) {
 	hub := NewEventHub()
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
 	cursor := publishMessage(hub, "dm-before-outage")
 	publishMessage(hub, "scam-dm-during-outage")
 	for i := 0; i < maxReplayEvents; i++ {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ type BridgeEvent struct {
 type EventHub struct {
 	mu      sync.Mutex
 	epoch   string
-	subs    map[chan BridgeEvent]struct{}
+	subs    map[chan BridgeEvent]*eventSubscriber
 	nextSeq uint64
 	history []BridgeEvent
 	lastQR  string
@@ -52,7 +53,12 @@ type EventHub struct {
 	// evictedThrough is the highest seq dropped from history; a cursor below it has a gap.
 	evictedThrough uint64
 	journal        EventJournal
-	journalIntact  bool
+}
+
+type eventSubscriber struct {
+	// heldCursor is a resume cursor with a gap, held until the bridge is ready so
+	// recovered events are not handled before WhatsApp can act on them.
+	heldCursor string
 }
 
 func newHubEpoch() string {
@@ -66,7 +72,7 @@ func newHubEpoch() string {
 func NewEventHub() *EventHub {
 	return &EventHub{
 		epoch: newHubEpoch(),
-		subs:  make(map[chan BridgeEvent]struct{}),
+		subs:  make(map[chan BridgeEvent]*eventSubscriber),
 	}
 }
 
@@ -78,7 +84,6 @@ func (h *EventHub) SetJournal(ctx context.Context, journal EventJournal) error {
 		return fmt.Errorf("start event journal epoch: %w", err)
 	}
 	h.journal = journal
-	h.journalIntact = true
 	return nil
 }
 
@@ -125,14 +130,17 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		h.ready = nil
 	}
 
-	if evt.Type != "qr" {
-		if h.journal != nil && h.journalIntact {
-			ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
-			if err := h.journal.AppendJournalEvent(ctx, h.epoch, evt); err != nil {
-				h.journalIntact = false
-			}
-			cancel()
+	if h.journal != nil {
+		// Every seq is journaled (QR without its code) so gap recovery can detect holes.
+		journaled := evt
+		if journaled.Type == "qr" {
+			journaled.Data = nil
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+		_ = h.journal.AppendJournalEvent(ctx, h.epoch, journaled)
+		cancel()
+	}
+	if evt.Type != "qr" {
 		h.history = append(h.history, evt)
 		if len(h.history) > maxReplayEvents {
 			evicted := len(h.history) - maxReplayEvents
@@ -141,43 +149,149 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		}
 	}
 
-	for ch := range h.subs {
-		select {
-		case ch <- evt:
-		default:
-			// Never drop silently: disconnect so the client resumes from its cursor.
-			delete(h.subs, ch)
-			close(ch)
+	for ch, sub := range h.subs {
+		if sub.heldCursor == "" {
+			h.send(ch, evt)
+			continue
+		}
+		if evt.Type != "ready" {
+			// Without its cursor so the client keeps resuming from the held position.
+			h.send(ch, BridgeEvent{Type: evt.Type, Data: evt.Data})
+			continue
+		}
+		replay, ok := h.replayFrom(sub.heldCursor)
+		sub.heldCursor = ""
+		for _, replayed := range replay {
+			if !h.send(ch, replayed) {
+				break
+			}
+		}
+		if !ok {
+			h.drop(ch)
 		}
 	}
 }
 
-// replayGap reports events after cursor (epoch, seq) that the replay ring no longer
-// holds, recovered from the journal, preceded by an explicit replay_gap event.
-func (h *EventHub) replayGap(epoch string, seq uint64, reason string) []BridgeEvent {
-	var recovered []BridgeEvent
-	complete := false
-	if h.journal != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
-		evts, cursorKnown, err := h.journal.JournalEventsAfter(ctx, epoch, seq)
-		cancel()
-		complete = err == nil && cursorKnown && h.journalIntact
-		for _, evt := range evts {
-			evtEpoch, _, _ := splitEventCursor(evt.ID)
-			if evtEpoch == h.epoch && evt.Seq > h.evictedThrough {
-				break
-			}
-			if gapReplayableEventTypes[evt.Type] {
-				recovered = append(recovered, evt)
+// send never drops an event silently: a subscriber that cannot keep up is
+// disconnected so it resumes from its cursor.
+func (h *EventHub) send(ch chan BridgeEvent, evt BridgeEvent) bool {
+	if _, ok := h.subs[ch]; !ok {
+		return false
+	}
+	select {
+	case ch <- evt:
+		return true
+	default:
+		h.drop(ch)
+		return false
+	}
+}
+
+func (h *EventHub) drop(ch chan BridgeEvent) {
+	if _, ok := h.subs[ch]; ok {
+		delete(h.subs, ch)
+		close(ch)
+	}
+}
+
+func (h *EventHub) cursorHasGap(cursor string) bool {
+	epoch, seq, ok := splitEventCursor(cursor)
+	return ok && (epoch != h.epoch || seq < h.evictedThrough)
+}
+
+func (h *EventHub) readyAndHistory() []BridgeEvent {
+	var replay []BridgeEvent
+	if h.ready != nil && (len(h.history) == 0 || h.ready.Seq < h.history[0].Seq) {
+		replay = append(replay, *h.ready)
+	}
+	return append(replay, h.history...)
+}
+
+// replayFrom returns the events a subscriber resuming from cursor has not seen, in
+// publish order. ok is false when the journal could not be read: the subscriber must
+// then be closed after the gap notice so it retries from the same cursor.
+func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
+	epoch, seq, hasCursor := splitEventCursor(cursor)
+	if !hasCursor {
+		return h.readyAndHistory(), true
+	}
+	if !h.cursorHasGap(cursor) {
+		for _, evt := range h.history {
+			if evt.Seq > seq {
+				replay = append(replay, evt)
 			}
 		}
+		return replay, true
 	}
-	gap := BridgeEvent{Type: "replay_gap", Data: map[string]any{
-		"reason":    reason,
-		"recovered": len(recovered),
-		"complete":  complete,
-	}}
-	return append([]BridgeEvent{gap}, recovered...)
+
+	reason := "evicted"
+	if epoch != h.epoch {
+		reason = "restarted"
+	}
+	gap, recovered, ok := h.recoverGap(epoch, seq, reason)
+	replay = []BridgeEvent{gap}
+	if !ok {
+		return replay, false
+	}
+	var current []BridgeEvent
+	for _, evt := range recovered {
+		if evtEpoch, _, _ := splitEventCursor(evt.ID); evtEpoch == h.epoch {
+			current = append(current, evt)
+		} else {
+			replay = append(replay, evt)
+		}
+	}
+	if reason == "restarted" {
+		current = append(current, h.readyAndHistory()...)
+	} else {
+		current = append(current, h.history...)
+	}
+	sort.SliceStable(current, func(i, j int) bool { return current[i].Seq < current[j].Seq })
+	return append(replay, current...), true
+}
+
+// recoverGap reads chat events after cursor (epoch, seq) that are no longer in the
+// replay ring. complete is false unless the journal holds the cursor and every seq
+// after it, up to the oldest event still in the ring.
+func (h *EventHub) recoverGap(epoch string, seq uint64, reason string) (gap BridgeEvent, recovered []BridgeEvent, ok bool) {
+	details := map[string]any{"reason": reason, "recovered": 0, "complete": false}
+	gap = BridgeEvent{Type: "replay_gap", Data: details}
+	if h.journal == nil {
+		return gap, nil, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+	evts, cursorKnown, err := h.journal.JournalEventsAfter(ctx, epoch, seq)
+	cancel()
+	if err != nil {
+		details["retry"] = true
+		return gap, nil, false
+	}
+
+	contiguous := cursorKnown
+	nextSeq := map[string]uint64{epoch: seq + 1}
+	for _, evt := range evts {
+		evtEpoch, _, _ := splitEventCursor(evt.ID)
+		if evtEpoch == h.epoch && evt.Seq > h.evictedThrough {
+			break
+		}
+		want, seen := nextSeq[evtEpoch]
+		if !seen {
+			want = 1
+		}
+		if evt.Seq != want {
+			contiguous = false
+		}
+		nextSeq[evtEpoch] = evt.Seq + 1
+		if gapReplayableEventTypes[evt.Type] {
+			recovered = append(recovered, evt)
+		}
+	}
+	if next, seen := nextSeq[h.epoch]; h.evictedThrough > 0 && (!seen || next <= h.evictedThrough) {
+		contiguous = false
+	}
+	details["recovered"] = len(recovered)
+	details["complete"] = contiguous
+	return gap, recovered, true
 }
 
 func (h *EventHub) Subscribe(buffer int) (<-chan BridgeEvent, func()) {
@@ -190,36 +304,15 @@ func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan Bridge
 	}
 
 	h.mu.Lock()
+	sub := &eventSubscriber{}
 	var replay []BridgeEvent
-	cursorEpoch, lastSeq, hasCursor := splitEventCursor(cursor)
-	if hasCursor && cursorEpoch == h.epoch {
-		if lastSeq < h.evictedThrough {
-			replay = h.replayGap(cursorEpoch, lastSeq, "evicted")
-		}
-		for _, evt := range h.history {
-			if evt.Seq > lastSeq {
-				replay = append(replay, evt)
-			}
-		}
+	ok := true
+	if h.ready == nil && h.cursorHasGap(cursor) {
+		sub.heldCursor = strings.TrimSpace(cursor)
 	} else {
-		if hasCursor {
-			replay = h.replayGap(cursorEpoch, lastSeq, "restarted")
-		}
-		readyInHistory := false
-		if h.ready != nil {
-			for _, evt := range h.history {
-				if evt.Seq == h.ready.Seq {
-					readyInHistory = true
-					break
-				}
-			}
-			if !readyInHistory {
-				replay = append(replay, *h.ready)
-			}
-		}
-		replay = append(replay, h.history...)
+		replay, ok = h.replayFrom(cursor)
 	}
-	if h.lastQR != "" {
+	if ok && h.lastQR != "" {
 		replay = append(replay, BridgeEvent{
 			Type: "qr",
 			Data: map[string]any{"qr": h.lastQR},
@@ -229,15 +322,16 @@ func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan Bridge
 	for _, evt := range replay {
 		ch <- evt
 	}
-	h.subs[ch] = struct{}{}
+	if ok {
+		h.subs[ch] = sub
+	} else {
+		close(ch)
+	}
 	h.mu.Unlock()
 
 	cancel := func() {
 		h.mu.Lock()
-		if _, ok := h.subs[ch]; ok {
-			delete(h.subs, ch)
-			close(ch)
-		}
+		h.drop(ch)
 		h.mu.Unlock()
 	}
 	return ch, cancel

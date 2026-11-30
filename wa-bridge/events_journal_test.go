@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -19,6 +20,7 @@ func newJournaledHub(t *testing.T, store *BridgeStore) *EventHub {
 func TestEventHubRecoversEvictedEventsFromJournal(t *testing.T) {
 	store, _ := newTestBridgeStore(t)
 	hub := newJournaledHub(t, store)
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
 	cursor := publishMessage(hub, "dm-before-outage")
 	publishMessage(hub, "scam-dm-during-outage")
 	for i := 0; i < maxReplayEvents+40; i++ {
@@ -93,6 +95,7 @@ func TestEventHubMarksGapIncompleteWhenJournalPrunedPastCursor(t *testing.T) {
 	}
 	store.maxJournalEvents = 3
 	hub := newJournaledHub(t, store)
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
 	cursor := publishMessage(hub, "dm-before-outage")
 	for i := 0; i < maxReplayEvents+5; i++ {
 		publishMessage(hub, fmt.Sprintf("later-%d", i))
@@ -106,5 +109,116 @@ func TestEventHubMarksGapIncompleteWhenJournalPrunedPastCursor(t *testing.T) {
 	}
 	if gap, _ := got[0].Data.(map[string]any); gap["complete"] != false {
 		t.Fatalf("journal pruned past the cursor must report an incomplete gap, got %+v", gap)
+	}
+}
+
+func TestEventHubHoldsGapReplayUntilBridgeIsReady(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	oldHub := newJournaledHub(t, store)
+	oldHub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(oldHub, "dm-before-restart")
+	publishMessage(oldHub, "unblock-vote-before-crash")
+
+	newHub := newJournaledHub(t, store)
+	ch, cancel := newHub.SubscribeWithCursor(8, cursor.ID)
+	defer cancel()
+	if got, _ := drainEvents(t, ch); len(got) != 0 {
+		t.Fatalf("gap replay must wait for ready, got %+v", got)
+	}
+	newHub.Publish(BridgeEvent{Type: "qr", Data: map[string]any{"qr": "code"}})
+	got, _ := drainEvents(t, ch)
+	if len(got) != 1 || got[0].Type != "qr" || got[0].ID != "" {
+		t.Fatalf("held subscriber must get connection events without a cursor, got %+v", got)
+	}
+
+	newHub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	got, _ = drainEvents(t, ch)
+	var types []string
+	for _, evt := range got {
+		types = append(types, evt.Type)
+	}
+	if fmt.Sprint(types) != "[replay_gap message ready]" || messageIDs(got)[0] != "unblock-vote-before-crash" {
+		t.Fatalf("expected gap, recovered event, then ready once the bridge is ready, got %v", types)
+	}
+}
+
+type failingJournal struct{ EventJournal }
+
+func (failingJournal) JournalEventsAfter(context.Context, string, uint64) ([]BridgeEvent, bool, error) {
+	return nil, false, errors.New("database is locked")
+}
+
+func TestEventHubClosesStreamWhenJournalUnreadable(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	hub := NewEventHub()
+	if err := hub.SetJournal(context.Background(), failingJournal{store}); err != nil {
+		t.Fatalf("SetJournal: %v", err)
+	}
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(hub, "dm-before-outage")
+	for i := 0; i < maxReplayEvents+1; i++ {
+		publishMessage(hub, fmt.Sprintf("later-%d", i))
+	}
+
+	ch, cancel := hub.SubscribeWithCursor(1, cursor.ID)
+	defer cancel()
+	got, closed := drainEvents(t, ch)
+	if !closed || len(got) != 1 || got[0].Type != "replay_gap" {
+		t.Fatalf("unreadable journal must send only the gap and close so the client retries the same cursor, got closed=%v %+v", closed, got)
+	}
+	if gap, _ := got[0].Data.(map[string]any); gap["retry"] != true || gap["complete"] != false {
+		t.Fatalf("expected retryable incomplete gap, got %+v", gap)
+	}
+}
+
+func TestEventHubMarksGapIncompleteWhenJournalHasHole(t *testing.T) {
+	store, db := newTestBridgeStore(t)
+	hub := newJournaledHub(t, store)
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(hub, "dm-before-outage")
+	lost := publishMessage(hub, "dm-never-journaled")
+	for i := 0; i < maxReplayEvents+1; i++ {
+		publishMessage(hub, fmt.Sprintf("later-%d", i))
+	}
+	if _, err := db.Exec(`DELETE FROM bridge_event_journal WHERE seq = $1`, int64(lost.Seq)); err != nil {
+		t.Fatalf("delete journal row: %v", err)
+	}
+
+	ch, cancel := hub.SubscribeWithCursor(1, cursor.ID)
+	defer cancel()
+	got, _ := drainEvents(t, ch)
+	if gap, _ := got[0].Data.(map[string]any); got[0].Type != "replay_gap" || gap["complete"] != false {
+		t.Fatalf("a missing journal seq must make the gap incomplete, got %+v", got[0])
+	}
+}
+
+func TestEventHubRestartReplayKeepsCursorOrder(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	oldHub := newJournaledHub(t, store)
+	oldHub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(oldHub, "dm-before-restart")
+
+	newHub := newJournaledHub(t, store)
+	newHub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	for i := 0; i < maxReplayEvents+10; i++ {
+		publishMessage(newHub, fmt.Sprintf("after-restart-%d", i))
+	}
+
+	ch, cancel := newHub.SubscribeWithCursor(1, cursor.ID)
+	defer cancel()
+	got, _ := drainEvents(t, ch)
+	if gap, _ := got[0].Data.(map[string]any); got[0].Type != "replay_gap" || gap["complete"] != true {
+		t.Fatalf("expected complete gap, got %+v", got[0])
+	}
+	if got[1].Type != "ready" {
+		t.Fatalf("evicted ready must replay before the events published after it, got %+v", got[1])
+	}
+	for i := 2; i < len(got); i++ {
+		if got[i].Seq != got[i-1].Seq+1 {
+			t.Fatalf("replay must be in cursor order, seq %d after %d", got[i].Seq, got[i-1].Seq)
+		}
+	}
+	if len(got) != maxReplayEvents+12 {
+		t.Fatalf("expected gap + ready + %d DMs, got %d events", maxReplayEvents+10, len(got))
 	}
 }
