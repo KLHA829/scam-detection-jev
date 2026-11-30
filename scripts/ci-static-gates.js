@@ -117,9 +117,127 @@ function gateVerifyAliasRedirect() {
   pass('verify-scam-detection-jev alias still redirects to verify-scam-bot');
 }
 
+function gateAgentsMdPaths() {
+  const text = readRepo('AGENTS.md');
+  const missing = [];
+
+  for (const match of text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+    let target = match[1];
+    if (/^https?:\/\//.test(target) || target.startsWith('#')) continue;
+    target = target.split('#')[0];
+    if (target && !fs.existsSync(path.join(ROOT, target))) {
+      missing.push(`link target ${target}`);
+    }
+  }
+
+  const tableSection = text.split('## Where things live')[1];
+  const table = tableSection ? tableSection.split(/\r?\n## /)[0] : '';
+  const cells = [];
+  for (const line of table.split(/\r?\n/)) {
+    if (!line.startsWith('|') || /^\|[\s-|]*\|$/.test(line)) continue;
+    const first = line.split('|')[1] || '';
+    if (first.trim() === 'Path') continue;
+    for (const part of first.split(',')) {
+      const ticked = part.trim().match(/^`(.+)`$/);
+      if (ticked) cells.push(ticked[1]);
+    }
+  }
+
+  const enforcementLine = text.split(/\r?\n/).find((line) => line.includes('Enforcement:'));
+  if (enforcementLine) {
+    for (const match of enforcementLine.matchAll(/`([^`]+)`/g)) {
+      cells.push(match[1]);
+    }
+  }
+
+  for (const cell of cells) {
+    if (!fs.existsSync(path.join(ROOT, cell))) {
+      missing.push(`file map path ${cell}`);
+    }
+  }
+
+  if (missing.length > 0) {
+    fail(`AGENTS.md references missing paths: ${missing.join(', ')}`);
+  } else {
+    pass('AGENTS.md file map and links resolve on disk');
+  }
+}
+
+function walkProductionJs(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkProductionJs(file));
+    } else if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.endsWith('.test.js')) {
+      out.push(path.normalize(file));
+    }
+  }
+  return out;
+}
+
+function resolveRequireTarget(fromFile, specifier) {
+  const base = path.resolve(path.dirname(fromFile), specifier);
+  for (const candidate of [base, `${base}.js`, path.join(base, 'index.js')]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return path.normalize(candidate);
+    }
+  }
+  return null;
+}
+
+function gateNoCircularRequires() {
+  const files = [
+    path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
+    ...walkProductionJs(path.join(ROOT, 'lib')),
+  ];
+  const fileSet = new Set(files);
+  const edges = new Map();
+
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8');
+    const targets = [];
+    for (const match of text.matchAll(/require\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g)) {
+      const target = resolveRequireTarget(file, match[1]);
+      if (target && fileSet.has(target)) targets.push(target);
+    }
+    edges.set(file, targets);
+  }
+
+  const visiting = new Set();
+  const visited = new Set();
+  const stack = [];
+  /** @type {string[] | null} */
+  let cycle = null;
+
+  function dfs(file) {
+    if (cycle || visited.has(file)) return;
+    if (visiting.has(file)) {
+      cycle = stack.slice(stack.indexOf(file)).concat(file);
+      return;
+    }
+    visiting.add(file);
+    stack.push(file);
+    for (const target of edges.get(file) || []) dfs(target);
+    stack.pop();
+    visiting.delete(file);
+    visited.add(file);
+  }
+
+  for (const file of files) dfs(file);
+
+  if (cycle) {
+    fail(`circular require() dependency: ${cycle.map((file) => path.relative(ROOT, file)).join(' -> ')}`);
+  } else {
+    pass('no circular require() dependencies in production JS');
+  }
+}
+
 gateScorePrimaryDocs();
 gateContextLlmDefault();
 gateVerifyAliasRedirect();
+gateAgentsMdPaths();
+gateNoCircularRequires();
 
 if (failures > 0) {
   console.error(`ci-static-gates: ${failures} gate(s) failed`);
