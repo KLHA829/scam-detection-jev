@@ -13,10 +13,14 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `whatsapp-bot.js` | WhatsApp client orchestration (transport-agnostic) |
 | `wa-bridge/`, `lib/wa-transport/` | pure-Go `whatsmeow` + SQLite loopback HTTP/SSE sidecar (no Chromium/CGO) and JS adapter |
 | `lib/handle-incoming.js` | inbound pipeline: structural link check → mask → LLM → block/operator policy |
+| `lib/operator-handlers.js` | self-chat operator setup/review/unblock polls, commands, and action notices |
 | `jevlike_serve.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required) and HTTP client (`createMaskClient`) |
 | `lib/link-rules.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
 | `lib/context-llm.js`, `lib/llm-review.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**) and single-message fallback review |
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
+| `lib/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
+| `lib/operator-commands.js`, `lib/bot-contact-names.js`, `lib/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
+| `lib/mini-whatsapp.js`, `lib/mini-whatsapp-ui.js`, `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
 
 ## Invariants — do not break
@@ -31,12 +35,14 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 
 ## Commands
 
-- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder).
+- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`.
+- `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.
 - `node scripts/legit-fpr.js` — false-positive report on `fixtures/legit-messages.json` (`lib/legit-fpr.test.js` in `npm test` compares vs `fixtures/legit-fpr-baseline.json`; `--update-baseline` only for intended changes).
 - `.venv/bin/python scripts/eval_pii_mask.py --checkpoint models/jevlike_hf_pii_mask.pt` — lab-only PII mask eval (not in offline CI).
 - `npm run wa-bridge:build` — build pure-Go `wa-bridge/` (`CGO_ENABLED=0`; supports `--goos`/`--goarch`); run before `npm start`.
+- `(cd wa-bridge && go vet ./... && go test ./...)` — verify Go `whatsmeow` sidecar.
 - `npm run test:e2e:boot` / `npm run test:e2e:boot:whatsmeow` — Chromium-free boot smoke waiting for QR (**never scan the QR**).
 - Live run: `python jevlike_serve.py` (or `npm run jevlike`) + `npm start` with `LLM_REVIEW_*` set; offline stub: `npm run stub`.
 
