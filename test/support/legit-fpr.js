@@ -28,6 +28,7 @@ function loadBaseline(file = BASELINE_PATH) {
  */
 async function runLegitMessage(message, { savedContact }) {
   const llmCalls = [];
+  /** @type {(...args: any[]) => Promise<Response>} */
   const notScam = notScamLlmFetch({ action: 'no_action' });
   const out = await processIncomingMessage(
     {
@@ -45,6 +46,7 @@ async function runLegitMessage(message, { savedContact }) {
       llmReview: {
         enabled: true,
         apiUrl: 'http://llm.test/v1',
+        /** @type {(...args: any[]) => Promise<Response>} */
         fetchImpl: async (...args) => {
           llmCalls.push(args);
           return notScam(...args);
