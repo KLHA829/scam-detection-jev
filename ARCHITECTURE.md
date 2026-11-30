@@ -1,0 +1,131 @@
+# ARCHITECTURE.md — scam-detection-jev
+
+System layout of the local WhatsApp scam-filter bot. See PRODUCT.md for user
+value and FP/FN posture, DESIGN_DECISIONS.md for rationale, and AGENTS.md for
+the enforced invariants.
+
+## Processes
+
+Three cooperating processes on one machine; the only off-machine component is
+the operator-configured OpenAI-compatible LLM API.
+
+1. **Bot** — `node whatsapp-bot.js` (Node.js 20+). Transport-agnostic
+   orchestration; owns the inbound pipeline and all WhatsApp writes.
+2. **wa-bridge** — pure-Go `whatsmeow` sidecar (`wa-bridge/`, Go 1.26+,
+   `CGO_ENABLED=0`, no Chromium). Exposes a loopback HTTP/SSE API at
+   `WA_BRIDGE_URL` (default `127.0.0.1:8767`, bearer-token auth). Holds the
+   WhatsApp session, poll options, and a recent-message cache in SQLite
+   `wa-bridge.db` (`WA_BRIDGE_DB_PATH`, `0600` on POSIX). Auto-spawned by the
+   bot unless `WA_BRIDGE_AUTO_START=0` points at an external sidecar.
+3. **jevlike worker** — `python jevlike_serve.py` (Python 3.11+, PyTorch or
+   ONNX Runtime CPU). Serves `POST /v1/mask` on `JEVLIKE_BASE_URL` (default
+   `127.0.0.1:8766`). Loads the frozen HF encoder
+   `hfl/chinese-roberta-wwm-ext` plus the PII mask head
+   `models/jevlike_hf_pii_mask.pt` (`JEVLIKE_MASK_CKPT`) and refuses to start
+   without it. It does not read `.env`.
+
+## Inbound pipeline (data flow)
+
+Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
+
+1. `wa-bridge` emits WhatsApp events over SSE → `lib/wa-transport/` adapter →
+   `whatsapp-bot.js` → `lib/handle-incoming.js`.
+2. **Filters** (`lib/filters.js`): drop `fromMe`, groups, notification types,
+   official WhatsApp names, `isMe`.
+3. **Structural link check** on the current message only
+   (`lib/link-rules.js`, `lib/malicious-hosts.js`): curated `malicious_host`
+   and `malicious_email_host` matches against `data/malicious-hosts.json`,
+   plus brand `lookalike_domain`. There are no natural-language
+   warning/intent regexes. Allowlisted `officialHosts` stay readable in the
+   prompt; curated hits attach a device-checked note without the raw
+   hostname. `data/threat-feed-hosts.json` (offline PhishTank snapshot) only
+   adds a prompt note — it never archives or blocks.
+4. **Mask** — `lib/jevlike-client.js` → `POST /v1/mask`; returned spans
+   become typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>` …; type
+   classified from span shape, identical values share one token per batch).
+   Mask failure or a missing PII head → skip the LLM, no archive or block
+   (fail closed).
+5. **LLM review** — `lib/context-llm.js` (default on: masked transcript of up
+   to `CONTEXT_LLM_MESSAGES` recent 1:1 bodies, including the operator's own
+   `user:` messages) or `lib/llm-review.js` single-message fallback when
+   `CONTEXT_LLM_ENABLED=0`. The API is configured by `LLM_REVIEW_*`. Archive
+   needs `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`) and, on a
+   first message from an unsaved sender, `strong: true` or a current-message
+   malicious-host match. A non-archive `pitch: true` only labels an unsaved
+   sender `（可疑推銷）` (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written
+   labels do not count as saved contacts).
+6. **Block policy** (`lib/block-policy.js`): an archive recommendation
+   upgrades to block (`封鎖·惡意域名` + mute + `blocks.jsonl` entry via
+   `BLOCK_LOG_PATH`) only for an unsaved sender with a current-message
+   malicious-host URL match and AI-confirmed scam. Models never auto-block.
+7. **Operator policy** (`lib/operator-mode.js`, `lib/review-queue.js`,
+   `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
+   unknown saved status (unresolved `@lid`, failed contact sync),
+   user-restored chats (`USER_RESTORED_CHATS_PATH`), and guided mode all
+   defer to the self-chat review card (封鎖並封存 / 只封存 / 留低).
+   Guided-mode Cantonese explanations are masked before their LLM call and
+   can never act. Automatic mode executes the decision and sends a receipt.
+   All WhatsApp writes are paced serially (`lib/wa-actions.js`,
+   `lib/action-pacer.js`, `WA_ACTION_GAP_MS` default 3 s).
+   `lib/llm-review-cooldown.js` skips ordinary re-review for
+   `LLM_REVIEW_COOLDOWN_MS` (default 10 min) after a deferred or successful
+   archive verdict; curated malicious-host hits bypass the cooldown.
+
+## Models and heuristics
+
+| Component | Kind | Role |
+|---|---|---|
+| `hfl/chinese-roberta-wwm-ext` + `jevlike_hf_pii_mask.pt` | Local token-classification head (PyTorch / ONNX FP32) | PII span detection behind `POST /v1/mask`; no jevlike score drives live actions. |
+| OpenAI-compatible chat LLM (`LLM_REVIEW_MODEL`, default `gpt-4o-mini`) | External API | Scam judgment on masked text only; recommends archive, never directly blocks. |
+| `lib/link-rules.js` | Structural heuristics | Host, lookalike, and email-domain evidence for the prompt; never an action by itself. |
+| `data/malicious-hosts.json` | Curated blocklist | The only automatic-block signal (exact/suffix URL match + unsaved sender + AI-confirmed scam). |
+| `data/threat-feed-hosts.json` | Offline PhishTank snapshot | Prompt evidence note only; manual/cron refresh via `scripts/update-threat-feeds.js`. |
+
+## Local state (all gitignored)
+
+`wa-bridge.db` (session + message cache), `wa-bridge-cursor.json`,
+`blocks.jsonl`, `bot-contact-names.json`, `user-restored-chats.json`,
+`operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`,
+`.env`. Relative paths resolve from the bot's working directory.
+
+## Offline test harness
+
+- `stub-jevlike.js` and `test/support/mask-spans-stub.js` — regex-based mask
+  stub for `npm test`; never imported by live code; no encoder download.
+- `lib/mini-whatsapp.js`, `lib/mini-whatsapp-ui.js`,
+  `scripts/mini-whatsapp.js` — local Mini-WhatsApp UI harness for end-to-end
+  drives without QR login.
+- `scripts/e2e-mock-http.js`, `scripts/mini-wa-smoke.js`,
+  `scripts/e2e-boot-qr.js` — HTTP-mock E2E, Mini-WA E2E, and the
+  best-effort QR-emission boot smoke (never scans the QR).
+
+## Protected evaluation boundaries
+
+These pin product behavior; editing them changes what the product accepts or
+rejects and requires owner approval (see `factory-policy.yaml`):
+
+- `fixtures/legit-messages.json` + `fixtures/legit-fpr-baseline.json` —
+  ~300-message false-positive corpus; `npm test` (`lib/legit-fpr.test.js`)
+  fails when the FP set changes.
+- `fixtures/review-eval-smoke.json` — mask→LLM transport smoke run in CI
+  (`node scripts/review-eval.js --llm dry --mode all`).
+- `fixtures/pii-mask-eval.json` and `scripts/eval_pii_mask.py` — lab-only PII
+  mask eval; not in offline CI.
+- `data/corpus/normalized/*.jsonl` — committed train/dev/holdout corpus
+  (UCI SMS, vanila434 elder-safety; schema and split policy in
+  `data/corpus/README.md`). Kept separate from the formal 366-row WhatsApp
+  eval corpus referenced there.
+- `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`,
+  `scripts/ci-static-gates.js` — lock the AGENTS.md invariants in CI.
+- `data/malicious-hosts.json`, `data/threat-feed-hosts.json` — curated
+  detection data; edits shift live detection behavior.
+
+## CI boundary
+
+`.github/workflows/test.yml` runs static-gates, `npm test` + review-eval dry
+smoke, python-torch (skipped tests fail the job), verify-smoke on Ubuntu and
+Windows, lint (eslint + ruff), typecheck, e2e, wa-bridge `go vet`/`go test
+-race` + cross-compile, a Docker build smoke, `npm audit` + `govulncheck`,
+then a `ci-gate` aggregator job. `update-threat-feeds.yml` and
+`whatsmeow-boot.yml` are auxiliary manual/scheduled flows. CI never runs live
+WhatsApp or live encoder weights.

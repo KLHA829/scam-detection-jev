@@ -1,0 +1,61 @@
+# factory-policy.yaml — autonomous software factory operating policy for
+# KLHA829/scam-detection-jev.
+#
+# This file is itself protected: editing it requires owner approval.
+# Scope of authority: factory workers may create branches under
+# `factory/` and open pull requests; they may never push to main, merge, or
+# self-approve. One PR solves exactly one problem (AGENTS.md).
+version: 1
+
+# Hard caps on factory execution.
+limits:
+  concurrency: 2          # max simultaneously active factory workers
+  repair_attempts: 2      # automated repair attempts per pull request
+  runtime_minutes: 45     # wall-clock cap per task
+
+# Branching rules for factory-produced work.
+branches:
+  prefix: "factory/"      # all factory branches must use this prefix
+  base: "main"            # branch from main; never force-push
+
+# Files factory workers may not edit without explicit owner approval.
+# A "!" entry is an allowlist exception to the pattern above it.
+protected_paths:
+  - ".github/workflows/**"
+  - "factory-policy.yaml"
+  - "fixtures/**"
+  - "data/corpus/**"
+  - "data/malicious-hosts.json"
+  - "data/threat-feed-hosts.json"
+  - "models/**"
+  - "lib/agent-trust.test.js"
+  - "lib/agents-invariants.test.js"
+  - "scripts/ci-static-gates.js"
+  - ".env"
+  - ".env.*"
+  - "!.env.example"
+  - "wa-bridge.db*"
+
+# Task classes the factory must refuse outright; they can never be delegated
+# to or completed by an automated worker.
+blocked_task_classes:
+  - "secret or credential changes"
+  - "authentication or permission logic changes"
+  - "destructive migrations or data deletion"
+  - "weakening tests, gates, or evaluation metrics"
+  - "direct pushes to main"
+  - "self-approval of pull requests"
+  - "merging pull requests"
+
+# Task classes that must pause for explicit owner approval before proceeding.
+owner_approval_required:
+  - "edits to protected_paths"
+  - "detection-threshold or precision/recall tradeoff changes (e.g. LLM_REVIEW_MIN_CONFIDENCE semantics, block/archive criteria, FPR baseline intent)"
+  - "product-scope ambiguity (PRODUCT.md OWNER TODO / Not yet specified gaps)"
+  - "high-risk changes (auth-adjacent state, transport/session handling, PII mask contract)"
+
+# Verification gate every factory PR must pass locally and in CI.
+verification:
+  command: "npm run check"
+  smoke: "node scripts/review-eval.js --llm dry --mode all"
+  notes: "Never weaken a check to make it pass; report failures against the base branch instead."
