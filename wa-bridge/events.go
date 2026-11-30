@@ -43,13 +43,14 @@ type BridgeEvent struct {
 }
 
 type EventHub struct {
-	mu      sync.Mutex
-	epoch   string
-	subs    map[chan BridgeEvent]*eventSubscriber
-	nextSeq uint64
-	history []BridgeEvent
-	lastQR  string
-	ready   *BridgeEvent
+	mu        sync.Mutex
+	epoch     string
+	subs      map[chan BridgeEvent]*eventSubscriber
+	nextSeq   uint64
+	history   []BridgeEvent
+	lastQR    string
+	ready     *BridgeEvent
+	seenReady bool
 	// evictedThrough is the highest seq dropped from history; a cursor below it has a gap.
 	evictedThrough uint64
 	journal        EventJournal
@@ -126,6 +127,7 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		h.lastQR = ""
 		copied := evt
 		h.ready = &copied
+		h.seenReady = true
 	case "disconnected":
 		h.lastQR = ""
 		h.ready = nil
@@ -237,6 +239,9 @@ func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 	if reason == "restarted" {
 		current = append(current, h.readyAndHistory()...)
 	} else {
+		if h.ready != nil && h.ready.Seq > seq && (len(h.history) == 0 || h.ready.Seq < h.history[0].Seq) {
+			current = append(current, *h.ready)
+		}
 		current = append(current, h.history...)
 	}
 	sort.SliceStable(current, func(i, j int) bool { return current[i].Seq < current[j].Seq })
@@ -296,14 +301,16 @@ func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan Bridge
 		buffer = 64
 	}
 
+	trimmedCursor := strings.TrimSpace(cursor)
+	_, _, validCursor := splitEventCursor(trimmedCursor)
 	h.mu.Lock()
 	sub := &eventSubscriber{}
 	var replay []BridgeEvent
 	ok := true
-	if h.ready == nil && h.cursorHasGap(cursor) {
-		sub.heldCursor = strings.TrimSpace(cursor)
+	if h.ready == nil && validCursor && (h.cursorHasGap(trimmedCursor) || h.seenReady) {
+		sub.heldCursor = trimmedCursor
 	} else {
-		replay, ok = h.replayFrom(cursor)
+		replay, ok = h.replayFrom(trimmedCursor)
 	}
 	if ok && h.lastQR != "" {
 		replay = append(replay, BridgeEvent{

@@ -229,3 +229,67 @@ func TestEventHubRestartReplayKeepsCursorOrder(t *testing.T) {
 		t.Fatalf("expected gap + ready + %d DMs, got %d events", maxReplayEvents+10, len(got))
 	}
 }
+
+func TestEventHubReplaysEvictedReadyOnSameEpochBurst(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	hub := newJournaledHub(t, store)
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(hub, "dm-before-disconnect")
+	hub.Publish(BridgeEvent{Type: "disconnected", Data: map[string]any{"reason": "net"}})
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	for i := 0; i < maxReplayEvents+10; i++ {
+		publishMessage(hub, fmt.Sprintf("after-reconnect-%d", i))
+	}
+
+	ch, cancel := hub.SubscribeWithCursor(1, cursor.ID)
+	defer cancel()
+	got, _ := drainEvents(t, ch)
+	if gap, _ := got[0].Data.(map[string]any); got[0].Type != "replay_gap" || gap["complete"] != true {
+		t.Fatalf("expected complete gap, got %+v", got[0])
+	}
+	if got[1].Type != "ready" {
+		t.Fatalf("evicted same-epoch ready after cursor must replay before burst DMs, got %+v", got[1])
+	}
+	for i := 2; i < len(got); i++ {
+		if got[i].Seq != got[i-1].Seq+1 {
+			t.Fatalf("replay must stay in cursor order, seq %d after %d", got[i].Seq, got[i-1].Seq)
+		}
+	}
+	if len(got) != maxReplayEvents+12 {
+		t.Fatalf("expected gap + ready + %d DMs, got %d events", maxReplayEvents+10, len(got))
+	}
+}
+
+func TestEventHubHoldsSameEpochResumeAfterDisconnectUntilReady(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	hub := newJournaledHub(t, store)
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	cursor := publishMessage(hub, "dm-before-disconnect")
+	hub.Publish(BridgeEvent{Type: "vote_update", Data: map[string]any{"parentMessageId": "poll-1"}})
+	hub.Publish(BridgeEvent{Type: "disconnected", Data: map[string]any{"reason": "net"}})
+
+	ch, cancel := hub.SubscribeWithCursor(8, cursor.ID)
+	defer cancel()
+	if got, closed := drainEvents(t, ch); closed || len(got) != 0 {
+		t.Fatalf("same-epoch resume while disconnected must wait for ready, got closed=%v %+v", closed, got)
+	}
+
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us"}})
+	if _, closed := drainEvents(t, ch); !closed {
+		t.Fatal("ready must close the held subscriber so it resumes from its cursor")
+	}
+
+	resumed, cancelResumed := hub.SubscribeWithCursor(8, cursor.ID)
+	defer cancelResumed()
+	got, closed := drainEvents(t, resumed)
+	if closed {
+		t.Fatal("resumed stream must stay open")
+	}
+	var types []string
+	for _, evt := range got {
+		types = append(types, evt.Type)
+	}
+	if fmt.Sprint(types) != "[vote_update disconnected ready]" {
+		t.Fatalf("expected [vote_update disconnected ready], got %v", types)
+	}
+}
