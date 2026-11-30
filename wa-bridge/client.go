@@ -1057,6 +1057,9 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 	if msg.GetStickerMessage() != nil {
 		return extractedMessage{msgType: "sticker"}
 	}
+	if structured, ok := extractStructuredMessage(msg); ok {
+		return structured
+	}
 	return extractedMessage{msgType: "unknown"}
 }
 
