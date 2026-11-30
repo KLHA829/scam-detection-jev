@@ -988,27 +988,13 @@ type extractedMessage struct {
 	isPollVote     bool
 }
 
+// unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
+// message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	cur := msg
-	for cur != nil {
-		switch {
-		case cur.GetDeviceSentMessage().GetMessage() != nil:
-			cur = cur.GetDeviceSentMessage().GetMessage()
-		case cur.GetEphemeralMessage().GetMessage() != nil:
-			cur = cur.GetEphemeralMessage().GetMessage()
-		case cur.GetViewOnceMessage().GetMessage() != nil:
-			cur = cur.GetViewOnceMessage().GetMessage()
-		case cur.GetViewOnceMessageV2().GetMessage() != nil:
-			cur = cur.GetViewOnceMessageV2().GetMessage()
-		case cur.GetEditedMessage().GetMessage() != nil:
-			cur = cur.GetEditedMessage().GetMessage()
-		case cur.GetPollCreationMessageV4().GetMessage() != nil:
-			cur = cur.GetPollCreationMessageV4().GetMessage()
-		default:
-			return cur
-		}
+	if msg == nil {
+		return nil
 	}
-	return nil
+	return (&events.Message{RawMessage: msg}).UnwrapRaw().Message
 }
 
 func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded bool) {
