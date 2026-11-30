@@ -32,9 +32,11 @@ const UNSET_ENV = [
 const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
 for (const key of UNSET_ENV) delete env[key];
 
+const cliArgs = process.argv.slice(2);
+
 const jsRun = spawnSync(
   process.execPath,
-  ['--require', './scripts/block-log-test-setup.js', '--test'],
+  ['--require', './scripts/block-log-test-setup.js', '--test', ...cliArgs],
   { stdio: 'inherit', env }
 );
 if (jsRun.error) {
@@ -43,6 +45,9 @@ if (jsRun.error) {
 }
 if (jsRun.status !== 0) {
   process.exit(jsRun.status === null ? 1 : jsRun.status);
+}
+if (cliArgs.length > 0) {
+  process.exit(0);
 }
 
 const pyRun = spawnSync(process.execPath, ['scripts/run-py-tests.js'], {

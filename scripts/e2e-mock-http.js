@@ -134,6 +134,8 @@ function createMockServer(requests, currentScenario) {
 
 let nextContactId = 0;
 
+/** @typedef {string | { _serialized: string }} E2eId */
+
 function makeFakeWhatsApp({
   body,
   savedContact = false,
@@ -146,6 +148,7 @@ function makeFakeWhatsApp({
   const events = [];
   const chatId = `${id}@c.us`;
   const chat = {
+    /** @type {E2eId} */
     id: chatId,
     isGroup: Boolean(isGroup),
   };
@@ -162,6 +165,7 @@ function makeFakeWhatsApp({
     from: chatId,
     body,
     type: 'chat',
+    /** @type {E2eId} */
     id: `msg-${id}`,
     notifyName: contact.pushname,
     async getChat() {
@@ -180,6 +184,7 @@ function makeFakeWhatsApp({
       events.push('mute');
       return true;
     },
+    /** @type {(chat?: any) => Promise<void>} */
     async archiveChat() {
       events.push('archive');
     },
@@ -252,7 +257,7 @@ async function executeScenario({
   });
   const chat = await fake.msg.getChat();
   const contact = await fake.msg.getContact();
-  const chatId = (chat.id && chat.id._serialized) || fake.msg.from;
+  const chatId = (chat.id && /** @type {{ _serialized?: string }} */ (chat.id)._serialized) || fake.msg.from;
 
   const { JevlikeClient } = require('../lib/jevlike-client');
   const { processIncomingMessage } = require('../lib/handle-incoming');
