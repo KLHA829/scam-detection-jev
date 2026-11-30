@@ -26,9 +26,9 @@ function listen(server) {
 
 function closeServer(server) {
   if (!server || !server.listening) return Promise.resolve();
-  return new Promise((resolve, reject) => {
+  return /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
     server.close((error) => (error ? reject(error) : resolve()));
-  });
+  }));
 }
 
 function readJson(req) {
