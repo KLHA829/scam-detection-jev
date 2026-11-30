@@ -12,9 +12,11 @@ It screens inbound 1:1 direct messages for scams: PII is masked on the local
 machine by a jevlike worker (`POST /v1/mask`), the masked text is judged by an
 OpenAI-compatible LLM, suspicious DMs are archived, and unsaved contacts are
 auto-blocked only on a curated malicious-host URL match confirmed by AI.
-Benign, `no_action`, and fail-closed outcomes produce no action at all; only
-suspicious cases that fall outside the automatic-action rules route to the
-operator's self-chat for review.
+Benign, `no_action`, and fail-closed outcomes never archive, block, or route
+to review — with one exception: a confident context-LLM `no_action` with
+`pitch: false` may clear a prior bot-written pitch label (never a
+user-saved name). Only suspicious cases that fall outside the
+automatic-action rules route to the operator's self-chat for review.
 
 ## Target users
 
@@ -67,12 +69,16 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   auto-blocked, or auto-labeled — suspicious results always go to the
   operator review card, even in automatic mode or before setup.
 - **A false archive is cheaper than a block** but still guarded: LLM archive
-  requires `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`); a first
-  message from an unsaved sender also needs `strong: true` or a
-  current-message curated malicious-host match; ordinary verdicts in
-  user-restored chats defer to review, though an unsaved sender with a
-  current-message curated malicious-host match can clear that deferral
-  after AI confirmation (guided mode still asks).
+  requires `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`). The
+  extra first-message gate applies only to the default context-LLM path
+  (`lib/context-llm.js`): a first message from an unsaved sender also needs
+  `strong: true` or a current-message curated malicious-host match. The
+  single-message fallback (`lib/llm-review.js`, `CONTEXT_LLM_ENABLED=0`)
+  has no `strong` field in its schema and archives on a scam verdict
+  meeting confidence. Ordinary verdicts in user-restored chats defer to
+  review, though an unsaved sender with a current-message curated
+  malicious-host match can clear that deferral after AI confirmation
+  (guided mode still asks).
 - **A false negative (missed scam) is the accepted trade-off**: mask failure,
   LLM errors, `unknown`, and low confidence all produce no action rather
   than a guess (fail closed).

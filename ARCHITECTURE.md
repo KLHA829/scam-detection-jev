@@ -11,7 +11,10 @@ WhatsApp Web itself (the external service `wa-bridge` connects to), the
 operator-configured OpenAI-compatible LLM API, and one-time setup downloads
 (the HF encoder `hfl/chinese-roberta-wwm-ext` and the PII head checkpoint).
 At runtime nothing else is sent off-machine — all state and the mask worker
-stay local.
+stay local. The only auxiliary maintenance traffic is the manual/cron
+PhishTank snapshot refresh (`scripts/update-threat-feeds.js`,
+`.github/workflows/update-threat-feeds.yml`), which runs outside the live
+message path.
 
 1. **Bot** — `node whatsapp-bot.js` (Node.js 20+). Transport-agnostic
    orchestration; owns the inbound pipeline and all WhatsApp writes.
@@ -53,11 +56,15 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    to `CONTEXT_LLM_MESSAGES` recent 1:1 bodies, including the operator's own
    `user:` messages) or `lib/llm-review.js` single-message fallback when
    `CONTEXT_LLM_ENABLED=0`. The API is configured by `LLM_REVIEW_*`. Archive
-   needs `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`) and, on a
-   first message from an unsaved sender, `strong: true` or a current-message
-   malicious-host match. A non-archive `pitch: true` only labels an unsaved
-   sender `（可疑推銷）` (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written
-   labels do not count as saved contacts).
+   needs `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`). Only the
+   context path adds a first-message gate (`applyContextLlmDecision`): on a
+   first message from an unsaved sender it also needs `strong: true` or a
+   current-message malicious-host match; the fallback schema has no
+   `strong` field and archives on a `scam` label meeting confidence. A
+   non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）`
+   (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count
+   as saved contacts; a confident context `no_action` with `pitch: false`
+   removes that bot-written label, never a user-saved name).
 6. **Block policy** (`lib/block-policy.js`): an archive recommendation
    upgrades to block (`封鎖·惡意域名` + mute + `blocks.jsonl` entry via
    `BLOCK_LOG_PATH`) only for an unsaved sender with a current-message
@@ -144,5 +151,8 @@ manual/scheduled flow; `whatsmeow-boot.yml` is manual/scheduled and also runs
 on PRs that touch its listed transport/boot paths (`wa-bridge/**`,
 `lib/wa-transport/**`, `whatsapp-bot.js`, `lib/operator-handlers.js`,
 `stub-jevlike.js`, `package*.json`, `scripts/e2e-boot-qr.js`,
-`scripts/build-wa-bridge.js`). CI never runs live
-WhatsApp or live encoder weights.
+`scripts/build-wa-bridge.js`, `.github/workflows/whatsmeow-boot.yml`). No CI
+job ever holds an authenticated WhatsApp session: `whatsmeow-boot.yml` is a
+best-effort QR-emission boot check that never scans the QR
+(`continue-on-error` on PRs), and `test.yml` runs entirely offline. CI never
+runs live encoder weights.
