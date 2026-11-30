@@ -59,7 +59,6 @@ const VALUE_FLAGS = new Set([
   '--env-file-if-exists',
   '--eval',
   '--experimental-config-file',
-  '--experimental-default-config-file',
   '--experimental-loader',
   '--experimental-package-map',
   '--experimental-sea-config',
