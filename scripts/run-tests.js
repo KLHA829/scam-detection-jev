@@ -27,6 +27,8 @@ const UNSET_ENV = [
   'WA_BRIDGE_TIMEOUT_MS',
   'WA_BRIDGE_DB_PATH',
   'WA_BRIDGE_CURSOR_PATH',
+  // Prevent a parent `node --test` context leaking into the child runner.
+  'NODE_TEST_CONTEXT',
 ];
 
 const TARGETING_FLAGS = new Set([

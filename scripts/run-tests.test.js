@@ -55,12 +55,18 @@ it('does not leak --env-file variables into the JS test child', () => {
   const fs = require('fs');
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-tests-env-'));
-  const envFile = path.join(dir, 'sentinel.env');
-  fs.writeFileSync(envFile, 'RUN_TESTS_ENV_FILE_SENTINEL=leaked\n');
-  const result = spawnSync(process.execPath, [
-    'scripts/run-tests.js',
-    `--env-file=${envFile}`,
-    'test/support/env-file-sentinel.test.js',
-  ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  try {
+    const envFile = path.join(dir, 'sentinel.env');
+    fs.writeFileSync(envFile, 'RUN_TESTS_ENV_FILE_SENTINEL=leaked\n');
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, [
+      'scripts/run-tests.js',
+      `--env-file=${envFile}`,
+      'test/support/env-file-sentinel.test.js',
+    ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8', env });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
