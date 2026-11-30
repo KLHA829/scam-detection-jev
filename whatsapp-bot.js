@@ -439,6 +439,8 @@ async function isSelfChatId(transport, chatId) {
 }
 
 async function handleSelfMessage(msg, deps) {
+  // Only typed text is a command; cards, polls and captions carry extracted text.
+  if (msg.type !== 'chat') return;
   const body = String(msg.body || '').trim();
   if (!shouldProcessSelfMessageBody(body, Boolean(msg.hasQuotedMsg))) return;
   const wid = selfWid(deps.transport);

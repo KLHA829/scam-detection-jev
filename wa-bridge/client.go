@@ -991,6 +991,8 @@ func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 			cur = cur.GetViewOnceMessageV2().GetMessage()
 		case cur.GetEditedMessage().GetMessage() != nil:
 			cur = cur.GetEditedMessage().GetMessage()
+		case cur.GetPollCreationMessageV4().GetMessage() != nil:
+			cur = cur.GetPollCreationMessageV4().GetMessage()
 		default:
 			return cur
 		}

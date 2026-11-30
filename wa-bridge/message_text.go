@@ -47,6 +47,9 @@ func extractStructuredMessage(msg *waE2E.Message) (extractedMessage, bool) {
 				parts = append(parts, row.GetTitle(), row.GetDescription())
 			}
 		}
+		for _, section := range l.GetProductListInfo().GetProductSections() {
+			parts = append(parts, section.GetTitle())
+		}
 		parts = append(parts, l.GetFooterText())
 		return reviewableMessage("list", l.GetContextInfo(), parts), true
 	}
@@ -212,14 +215,27 @@ func nativeFlowValueText(value any) []string {
 	return parts
 }
 
-// vcardTextProps are the vCard properties a contact card shows.
-var vcardTextProps = map[string]bool{
-	"FN": true, "ORG": true, "TITLE": true, "TEL": true, "EMAIL": true, "URL": true, "ADR": true, "NOTE": true,
+type vcardValueKind int
+
+const (
+	vcardURI vcardValueKind = iota
+	vcardText
+	vcardStructured
+)
+
+// vcardTextProps are the vCard properties a contact card shows. URI values
+// (links, numbers, addresses) stay whole; unescaped semicolons separate the
+// components of structured values only.
+var vcardTextProps = map[string]vcardValueKind{
+	"TEL": vcardURI, "EMAIL": vcardURI, "URL": vcardURI,
+	"FN": vcardText, "TITLE": vcardText, "NOTE": vcardText,
+	"ORG": vcardStructured, "ADR": vcardStructured,
 }
 
-// vcardValueText unescapes a vCard value; unescaped semicolons separate the
-// components of structured values such as ADR and ORG.
-var vcardValueText = strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`, ";", " ")
+var vcardUnescape = map[vcardValueKind]*strings.Replacer{
+	vcardText:       strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`),
+	vcardStructured: strings.NewReplacer(`\n`, " ", `\N`, " ", `\,`, ",", `\;`, ";", `\\`, `\`, ";", " "),
+}
 
 func contactText(c *waE2E.ContactMessage) []string {
 	parts := []string{c.GetDisplayName()}
@@ -233,9 +249,14 @@ func contactText(c *waE2E.ContactMessage) []string {
 		if _, prop, grouped := strings.Cut(name, "."); grouped {
 			name = prop
 		}
-		if vcardTextProps[strings.ToUpper(name)] {
-			parts = append(parts, strings.Join(strings.Fields(vcardValueText.Replace(value)), " "))
+		kind, shown := vcardTextProps[strings.ToUpper(name)]
+		if !shown {
+			continue
 		}
+		if unescape := vcardUnescape[kind]; unescape != nil {
+			value = unescape.Replace(value)
+		}
+		parts = append(parts, strings.Join(strings.Fields(value), " "))
 	}
 	return parts
 }
