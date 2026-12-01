@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -190,6 +191,19 @@ func TestForwardMessageAfterTextEditDropsOldLinkPreview(t *testing.T) {
 	}}
 	if len(*sent) != 1 || !proto.Equal((*sent)[0].msg, want) {
 		t.Fatalf("forwarded after edit = %v, want %v", *sent, want)
+	}
+}
+
+func TestForwardMessageNeverForwardsViewOnceMedia(t *testing.T) {
+	bridge, sent := newForwardTestBridge(t)
+	receive(bridge, "once-1", &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("Pay now"), MediaKey: []byte("media-key"), ViewOnce: proto.Bool(true)},
+	}}})
+	if _, err := bridge.ForwardMessage(context.Background(), "once-1", "85299990000@c.us"); !errors.Is(err, errNotForwardable) {
+		t.Fatalf("ForwardMessage view-once err = %v, want errNotForwardable", err)
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("view-once media was sent: %v", *sent)
 	}
 }
 

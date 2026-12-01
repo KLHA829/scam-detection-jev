@@ -74,7 +74,9 @@ func marshalContent(content *waE2E.Message) []byte {
 
 // forwardedCopy rebuilds a cached message as a WhatsApp forward: the same
 // content, with its ContextInfo replaced by forward metadata. Quotes and
-// mentions belong to the original chat and are not carried over.
+// mentions belong to the original chat and are not carried over. View-once
+// content stays inside its envelope, which has no ContextInfo, so like in
+// WhatsApp itself it is never forwarded.
 func forwardedCopy(raw []byte) (*waE2E.Message, error) {
 	msg := &waE2E.Message{}
 	if err := proto.Unmarshal(raw, msg); err != nil {

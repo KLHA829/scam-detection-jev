@@ -992,12 +992,19 @@ type extractedMessage struct {
 	editedTargetID string
 	isPollVote     bool
 	// content is the unwrapped message as received (for an edit, the edited
-	// content), kept so the message can be forwarded.
+	// content; view-once content stays wrapped), kept so the message can be forwarded.
 	content *waE2E.Message
 }
 
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	cur := msg
+	content, _ := unwrapE2EEnvelopes(msg)
+	return content
+}
+
+// unwrapE2EEnvelopes returns the content inside every envelope and whether one
+// of them marked it view-once.
+func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
+	cur, viewOnce := msg, false
 	for cur != nil {
 		switch {
 		case cur.GetDeviceSentMessage().GetMessage() != nil:
@@ -1005,18 +1012,18 @@ func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 		case cur.GetEphemeralMessage().GetMessage() != nil:
 			cur = cur.GetEphemeralMessage().GetMessage()
 		case cur.GetViewOnceMessage().GetMessage() != nil:
-			cur = cur.GetViewOnceMessage().GetMessage()
+			cur, viewOnce = cur.GetViewOnceMessage().GetMessage(), true
 		case cur.GetViewOnceMessageV2().GetMessage() != nil:
-			cur = cur.GetViewOnceMessageV2().GetMessage()
+			cur, viewOnce = cur.GetViewOnceMessageV2().GetMessage(), true
 		case cur.GetEditedMessage().GetMessage() != nil:
 			cur = cur.GetEditedMessage().GetMessage()
 		case cur.GetPollCreationMessageV4().GetMessage() != nil:
 			cur = cur.GetPollCreationMessageV4().GetMessage()
 		default:
-			return cur
+			return cur, viewOnce
 		}
 	}
-	return nil
+	return nil, viewOnce
 }
 
 func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded bool) {
@@ -1027,12 +1034,16 @@ func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded boo
 }
 
 func extractMessageContent(raw *waE2E.Message) extractedMessage {
-	msg := unwrapE2EMessage(raw)
+	msg, viewOnce := unwrapE2EEnvelopes(raw)
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
 	out := extractContent(msg)
-	if !out.isEdit {
+	switch {
+	case out.isEdit:
+	case viewOnce:
+		out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
+	default:
 		out.content = msg
 	}
 	return out
