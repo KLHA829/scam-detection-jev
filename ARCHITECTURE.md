@@ -19,17 +19,22 @@ message path.
 1. **Bot** — `node whatsapp-bot.js` (Node.js 20+). Transport-agnostic
    orchestration; owns the inbound pipeline and all WhatsApp writes.
 2. **wa-bridge** — pure-Go `whatsmeow` sidecar (`wa-bridge/`, Go 1.26+,
-   `CGO_ENABLED=0`, no Chromium). Exposes a loopback HTTP/SSE API at
-   `WA_BRIDGE_URL` (default `127.0.0.1:8767`, bearer-token auth). Holds the
-   WhatsApp session, poll options, and a recent-message cache in SQLite
-   `wa-bridge.db` (`WA_BRIDGE_DB_PATH`, `0600` on POSIX). Auto-spawned by the
-   bot unless `WA_BRIDGE_AUTO_START=0` points at an external sidecar.
+   `CGO_ENABLED=0`, no Chromium). Exposes a bearer-token-authenticated
+   loopback HTTP/SSE API and holds the WhatsApp session, poll options, and
+   recent-message cache in SQLite `wa-bridge.db` (`WA_BRIDGE_DB_PATH`,
+   `0600` on POSIX). By default the bot auto-spawns it on an ephemeral
+   `127.0.0.1` loopback port (or an explicit `WA_BRIDGE_URL` when
+   `WA_BRIDGE_AUTO_START=1`/`true`); setting `WA_BRIDGE_URL` or
+   `WA_BRIDGE_TOKEN` (or `WA_BRIDGE_AUTO_START=0`/`false`) switches to
+   external-sidecar mode, where the client defaults to
+   `http://127.0.0.1:8767` and requires `WA_BRIDGE_TOKEN`.
 3. **jevlike worker** — `python jevlike_serve.py` (Python 3.11+, PyTorch or
-   ONNX Runtime CPU). Serves `POST /v1/mask` on `JEVLIKE_BASE_URL` (default
-   `127.0.0.1:8766`). Loads the frozen HF encoder
-   `hfl/chinese-roberta-wwm-ext` plus the PII mask head
-   `models/jevlike_hf_pii_mask.pt` (`JEVLIKE_MASK_CKPT`) and refuses to start
-   without it. It does not read `.env`.
+   ONNX Runtime CPU). Binds `JEVLIKE_HOST` and `JEVLIKE_PORT` (default
+   `127.0.0.1:8766`) to serve `POST /v1/mask`, which `lib/jevlike-client.js`
+   calls via `JEVLIKE_BASE_URL` (default `http://127.0.0.1:8766`). Loads the
+   frozen HF encoder `hfl/chinese-roberta-wwm-ext` plus the PII mask head
+   `models/jevlike_hf_pii_mask.pt` (`JEVLIKE_MASK_CKPT`) and refuses to
+   start without it. It does not read `.env`.
 
 ## Inbound pipeline (data flow)
 
@@ -154,5 +159,7 @@ on PRs that touch its listed transport/boot paths (`wa-bridge/**`,
 `scripts/build-wa-bridge.js`, `.github/workflows/whatsmeow-boot.yml`). No CI
 job ever holds an authenticated WhatsApp session: `whatsmeow-boot.yml` is a
 best-effort QR-emission boot check that never scans the QR
-(`continue-on-error` on PRs), and `test.yml` runs entirely offline. CI never
-runs live encoder weights.
+(`continue-on-error` on PRs), and `test.yml`'s test suites run offline
+against local mocks with no live WhatsApp, external LLM, or encoder weights
+(workflow setup and `security` jobs still contact package/vulnerability
+registries for dependency installs, `npm audit`, and `govulncheck`).

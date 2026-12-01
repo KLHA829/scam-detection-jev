@@ -40,7 +40,11 @@ automatic-action rules route to the operator's self-chat for review.
 Documented behavior the product must deliver:
 
 1. Screen every non-ignored inbound 1:1 DM — including DMs from saved
-   contacts, since account-takeover scams arrive from hijacked numbers.
+   contacts, since account-takeover scams arrive from hijacked numbers —
+   except that per-chat cooldown (`LLM_REVIEW_COOLDOWN_MS`, default 10 min)
+   skips LLM review for ordinary messages after a deferred review
+   recommendation or automatic archive unless the current message matches
+   the curated malicious-host blocklist.
 2. Keep PII on the machine: mask before every external LLM call and fail
    closed when the mask worker is unavailable or the PII head is missing.
 3. Archive suspicious chats from unsaved senders automatically (automatic
@@ -80,8 +84,10 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   malicious-host match can clear that deferral after AI confirmation
   (guided mode still asks).
 - **A false negative (missed scam) is the accepted trade-off**: mask failure,
-  LLM errors, `unknown`, and low confidence all produce no action rather
-  than a guess (fail closed).
+  LLM errors, `unknown`, and low confidence never archive or block (fail
+  closed); on the default context-LLM path, however, an unsaved sender with
+  `pitch: true` can still receive a non-archiving `（可疑推銷）` label
+  without meeting the archive confidence threshold (`lib/context-llm.js`).
 - Measured today by `node scripts/legit-fpr.js`: ~300 legitimate messages
   (family, banks, delivery, clinics, government, forwarded anti-scam
   warnings; Chinese, English, and mixed) run through the real inbound
@@ -104,8 +110,11 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 - No image, voice, or OCR screening; conversation-level scoring beyond the
   context-LLM window is deferred.
 - No LLM-based PII redaction — the local mask head owns desensitisation.
-- Never block saved contacts; never block from a score, lookalike host, or
-  short link alone; no foreign-number hard archive.
+- Never auto-block saved contacts (if the operator explicitly chooses Block
+  on a self-chat review card, `lib/apply-review-choice.js` honors that
+  manual block without renaming the saved contact); never auto-block from a
+  score, lookalike host, or short link alone; no foreign-number hard
+  archive.
 - No group-chat handling (group messages are filtered out).
 - No CAPTCHA solving or scraping third-party sites.
 - No committing secrets or model weights (`.env`, `*.pt`, `wa-bridge.db*`).
