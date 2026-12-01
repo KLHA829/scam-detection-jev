@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -195,5 +196,37 @@ func TestForwardMessageSurvivesBridgeRestart(t *testing.T) {
 	want := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("HSBC"), ContextInfo: forwardedContext(1)}}
 	if !proto.Equal(got, want) {
 		t.Fatalf("forwarded after restart = %v, want %v", got, want)
+	}
+}
+
+func TestBridgeStoreAddsContentColumnToExistingCache(t *testing.T) {
+	ctx := context.Background()
+	db, err := openBridgeSQLite(ctx, filepath.Join(t.TempDir(), "old.db"))
+	if err != nil {
+		t.Fatalf("openBridgeSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bridge_messages (
+		msg_id TEXT PRIMARY KEY, chat_jid TEXT NOT NULL, sender_jid TEXT NOT NULL,
+		from_me INTEGER NOT NULL, msg_type TEXT NOT NULL DEFAULT 'chat', body TEXT NOT NULL, ts_unix INTEGER NOT NULL)`); err != nil {
+		t.Fatalf("create old schema: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO bridge_messages VALUES ('old-1', 'a@c.us', 'a@c.us', 0, 'chat', 'hi', 1)`); err != nil {
+		t.Fatalf("insert old row: %v", err)
+	}
+	store, err := NewBridgeStore(ctx, db)
+	if err != nil {
+		t.Fatalf("NewBridgeStore on old schema: %v", err)
+	}
+	old, found, err := store.GetMessage(ctx, "old-1")
+	if err != nil || !found || old.Content != nil {
+		t.Fatalf("old row = %+v found=%v err=%v, want found with no content", old, found, err)
+	}
+	if err := store.SaveMessage(ctx, StoredMessage{ID: "new-1", ChatJID: "a@c.us", SenderJID: "a@c.us", Body: "hi", Content: []byte{1, 2}}); err != nil {
+		t.Fatalf("SaveMessage: %v", err)
+	}
+	got, _, err := store.GetMessage(ctx, "new-1")
+	if err != nil || !bytes.Equal(got.Content, []byte{1, 2}) {
+		t.Fatalf("content = %v err=%v, want [1 2]", got.Content, err)
 	}
 }

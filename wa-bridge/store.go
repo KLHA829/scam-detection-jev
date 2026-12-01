@@ -27,6 +27,8 @@ type StoredMessage struct {
 	MsgType   string
 	Body      string
 	Timestamp time.Time
+	// Content is the marshalled waE2E.Message content, kept so the message can be forwarded as received.
+	Content []byte
 }
 
 type BridgeStore struct {
@@ -67,7 +69,8 @@ CREATE TABLE IF NOT EXISTS bridge_messages (
 	from_me INTEGER NOT NULL,
 	msg_type TEXT NOT NULL DEFAULT 'chat',
 	body TEXT NOT NULL,
-	ts_unix INTEGER NOT NULL
+	ts_unix INTEGER NOT NULL,
+	content BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_messages_chat_ts ON bridge_messages(chat_jid, ts_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_bridge_messages_ts ON bridge_messages(ts_unix);
@@ -142,7 +145,7 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 	}
 	defer func() { _ = rows.Close() }()
 
-	hasMsgType := false
+	hasMsgType, hasContent := false, false
 	for rows.Next() {
 		var (
 			cid        int
@@ -155,8 +158,11 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
 			return fmt.Errorf("scan bridge_messages column: %w", err)
 		}
-		if name == "msg_type" {
+		switch name {
+		case "msg_type":
 			hasMsgType = true
+		case "content":
+			hasContent = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -165,6 +171,11 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 	if !hasMsgType {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN msg_type TEXT NOT NULL DEFAULT 'unknown'`); err != nil {
 			return fmt.Errorf("migrate bridge_messages.msg_type: %w", err)
+		}
+	}
+	if !hasContent {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN content BLOB`); err != nil {
+			return fmt.Errorf("migrate bridge_messages.content: %w", err)
 		}
 	}
 	return nil
@@ -386,10 +397,10 @@ func (s *BridgeStore) SaveMessage(ctx context.Context, msg StoredMessage) error 
 	}
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = excluded.ts_unix`,
-		msg.ID, msg.ChatJID, msg.SenderJID, fromMe, msgType, msg.Body, ts.Unix(),
+		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = excluded.ts_unix, content = excluded.content`,
+		msg.ID, msg.ChatJID, msg.SenderJID, fromMe, msgType, msg.Body, ts.Unix(), msg.Content,
 	)
 	if err != nil {
 		return fmt.Errorf("save message: %w", err)
@@ -411,9 +422,9 @@ func (s *BridgeStore) GetMessage(ctx context.Context, msgID string) (StoredMessa
 	var tsUnix int64
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix FROM bridge_messages WHERE msg_id = ?`,
+		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content FROM bridge_messages WHERE msg_id = ?`,
 		msgID,
-	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
+	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredMessage{}, false, nil
 	}

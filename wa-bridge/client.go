@@ -991,6 +991,9 @@ type extractedMessage struct {
 	isEdit         bool
 	editedTargetID string
 	isPollVote     bool
+	// content is the unwrapped message as received (for an edit, the edited
+	// content), kept so the message can be forwarded.
+	content *waE2E.Message
 }
 
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
@@ -1028,6 +1031,14 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
+	out := extractContent(msg)
+	if !out.isEdit {
+		out.content = msg
+	}
+	return out
+}
+
+func extractContent(msg *waE2E.Message) extractedMessage {
 	if msg.GetPollUpdateMessage() != nil {
 		return extractedMessage{msgType: "poll_vote", isPollVote: true}
 	}
@@ -1041,6 +1052,7 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 				isForwarded:    inner.isForwarded,
 				isEdit:         true,
 				editedTargetID: pm.GetKey().GetID(),
+				content:        inner.content,
 			}
 		}
 		return extractedMessage{msgType: "protocol"}
@@ -1111,8 +1123,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			targetID = string(evt.Info.ID)
 		}
 		var prevBody any
+		var prevContent []byte
 		if prev, found, err := b.store.GetMessage(ctx, targetID); err == nil && found {
 			prevBody = prev.Body
+			prevContent = prev.Content
 		}
 		_ = b.store.SaveMessage(ctx, StoredMessage{
 			ID:        targetID,
@@ -1122,6 +1136,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			MsgType:   extracted.msgType,
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
+			Content:   marshalContent(editedContent(prevContent, extracted.content)),
 		})
 		if !publish {
 			return
@@ -1158,6 +1173,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		MsgType:   extracted.msgType,
 		Body:      extracted.body,
 		Timestamp: evt.Info.Timestamp,
+		Content:   marshalContent(storableContent(extracted.content)),
 	})
 
 	payload := map[string]any{
@@ -1447,21 +1463,14 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 	if err != nil {
 		return "", err
 	}
-	if !found {
+	if !found || len(stored.Content) == 0 {
 		return "", fmt.Errorf("%w: message %s not cached", errNotFound, messageID)
 	}
-	if stored.MsgType != "" && stored.MsgType != "chat" {
-		return "", fmt.Errorf("%w: cannot forward %s attachment as text", errUnsupportedMedia, stored.MsgType)
+	msg, err := forwardedCopy(stored.Content)
+	if err != nil {
+		return "", err
 	}
-	id, err := b.sendMessageFn(ctx, target, &waE2E.Message{
-		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String(stored.Body),
-			ContextInfo: &waE2E.ContextInfo{
-				IsForwarded:     proto.Bool(true),
-				ForwardingScore: proto.Uint32(1),
-			},
-		},
-	})
+	id, err := b.sendMessageFn(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("forward message: %w", err)
 	}
