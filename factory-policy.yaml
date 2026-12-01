@@ -36,6 +36,15 @@ branches:
 #     same-named dotenv files nested at any depth, not just at the root;
 #     "!.env.example" then un-protects same-named nested templates
 #     anywhere, including the committed root template.
+#   - CI enforces this file through the trusted `pull_request_target` workflow
+#     `.github/workflows/factory-policy.yml`, querying live PR labels and requiring
+#     `factory:protected-approved` to be applied by the repository owner directly on
+#     the evaluated head commit (and re-applied last after any subsequent commits or label changes).
+#   - Residual trust boundary: non-factory PRs without a `factory/` branch prefix
+#     or `factory:*` label are not blocked (for Dependabot/manual PR compatibility).
+#     On a single-owner repository where local workers share the owner's `gh`
+#     credentials, local worker compliance is additionally enforced by coordinator
+#     preflight, independent adversarial review, and owner-only merge approval.
 protected_paths:
   - ".github/workflows/**"
   - "factory-policy.yaml"
@@ -64,6 +73,8 @@ protected_paths:
   - "scripts/block-log-test-setup.js"
   - "scripts/ci-verify-smoke.sh"
   - "scripts/ci-static-gates.js"
+  - "scripts/check-factory-policy.js"
+  - "scripts/check-factory-policy.test.js"
   - "scripts/review-eval.js"
   - "scripts/legit-fpr.js"
   - "scripts/eval_pii_mask.py"
