@@ -22,12 +22,14 @@ message path.
    `CGO_ENABLED=0`, no Chromium). Exposes a bearer-token-authenticated
    loopback HTTP/SSE API and holds the WhatsApp session, poll options, and
    recent-message cache in SQLite `wa-bridge.db` (`WA_BRIDGE_DB_PATH`,
-   `0600` on POSIX). By default the bot auto-spawns it on an ephemeral
-   `127.0.0.1` loopback port (or an explicit `WA_BRIDGE_URL` when
-   `WA_BRIDGE_AUTO_START=1`/`true`); setting `WA_BRIDGE_URL` or
-   `WA_BRIDGE_TOKEN` (or `WA_BRIDGE_AUTO_START=0`/`false`) switches to
-   external-sidecar mode, where the client defaults to
-   `http://127.0.0.1:8767` and requires `WA_BRIDGE_TOKEN`.
+   `0600` on POSIX). Auto-start (`WA_BRIDGE_AUTO_START=1`/`true`, even
+   when a URL or token is set; or by default when neither `WA_BRIDGE_URL`
+   nor `WA_BRIDGE_TOKEN` is set) spawns the sidecar on `WA_BRIDGE_URL` if
+   set or an ephemeral `127.0.0.1` loopback port otherwise. External-sidecar
+   mode applies when `WA_BRIDGE_AUTO_START=0`/`false`, or when
+   `WA_BRIDGE_URL` or `WA_BRIDGE_TOKEN` is set without
+   `WA_BRIDGE_AUTO_START=1`/`true`, defaulting to `http://127.0.0.1:8767`
+   and requiring `WA_BRIDGE_TOKEN`.
 3. **jevlike worker** — `python jevlike_serve.py` (Python 3.11+, PyTorch or
    ONNX Runtime CPU). Binds `JEVLIKE_HOST` and `JEVLIKE_PORT` (default
    `127.0.0.1:8766`) to serve `POST /v1/mask`, which `lib/jevlike-client.js`
