@@ -38,8 +38,8 @@ branches:
 #     anywhere, including the committed root template.
 #   - CI enforces this file through the trusted `pull_request_target` workflow
 #     `.github/workflows/factory-policy.yml`, querying live PR labels and requiring
-#     `factory:protected-approved` to be applied by the repository owner and bound
-#     to the evaluated head commit SHA (pushing a new commit requires owner re-approval).
+#     `factory:protected-approved` to be applied by the repository owner directly on
+#     the evaluated head commit (and re-applied last after any subsequent commits or label changes).
 #   - Residual trust boundary: non-factory PRs without a `factory/` branch prefix
 #     or `factory:*` label are not blocked (for Dependabot/manual PR compatibility).
 #     On a single-owner repository where local workers share the owner's `gh`

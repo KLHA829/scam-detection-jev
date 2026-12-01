@@ -13,7 +13,6 @@ const {
   validatePolicy,
   loadAndValidatePolicy,
   parseLabelEventsJson,
-  parseCheckRunsJson,
   verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
@@ -1011,138 +1010,40 @@ test('git -z output preserves special filenames (backslash, quote, newline, spac
   }
 });
 
-test('parseCheckRunsJson accepts response object, slurp pages, and flat arrays while rejecting invalid inputs', () => {
-  const run1 = { id: 1, name: 'factory-policy', status: 'completed', conclusion: 'success' };
-  const run2 = { id: 2, name: 'factory-policy', status: 'completed', conclusion: 'failure' };
-  assert.deepEqual(parseCheckRunsJson(JSON.stringify({ total_count: 1, check_runs: [run1] })), [run1]);
-  assert.deepEqual(
-    parseCheckRunsJson(JSON.stringify([{ total_count: 2, check_runs: [run1] }, { total_count: 2, check_runs: [run2] }])),
-    [run1, run2]
-  );
-  assert.deepEqual(parseCheckRunsJson(JSON.stringify([run1, run2])), [run1, run2]);
-  assert.deepEqual(parseCheckRunsJson('[]'), []);
-
-  for (const bad of [
-    '',
-    '{}',
-    'null',
-    '123',
-    '[1]',
-    '[[{}]]',
-    '{"check_runs":[1]}',
-    '[{"check_runs":"bad"}]',
-    '[{"check_runs":[null]}]',
-  ]) {
-    assert.throws(() => parseCheckRunsJson(bad), undefined, bad || '<empty>');
-  }
-});
-
-test('verifyProtectedApprovalFromEvents and CLI bind factory:protected-approved strictly to the evaluated head commit', (t) => {
+test('verifyProtectedApprovalFromEvents fails closed on unrelated label actions and non-approval event actions', () => {
   const ownerEvent = {
     event: 'labeled',
     label: { name: 'factory:protected-approved' },
     actor: { login: 'KLHA829' },
   };
-  const ownerEventsJson = JSON.stringify([ownerEvent]);
   const labels = ['factory:protected-approved'];
-  const checkRun = (overrides) => ({
-    id: 100,
-    name: 'factory-policy',
-    head_sha: 'headB',
-    status: 'completed',
-    conclusion: 'success',
-    completed_at: '2026-12-01T10:00:00Z',
-    app: { slug: 'github-actions' },
-    ...overrides,
-  });
+  const baseCtx = { eventSender: 'KLHA829', headSha: 'headB', liveHeadSha: 'headB' };
 
-  // Unit assertions
-  assert.equal(
-    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-      eventAction: 'labeled',
-      eventLabel: 'factory:protected-approved',
-      eventSender: 'klha829',
-      headSha: 'headA',
-      liveHeadSha: 'headA',
-    }).approved,
-    true
-  );
-
-  for (const action of ['synchronize', 'opened', 'reopened']) {
-    const res = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-      eventAction: action,
-      eventLabel: '',
-      eventSender: 'KLHA829',
-      headSha: 'headB',
-      liveHeadSha: 'headB',
-      checkRuns: [checkRun({ head_sha: 'headB', conclusion: 'success' })],
-    });
-    assert.equal(res.approved, false, action);
-    assert.match(res.reason, new RegExp(`not bound to this ${action} head commit \\(headB\\)`));
+  // (a) unrelated labeled/unlabeled fail closed even though owner previously applied the approval label on the same head
+  for (const [eventAction, eventLabel] of [
+    ['labeled', 'factory:ready-to-merge'],
+    ['unlabeled', 'factory:in-progress'],
+    ['unlabeled', ''],
+  ]) {
+    const res = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...baseCtx, eventAction, eventLabel });
+    assert.equal(res.approved, false, `${eventAction} ${eventLabel}`);
+    assert.match(res.reason, /does not re-verify factory:protected-approved on commit headB/);
+    assert.match(res.reason, /must apply or re-apply factory:protected-approved last on the current head commit/);
   }
 
-  const stale = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-    eventAction: 'labeled',
-    eventLabel: 'factory:protected-approved',
-    eventSender: 'KLHA829',
-    headSha: 'headA',
-    liveHeadSha: 'headB',
-  });
-  assert.equal(stale.approved, false);
-  assert.match(stale.reason, /PR head moved from headA to headB/);
+  for (const eventAction of ['synchronize', 'opened', 'reopened']) {
+    const res = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...baseCtx, eventAction, eventLabel: '' });
+    assert.equal(res.approved, false, eventAction);
+    assert.match(res.reason, new RegExp(`not bound to this ${eventAction} head commit \\(headB\\)`));
+    assert.match(res.reason, /re-apply factory:protected-approved last on the current head commit/);
+  }
 
-  const wrongSender = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-    eventAction: 'labeled',
-    eventLabel: 'factory:protected-approved',
-    eventSender: 'worker-bot',
-    headSha: 'headA',
-    liveHeadSha: 'headA',
-  });
-  assert.equal(wrongSender.approved, false);
-  assert.match(wrongSender.reason, /sender worker-bot does not match repository owner KLHA829/);
+  const edited = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...baseCtx, eventAction: 'edited', eventLabel: '' });
+  assert.equal(edited.approved, false);
+  assert.match(edited.reason, /unsupported pull_request_target action "edited"/);
+  assert.match(edited.reason, /apply or re-apply factory:protected-approved last on the current head commit/);
 
-  const unknownAction = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-    eventAction: 'edited',
-    eventLabel: '',
-    eventSender: 'KLHA829',
-    headSha: 'headB',
-    liveHeadSha: 'headB',
-    checkRuns: [checkRun()],
-  });
-  assert.equal(unknownAction.approved, false);
-  assert.match(unknownAction.reason, /unsupported pull_request_target action/);
-
-  // Tie-breaking: newer failure overrides older success; higher numeric id wins on equal timestamp
-  assert.equal(
-    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-      eventAction: 'labeled',
-      eventLabel: 'factory:ready-to-merge',
-      eventSender: 'KLHA829',
-      headSha: 'headB',
-      liveHeadSha: 'headB',
-      checkRuns: [
-        checkRun({ id: 10, conclusion: 'success', completed_at: '2026-12-01T10:00:00Z' }),
-        checkRun({ id: 11, conclusion: 'failure', completed_at: '2026-12-01T10:05:00Z' }),
-      ],
-    }).approved,
-    false
-  );
-  assert.equal(
-    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
-      eventAction: 'labeled',
-      eventLabel: 'factory:ready-to-merge',
-      eventSender: 'KLHA829',
-      headSha: 'headB',
-      liveHeadSha: 'headB',
-      checkRuns: [
-        checkRun({ id: 10, conclusion: 'failure', completed_at: '2026-12-01T10:05:00Z' }),
-        checkRun({ id: 11, conclusion: 'success', completed_at: '2026-12-01T10:05:00Z' }),
-      ],
-    }).approved,
-    true
-  );
-
-  // CLI end-to-end assertions
+  // CLI coverage for unrelated labeled/unlabeled and non-approval actions
   const cliBase = [
     '--pr-check',
     '--json',
@@ -1150,119 +1051,249 @@ test('verifyProtectedApprovalFromEvents and CLI bind factory:protected-approved 
     '--changed-files=factory-policy.yaml',
     '--labels-json=["factory:protected-approved"]',
     '--repo-owner=KLHA829',
-    `--label-events-json=${ownerEventsJson}`,
+    `--label-events-json=${JSON.stringify([ownerEvent])}`,
+    '--head=headB',
+    '--live-head-sha=headB',
+    '--event-sender=KLHA829',
   ];
+  for (const [eventAction, eventLabel] of [
+    ['labeled', 'factory:ready-to-merge'],
+    ['unlabeled', 'factory:in-progress'],
+    ['unlabeled', ''],
+    ['synchronize', ''],
+    ['opened', ''],
+    ['reopened', ''],
+    ['edited', ''],
+  ]) {
+    const res = spawnPolicy([...cliBase, `--event-action=${eventAction}`, `--event-label=${eventLabel}`]);
+    assert.equal(res.status, 1, `${eventAction} ${eventLabel} should fail: ${res.stdout}${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.protectedApproved, false);
+    assert.match(parsed.violations.join('\n'), /factory:protected-approved last on the current head commit/);
+  }
+});
 
-  // Owner labels head A -> PASS
-  const labelPass = spawnPolicy([
-    ...cliBase,
+test('verifyProtectedApprovalFromEvents approves only owner-applied factory:protected-approved labeled event on the live head', () => {
+  const ownerEvent = {
+    event: 'labeled',
+    label: { name: 'factory:protected-approved' },
+    actor: { login: 'KLHA829' },
+  };
+  const labels = ['factory:protected-approved'];
+  const approveCtx = {
+    eventAction: 'labeled',
+    eventLabel: 'factory:protected-approved',
+    eventSender: 'klha829',
+    headSha: 'headA',
+    liveHeadSha: 'headA',
+  };
+
+  // (b) exact approval shape: labeled + factory:protected-approved + owner sender + owner activeActor + matching head
+  const approved = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', approveCtx);
+  assert.deepEqual(approved, { approved: true, actor: 'KLHA829', reason: null });
+
+  const upperSender = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...approveCtx, eventSender: 'KLHA829' });
+  assert.equal(upperSender.approved, true);
+
+  const nonOwnerActor = verifyProtectedApprovalFromEvents(
+    labels,
+    [{ ...ownerEvent, actor: { login: 'evilbot' } }],
+    'KLHA829',
+    approveCtx
+  );
+  assert.equal(nonOwnerActor.approved, false);
+  assert.match(nonOwnerActor.reason, /applied by evilbot.*repository owner KLHA829/);
+
+  for (const [desc, sender] of [['non-owner sender', 'worker-bot'], ['missing sender', '']]) {
+    const res = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...approveCtx, eventSender: sender });
+    assert.equal(res.approved, false, desc);
+    assert.match(res.reason, /does not match repository owner KLHA829/);
+  }
+
+  const stale = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+    ...approveCtx,
+    eventSender: 'KLHA829',
+    liveHeadSha: 'headB',
+  });
+  assert.equal(stale.approved, false);
+  assert.match(stale.reason, /PR head moved from headA to headB/);
+
+  // CLI: exact approval shape passes
+  const cliBase = [
+    '--pr-check',
+    '--json',
+    '--branch=factory/test',
+    '--changed-files=factory-policy.yaml',
+    '--labels-json=["factory:protected-approved"]',
+    '--repo-owner=KLHA829',
+    `--label-events-json=${JSON.stringify([ownerEvent])}`,
     '--head=headA',
     '--live-head-sha=headA',
     '--event-action=labeled',
     '--event-label=factory:protected-approved',
-    '--event-sender=KLHA829',
-  ]);
-  assert.equal(labelPass.status, 0, labelPass.stderr + labelPass.stdout);
-  assert.equal(JSON.parse(labelPass.stdout).protectedApproved, true);
+  ];
+  const pass = spawnPolicy([...cliBase, '--event-sender=klha829']);
+  assert.equal(pass.status, 0, pass.stderr + pass.stdout);
+  assert.equal(JSON.parse(pass.stdout).protectedApproved, true);
 
-  // synchronize, opened, reopened on head B with persisted owner label -> FAIL
-  for (const action of ['synchronize', 'opened', 'reopened']) {
-    const res = spawnPolicy([
-      ...cliBase,
-      '--head=headB',
-      '--live-head-sha=headB',
-      `--event-action=${action}`,
-      '--event-label=',
-      '--event-sender=KLHA829',
-    ]);
-    assert.equal(res.status, 1, `${action} should fail`);
-    const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.protectedApproved, false);
-    assert.match(parsed.violations.join('\n'), new RegExp(`not bound to this ${action} head commit`));
-  }
-
-  // Unrelated label when latest check-run on headB is failure or missing -> FAIL
-  for (const [desc, runsPayload] of [
-    ['missing check-runs', '[]'],
-    ['latest check-run failure', JSON.stringify([{ check_runs: [checkRun({ conclusion: 'failure' })] }])],
-    ['only check-run on old headA', JSON.stringify([{ check_runs: [checkRun({ head_sha: 'headA', conclusion: 'success' })] }])],
-    ['in_progress check-run only', JSON.stringify([{ check_runs: [checkRun({ status: 'in_progress', conclusion: null })] }])],
-    ['spoofed non-github-actions app', JSON.stringify([{ check_runs: [checkRun({ app: { slug: 'evil-app' } })] }])],
-  ]) {
-    const res = spawnPolicy([
-      ...cliBase,
-      '--head=headB',
-      '--live-head-sha=headB',
-      '--event-action=labeled',
-      '--event-label=factory:ready-to-merge',
-      '--event-sender=KLHA829',
-      `--check-runs-json=${runsPayload}`,
-    ]);
-    assert.equal(res.status, 1, `${desc} should fail`);
-    const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.protectedApproved, false);
-    assert.match(parsed.violations.join('\n'), /no prior passing factory-policy approval check exists/);
-  }
-
-  // Unrelated label with passing github-actions check-run on headB via --check-runs-file -> PASS
-  const checkRunsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-checks-')), 'checks.json');
-  t.after(() => fs.rmSync(path.dirname(checkRunsFile), { recursive: true, force: true }));
-  fs.writeFileSync(
-    checkRunsFile,
-    JSON.stringify([
-      {
-        total_count: 2,
-        check_runs: [
-          checkRun({ id: 1, conclusion: 'failure', completed_at: '2026-12-01T10:00:00Z' }),
-          checkRun({ id: 2, conclusion: 'success', completed_at: '2026-12-01T10:05:00Z' }),
-        ],
-      },
-    ])
-  );
-  const unrelatedPass = spawnPolicy([
-    ...cliBase,
-    '--head=headB',
-    '--live-head-sha=headB',
-    '--event-action=labeled',
-    '--event-label=factory:ready-to-merge',
-    '--event-sender=KLHA829',
-    `--check-runs-file=${checkRunsFile}`,
-  ]);
-  assert.equal(unrelatedPass.status, 0, unrelatedPass.stderr + unrelatedPass.stdout);
-  assert.equal(JSON.parse(unrelatedPass.stdout).protectedApproved, true);
-
-  // Stale head -> FAIL even on labeled factory:protected-approved
-  const staleCli = spawnPolicy([
-    ...cliBase,
-    '--head=headA',
-    '--live-head-sha=headB',
-    '--event-action=labeled',
-    '--event-label=factory:protected-approved',
-    '--event-sender=KLHA829',
-  ]);
+  const staleCli = spawnPolicy([...cliBase, '--event-sender=KLHA829', '--live-head-sha=headB']);
   assert.equal(staleCli.status, 1);
   assert.match(JSON.parse(staleCli.stdout).violations.join('\n'), /PR head moved from headA to headB/);
 
-  // Non-owner eventSender -> FAIL
-  const badSenderCli = spawnPolicy([
-    ...cliBase,
-    '--head=headA',
-    '--live-head-sha=headA',
-    '--event-action=labeled',
-    '--event-label=factory:protected-approved',
-    '--event-sender=some-worker',
-  ]);
+  const badSenderCli = spawnPolicy([...cliBase, '--event-sender=worker-bot']);
   assert.equal(badSenderCli.status, 1);
   assert.match(JSON.parse(badSenderCli.stdout).violations.join('\n'), /does not match repository owner KLHA829/);
 
-  // --check-runs-json and --check-runs-file together -> FAIL
-  const bothChecks = spawnPolicy([
-    ...cliBase,
-    '--check-runs-json=[]',
-    `--check-runs-file=${checkRunsFile}`,
+  const missingSenderCli = spawnPolicy([...cliBase, '--event-sender=']);
+  assert.equal(missingSenderCli.status, 1);
+  assert.match(JSON.parse(missingSenderCli.stdout).violations.join('\n'), /missing required value for --event-sender/);
+
+  const botActorEvents = JSON.stringify([{ ...ownerEvent, actor: { login: 'evilbot' } }]);
+  const botActorCli = spawnPolicy([
+    ...cliBase.filter((arg) => !arg.startsWith('--label-events-json=')),
+    `--label-events-json=${botActorEvents}`,
+    '--event-sender=KLHA829',
   ]);
-  assert.equal(bothChecks.status, 1);
-  assert.match(JSON.parse(bothChecks.stdout).violations.join('\n'), /cannot be used together/);
+  assert.equal(botActorCli.status, 1);
+  assert.match(JSON.parse(botActorCli.stdout).violations.join('\n'), /applied by evilbot/);
+});
+
+test('verifyProtectedApprovalFromEvents fails closed when owner, headSha, or liveHeadSha is missing for a non-empty eventAction', () => {
+  const ownerEvent = {
+    event: 'labeled',
+    label: { name: 'factory:protected-approved' },
+    actor: { login: 'KLHA829' },
+  };
+  const labels = ['factory:protected-approved'];
+  const ctx = {
+    eventAction: 'labeled',
+    eventLabel: 'factory:protected-approved',
+    eventSender: 'KLHA829',
+    headSha: 'headA',
+    liveHeadSha: 'headA',
+  };
+
+  // (c) missing owner / headSha / liveHeadSha all fail closed
+  const noOwner = verifyProtectedApprovalFromEvents(labels, [ownerEvent], '', ctx);
+  assert.equal(noOwner.approved, false);
+  assert.match(noOwner.reason, /repository owner is required when eventAction is set/);
+
+  const noHead = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...ctx, headSha: '' });
+  assert.equal(noHead.approved, false);
+  assert.match(noHead.reason, /both headSha and liveHeadSha are required when eventAction is set/);
+
+  const noLiveHead = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', { ...ctx, liveHeadSha: '' });
+  assert.equal(noLiveHead.approved, false);
+  assert.match(noLiveHead.reason, /both headSha and liveHeadSha are required when eventAction is set/);
+
+  const cliBase = [
+    '--pr-check',
+    '--json',
+    '--branch=factory/test',
+    '--changed-files=factory-policy.yaml',
+    '--labels-json=["factory:protected-approved"]',
+    `--label-events-json=${JSON.stringify([ownerEvent])}`,
+    '--event-action=labeled',
+    '--event-label=factory:protected-approved',
+    '--event-sender=KLHA829',
+  ];
+
+  const cliNoOwner = spawnPolicy([...cliBase, '--head=headA', '--live-head-sha=headA']);
+  assert.equal(cliNoOwner.status, 1);
+  assert.match(JSON.parse(cliNoOwner.stdout).violations.join('\n'), /repository owner is required when eventAction is set/);
+
+  const cliNoHead = spawnPolicy([...cliBase, '--repo-owner=KLHA829', '--live-head-sha=headA']);
+  assert.equal(cliNoHead.status, 1);
+  assert.match(JSON.parse(cliNoHead.stdout).violations.join('\n'), /both headSha and liveHeadSha are required when eventAction is set/);
+
+  const cliNoLiveHead = spawnPolicy([...cliBase, '--repo-owner=KLHA829', '--head=headA']);
+  assert.equal(cliNoLiveHead.status, 1);
+  assert.match(JSON.parse(cliNoLiveHead.stdout).violations.join('\n'), /both headSha and liveHeadSha are required when eventAction is set/);
+});
+
+test('verifyProtectedApprovalFromEvents sorts label events chronologically with finite numeric id tie-break', () => {
+  const ev = (event, login, createdAt, id) => ({
+    ...(id === undefined ? {} : { id }),
+    event,
+    created_at: createdAt,
+    label: { name: 'factory:protected-approved' },
+    actor: { login },
+  });
+  const labels = ['factory:protected-approved'];
+  const T1 = '2026-12-01T10:00:00Z';
+  const T2 = '2026-12-01T10:05:00Z';
+
+  // (d) earlier non-owner labeled appears AFTER later owner labeled in raw array -> owner wins
+  const ownerWins = verifyProtectedApprovalFromEvents(labels, [ev('labeled', 'owner', T2), ev('labeled', 'bot', T1)], 'owner');
+  assert.equal(ownerWins.approved, true);
+  assert.equal(ownerWins.actor, 'owner');
+
+  // earlier owner labeled appears AFTER later non-owner labeled in raw array -> non-owner wins
+  const botWins = verifyProtectedApprovalFromEvents(labels, [ev('labeled', 'bot', T2), ev('labeled', 'owner', T1)], 'owner');
+  assert.equal(botWins.approved, false);
+  assert.equal(botWins.actor, 'bot');
+  assert.match(botWins.reason, /applied by bot/);
+
+  // later unlabeled appears BEFORE earlier labeled in raw array -> activeActor null
+  const unlabeledWins = verifyProtectedApprovalFromEvents(labels, [ev('unlabeled', 'owner', T2), ev('labeled', 'owner', T1)], 'owner');
+  assert.equal(unlabeledWins.approved, false);
+  assert.equal(unlabeledWins.actor, null);
+  assert.match(unlabeledWins.reason, /none was found/);
+
+  // same-second created_at tie-break by finite numeric id: higher id wins regardless of raw array order
+  const ownerHighId = verifyProtectedApprovalFromEvents(labels, [ev('labeled', 'owner', T1, 9), ev('labeled', 'bot', T1, 5)], 'owner');
+  assert.equal(ownerHighId.approved, true);
+  assert.equal(ownerHighId.actor, 'owner');
+
+  const botHighId = verifyProtectedApprovalFromEvents(labels, [ev('labeled', 'bot', T1, 9), ev('labeled', 'owner', T1, 5)], 'owner');
+  assert.equal(botHighId.approved, false);
+  assert.equal(botHighId.actor, 'bot');
+
+  const unlabeledHighId = verifyProtectedApprovalFromEvents(labels, [ev('unlabeled', 'owner', T1, 9), ev('labeled', 'owner', T1, 5)], 'owner');
+  assert.equal(unlabeledHighId.approved, false);
+  assert.match(unlabeledHighId.reason, /none was found/);
+
+  // CLI: chronological owner win passes, non-owner/unlabeled wins fail
+  const cliBase = [
+    '--pr-check',
+    '--json',
+    '--branch=factory/test',
+    '--changed-files=factory-policy.yaml',
+    '--labels-json=["factory:protected-approved"]',
+    '--repo-owner=owner',
+  ];
+  const cliOwnerWins = spawnPolicy([
+    ...cliBase,
+    `--label-events-json=${JSON.stringify([ev('labeled', 'owner', T2), ev('labeled', 'bot', T1)])}`,
+  ]);
+  assert.equal(cliOwnerWins.status, 0, cliOwnerWins.stderr + cliOwnerWins.stdout);
+  assert.equal(JSON.parse(cliOwnerWins.stdout).protectedApproved, true);
+
+  const cliBotWins = spawnPolicy([
+    ...cliBase,
+    `--label-events-json=${JSON.stringify([ev('labeled', 'bot', T2), ev('labeled', 'owner', T1)])}`,
+  ]);
+  assert.equal(cliBotWins.status, 1);
+  assert.match(JSON.parse(cliBotWins.stdout).violations.join('\n'), /applied by bot/);
+
+  const cliUnlabeledWins = spawnPolicy([
+    ...cliBase,
+    `--label-events-json=${JSON.stringify([ev('unlabeled', 'owner', T2), ev('labeled', 'owner', T1)])}`,
+  ]);
+  assert.equal(cliUnlabeledWins.status, 1);
+  assert.match(JSON.parse(cliUnlabeledWins.stdout).violations.join('\n'), /none was found/);
+});
+
+test('removed --check-runs-json and --check-runs-file flags are rejected as unknown', () => {
+  for (const flag of ['--check-runs-json', '--check-runs-file']) {
+    assert.throws(() => parseCliArgs([`${flag}=[]`]), /unknown flag: --check-runs-/);
+    const result = spawnPolicy(['--pr-check', '--json', '--branch=factory/test', '--changed-files=factory-policy.yaml', `${flag}=[]`]);
+    assert.equal(result.status, 1, `${flag} should exit 1`);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.violations.join('\n'), /unknown flag: --check-runs-/);
+  }
 });
 
 test('true gitignore ancestor-directory protection semantics match git check-ignore', (t) => {

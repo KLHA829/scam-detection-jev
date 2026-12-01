@@ -15,7 +15,6 @@ permissions:
   contents: read
   pull-requests: read
   issues: read
-  checks: read
 
 jobs:
   factory-policy:
@@ -55,13 +54,11 @@ jobs:
             git cat-file -e "${GITHUB_HEAD_SHA}^{commit}"
             PR_FILE="$(mktemp)"
             EVENTS_FILE="$(mktemp)"
-            CHECK_RUNS_FILE="$(mktemp)"
-            trap 'rm -f "$PR_FILE" "$EVENTS_FILE" "$CHECK_RUNS_FILE"' EXIT
+            trap 'rm -f "$PR_FILE" "$EVENTS_FILE"' EXIT
             gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "$PR_FILE"
             LIVE_HEAD_SHA="$(node -e 'const pr=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!pr||!pr.head||typeof pr.head.sha!=="string") process.exit(1); process.stdout.write(pr.head.sha);' "$PR_FILE")"
             LIVE_LABELS_JSON="$(node -e 'const pr=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!pr||!Array.isArray(pr.labels)) process.exit(1); process.stdout.write(JSON.stringify(pr.labels.map((l)=>l.name)));' "$PR_FILE")"
             gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events?per_page=100" > "$EVENTS_FILE"
-            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_HEAD_SHA}/check-runs?check_name=factory-policy&per_page=100" > "$CHECK_RUNS_FILE"
             node scripts/check-factory-policy.js \
               --pr-check \
               --branch="$GITHUB_HEAD_REF" \
@@ -72,7 +69,6 @@ jobs:
               --head-policy-ref="$GITHUB_HEAD_SHA" \
               --labels-json="$LIVE_LABELS_JSON" \
               --label-events-file="$EVENTS_FILE" \
-              --check-runs-file="$CHECK_RUNS_FILE" \
               --repo-owner="$REPO_OWNER" \
               --event-action="$EVENT_ACTION" \
               --event-label="$EVENT_LABEL" \

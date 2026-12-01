@@ -757,91 +757,11 @@ function parseLabelEventsJson(text) {
 }
 
 /**
- * Parse GitHub check-runs JSON from a single response object, --paginate --slurp pages, or a flat array.
- * @param {string} text
- * @returns {Record<string, unknown>[]}
- */
-function parseCheckRunsJson(text) {
-  const parsed = JSON.parse(text);
-  /** @type {Record<string, unknown>[]} */
-  const runs = [];
-  if (isPlainObject(parsed)) {
-    if (!Array.isArray(parsed.check_runs)) throw new Error('check-runs JSON object must contain a check_runs array');
-    for (const entry of parsed.check_runs) {
-      if (!isPlainObject(entry)) throw new Error('check-runs JSON must contain only objects');
-      runs.push(entry);
-    }
-    return runs;
-  }
-  if (!Array.isArray(parsed)) throw new Error('check-runs JSON must be an object or array');
-  for (const item of parsed) {
-    if (!isPlainObject(item)) throw new Error('check-runs JSON must contain only objects');
-    if (Object.prototype.hasOwnProperty.call(item, 'check_runs')) {
-      if (!Array.isArray(item.check_runs)) throw new Error('check-runs JSON page check_runs must be an array');
-      for (const entry of item.check_runs) {
-        if (!isPlainObject(entry)) throw new Error('check-runs JSON pages must contain only objects');
-        runs.push(entry);
-      }
-    } else {
-      runs.push(item);
-    }
-  }
-  return runs;
-}
-
-/**
- * @param {Record<string, unknown>} run
- * @returns {number}
- */
-function checkRunTimestamp(run) {
-  if (typeof run.completed_at !== 'string') return 0;
-  const ts = Date.parse(run.completed_at);
-  return Number.isFinite(ts) ? ts : 0;
-}
-
-/**
- * @param {Record<string, unknown>} run
- * @returns {number}
- */
-function checkRunId(run) {
-  return typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : 0;
-}
-
-/**
- * Find the most recent completed GitHub Actions factory-policy check-run for a head commit.
- * @param {unknown[]} checkRuns
- * @param {string} headSha
- * @returns {Record<string, unknown> | null}
- */
-function findLatestCompletedPolicyCheckRun(checkRuns, headSha) {
-  /** @type {Record<string, unknown> | null} */
-  let latest = null;
-  for (const run of checkRuns) {
-    if (!isPlainObject(run)) continue;
-    if (run.name !== 'factory-policy') continue;
-    if (run.status !== 'completed') continue;
-    const app = run.app;
-    if (app && (!isPlainObject(app) || app.slug !== 'github-actions')) continue;
-    if (headSha && run.head_sha !== headSha) continue;
-    if (!latest) {
-      latest = run;
-      continue;
-    }
-    const runTs = checkRunTimestamp(run);
-    const latestTs = checkRunTimestamp(latest);
-    if (runTs > latestTs || (runTs === latestTs && checkRunId(run) > checkRunId(latest))) {
-      latest = run;
-    }
-  }
-  return latest;
-}
-
-/**
- * Verify the current protected-approval label using the latest active labeled event and head-commit context.
+ * Verify the current protected-approval label using chronologically sorted label events and head-commit context.
  * @param {unknown} labels
  * @param {unknown} events
  * @param {unknown} repoOwner
- * @param {{ eventAction?: string, eventLabel?: string, eventSender?: string, headSha?: string, liveHeadSha?: string, checkRuns?: unknown[] | null }} [context]
+ * @param {{ eventAction?: string, eventLabel?: string, eventSender?: string, headSha?: string, liveHeadSha?: string }} [context]
  * @returns {{ approved: boolean, actor: string | null, reason: string | null }}
  */
 function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = {}) {
@@ -851,6 +771,28 @@ function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = 
   const ctx = isPlainObject(context) ? context : {};
   const headSha = typeof ctx.headSha === 'string' ? ctx.headSha.trim() : '';
   const liveHeadSha = typeof ctx.liveHeadSha === 'string' ? ctx.liveHeadSha.trim() : '';
+  const owner = typeof repoOwner === 'string' ? repoOwner.trim() : '';
+  const eventAction = typeof ctx.eventAction === 'string' ? ctx.eventAction.trim() : '';
+  const eventLabel = typeof ctx.eventLabel === 'string' ? ctx.eventLabel.trim() : '';
+  const eventSender = typeof ctx.eventSender === 'string' ? ctx.eventSender.trim() : '';
+
+  if (eventAction) {
+    if (!owner) {
+      return {
+        approved: false,
+        actor: null,
+        reason: 'repository owner is required when eventAction is set for factory:protected-approved verification',
+      };
+    }
+    if (!headSha || !liveHeadSha) {
+      return {
+        approved: false,
+        actor: null,
+        reason: 'both headSha and liveHeadSha are required when eventAction is set for factory:protected-approved verification',
+      };
+    }
+  }
+
   if (liveHeadSha && headSha && liveHeadSha !== headSha) {
     return {
       approved: false,
@@ -859,7 +801,6 @@ function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = 
     };
   }
 
-  const owner = typeof repoOwner === 'string' ? repoOwner.trim() : '';
   /** @type {string | null} */
   let activeActor = null;
   if (owner) {
@@ -871,10 +812,37 @@ function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = 
       };
     }
 
-    for (const entry of events) {
+    /** @type {{ entry: Record<string, unknown>, hasTs: boolean, ts: number, hasId: boolean, id: number, index: number }[]} */
+    const relevantEvents = [];
+    for (let index = 0; index < events.length; index += 1) {
+      const entry = events[index];
       if (!isPlainObject(entry)) continue;
+      if (entry.event !== 'labeled' && entry.event !== 'unlabeled') continue;
       const label = isPlainObject(entry.label) ? entry.label : {};
       if (label.name !== 'factory:protected-approved') continue;
+      const parsedTs = typeof entry.created_at === 'string' ? Date.parse(entry.created_at) : NaN;
+      const hasTs = Number.isFinite(parsedTs);
+      const rawId = entry.id;
+      const hasId = typeof rawId === 'number' && Number.isFinite(rawId);
+      relevantEvents.push({
+        entry,
+        hasTs,
+        ts: hasTs ? parsedTs : 0,
+        hasId,
+        id: hasId ? rawId : 0,
+        index,
+      });
+    }
+
+    relevantEvents.sort((a, b) => {
+      if (a.hasTs !== b.hasTs) return a.hasTs ? 1 : -1;
+      if (a.hasTs && a.ts !== b.ts) return a.ts - b.ts;
+      if (a.hasId !== b.hasId) return a.hasId ? 1 : -1;
+      if (a.hasId && a.id !== b.id) return a.id - b.id;
+      return a.index - b.index;
+    });
+
+    for (const { entry } of relevantEvents) {
       if (entry.event === 'labeled') {
         const actor = isPlainObject(entry.actor) ? entry.actor : {};
         activeActor = typeof actor.login === 'string' && actor.login.trim() ? actor.login.trim() : null;
@@ -899,47 +867,38 @@ function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = 
     }
   }
 
-  const eventAction = typeof ctx.eventAction === 'string' ? ctx.eventAction.trim() : '';
-  const eventLabel = typeof ctx.eventLabel === 'string' ? ctx.eventLabel.trim() : '';
-  const eventSender = typeof ctx.eventSender === 'string' ? ctx.eventSender.trim() : '';
-
   if (eventAction) {
-    if (eventAction === 'opened' || eventAction === 'synchronize' || eventAction === 'reopened') {
-      return {
-        approved: false,
-        actor: activeActor,
-        reason: `factory:protected-approved is not bound to this ${eventAction} head commit${headSha ? ` (${headSha})` : ''}; remove and re-apply factory:protected-approved as repository owner after reviewing this commit`,
-      };
-    }
-
     if (eventAction === 'labeled' && eventLabel === 'factory:protected-approved') {
-      if (owner && (!eventSender || eventSender.toLowerCase() !== owner.toLowerCase())) {
+      if (!eventSender || eventSender.toLowerCase() !== owner.toLowerCase()) {
         return {
           approved: false,
           actor: eventSender || activeActor,
           reason: `factory:protected-approved labeled event sender ${eventSender || '<missing>'} does not match repository owner ${owner}`,
         };
       }
-      return { approved: true, actor: activeActor || eventSender || null, reason: null };
+      return { approved: true, actor: activeActor, reason: null };
     }
 
-    if (eventAction === 'labeled' || eventAction === 'unlabeled') {
-      const checkRuns = Array.isArray(ctx.checkRuns) ? ctx.checkRuns : null;
-      const latestRun = checkRuns ? findLatestCompletedPolicyCheckRun(checkRuns, headSha) : null;
-      if (latestRun && latestRun.conclusion === 'success') {
-        return { approved: true, actor: activeActor, reason: null };
-      }
+    if (eventAction === 'opened' || eventAction === 'synchronize' || eventAction === 'reopened') {
       return {
         approved: false,
         actor: activeActor,
-        reason: `no prior passing factory-policy approval check exists for commit ${headSha || '<unknown>'}; remove and re-apply factory:protected-approved as repository owner`,
+        reason: `factory:protected-approved is not bound to this ${eventAction} head commit (${headSha}); repository owner ${owner} must remove and re-apply factory:protected-approved last on the current head commit`,
+      };
+    }
+
+    if (eventAction === 'labeled' || eventAction === 'unlabeled') {
+      return {
+        approved: false,
+        actor: activeActor,
+        reason: `pull_request_target ${eventAction} event${eventLabel ? ` (${eventLabel})` : ''} does not re-verify factory:protected-approved on commit ${headSha}; repository owner ${owner} must apply or re-apply factory:protected-approved last on the current head commit`,
       };
     }
 
     return {
       approved: false,
       actor: activeActor,
-      reason: `unsupported pull_request_target action "${eventAction}" for factory:protected-approved verification`,
+      reason: `unsupported pull_request_target action "${eventAction}" for factory:protected-approved verification; repository owner ${owner} must apply or re-apply factory:protected-approved last on the current head commit (${headSha})`,
     };
   }
 
@@ -948,7 +907,7 @@ function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = 
 
 /**
  * Evaluate a pull request against branch, protected-path, approval, and conditional-gate policy.
- * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], rawPosixPaths?: boolean, allowProtected?: boolean, basePolicy?: unknown, policyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, basePolicyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, labelEvents?: unknown[] | null, repoOwner?: string, headSha?: string, liveHeadSha?: string, eventAction?: string, eventLabel?: string, eventSender?: string, checkRuns?: unknown[] | null }} options
+ * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], rawPosixPaths?: boolean, allowProtected?: boolean, basePolicy?: unknown, policyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, basePolicyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, labelEvents?: unknown[] | null, repoOwner?: string, headSha?: string, liveHeadSha?: string, eventAction?: string, eventLabel?: string, eventSender?: string }} options
  * @returns {{ ok: boolean, policyValid: boolean, isFactoryPr: boolean, branch: string, branchValid: boolean, protectedApproved: boolean, protectedHits: { path: string, matchedPattern: string }[], conditionalGates: { when: string, run: string, matchedFiles: string[] }[], violations: string[] }}
  */
 function evaluatePrPolicy(options) {
@@ -972,7 +931,6 @@ function evaluatePrPolicy(options) {
     eventSender: options.eventSender,
     headSha: options.headSha,
     liveHeadSha: options.liveHeadSha,
-    checkRuns: options.checkRuns,
   });
   const baseResult = {
     ok: false,
@@ -1083,8 +1041,6 @@ const VALUE_FLAGS = new Set([
   '--repo-owner',
   '--label-events-json',
   '--label-events-file',
-  '--check-runs-json',
-  '--check-runs-file',
   '--event-action',
   '--event-label',
   '--event-sender',
@@ -1110,8 +1066,6 @@ const BOOLEAN_FLAGS = new Set(['--pr-check', '--preflight', '--allow-protected',
  * @property {string} [repoOwner]
  * @property {string} [labelEventsJson]
  * @property {string} [labelEventsFile]
- * @property {string} [checkRunsJson]
- * @property {string} [checkRunsFile]
  * @property {string} [eventAction]
  * @property {string} [eventLabel]
  * @property {string} [eventSender]
@@ -1164,8 +1118,6 @@ function parseCliArgs(argv) {
     if (flag === '--repo-owner') parsed.repoOwner = value;
     if (flag === '--label-events-json') parsed.labelEventsJson = value;
     if (flag === '--label-events-file') parsed.labelEventsFile = value;
-    if (flag === '--check-runs-json') parsed.checkRunsJson = value;
-    if (flag === '--check-runs-file') parsed.checkRunsFile = value;
     if (flag === '--event-action') parsed.eventAction = value;
     if (flag === '--event-label') parsed.eventLabel = value;
     if (flag === '--event-sender') parsed.eventSender = value;
@@ -1289,16 +1241,6 @@ function runCli(argv) {
       labelEvents = parseLabelEventsJson(fs.readFileSync(args.labelEventsFile, 'utf8'));
     }
 
-    /** @type {unknown[] | null} */
-    let checkRuns = null;
-    if (args.checkRunsJson !== undefined && args.checkRunsFile !== undefined) {
-      throw new Error('--check-runs-json and --check-runs-file cannot be used together');
-    }
-    if (args.checkRunsJson !== undefined) checkRuns = parseCheckRunsJson(args.checkRunsJson);
-    if (args.checkRunsFile !== undefined) {
-      checkRuns = parseCheckRunsJson(fs.readFileSync(args.checkRunsFile, 'utf8'));
-    }
-
     /** @type {string[]} */
     let changedFiles = [];
     let rawPosixPaths = false;
@@ -1347,7 +1289,6 @@ function runCli(argv) {
         : undefined,
       basePolicyValidationOptions: { checkDisk: false, requireSelfEntries: false },
       labelEvents,
-      checkRuns,
       repoOwner: args.repoOwner,
       headSha: head || undefined,
       liveHeadSha: args.liveHeadSha,
@@ -1381,7 +1322,6 @@ module.exports = {
   loadAndValidatePolicy,
   loadAndValidatePolicyFromGitRef,
   parseLabelEventsJson,
-  parseCheckRunsJson,
   verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
