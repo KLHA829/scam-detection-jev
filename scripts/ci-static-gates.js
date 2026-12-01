@@ -9,6 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { loadAndValidatePolicy } = require('./check-factory-policy');
 
 const ROOT = path.join(__dirname, '..');
 let failures = 0;
@@ -46,6 +47,15 @@ const SCORE_PRIMARY_BANNED = [
 
 const VERIFY_SKILL = '.cursor/skills/verify-scam-bot';
 const VERIFY_ALIAS = '.cursor/skills/verify-scam-detection-jev';
+
+function gateFactoryPolicy() {
+  const result = loadAndValidatePolicy(ROOT);
+  if (!result.ok) {
+    fail(`factory-policy.yaml invalid: ${result.errors.join('; ')}`);
+  } else {
+    pass('factory-policy.yaml parses and validates');
+  }
+}
 
 function gateScorePrimaryDocs() {
   const files = [
@@ -233,6 +243,7 @@ function gateNoCircularRequires() {
   }
 }
 
+gateFactoryPolicy();
 gateScorePrimaryDocs();
 gateContextLlmDefault();
 gateVerifyAliasRedirect();

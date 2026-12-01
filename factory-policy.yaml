@@ -36,6 +36,8 @@ branches:
 #     same-named dotenv files nested at any depth, not just at the root;
 #     "!.env.example" then un-protects same-named nested templates
 #     anywhere, including the committed root template.
+#   - Owner-approved protected-path edits on factory PRs are authorized in CI
+#     via the `factory:protected-approved` PR label.
 protected_paths:
   - ".github/workflows/**"
   - "factory-policy.yaml"
@@ -64,6 +66,8 @@ protected_paths:
   - "scripts/block-log-test-setup.js"
   - "scripts/ci-verify-smoke.sh"
   - "scripts/ci-static-gates.js"
+  - "scripts/check-factory-policy.js"
+  - "scripts/check-factory-policy.test.js"
   - "scripts/review-eval.js"
   - "scripts/legit-fpr.js"
   - "scripts/eval_pii_mask.py"

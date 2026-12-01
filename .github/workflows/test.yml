@@ -23,6 +23,33 @@ jobs:
           node-version: 20
       - run: node scripts/ci-static-gates.js
 
+  factory-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+      - name: enforce factory policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/check-factory-policy.js --pr-check
+          else
+            node scripts/check-factory-policy.js
+          fi
+
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -270,10 +297,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, verify-smoke-ubuntu, verify-smoke-windows, lint, typecheck, e2e, wa-bridge, docker, security]
+    needs: [static-gates, factory-policy, changes, test, python-torch, verify-smoke-ubuntu, verify-smoke-windows, lint, typecheck, e2e, wa-bridge, docker, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","verify-smoke-ubuntu","verify-smoke-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","factory-policy","changes","test","verify-smoke-ubuntu","verify-smoke-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
