@@ -162,6 +162,7 @@ type WhatsmeowBridge struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	fetchContactsFn   func(ctx context.Context, fullSync bool) error
+	sendMessageFn     func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error)
 	contactFetchMu    sync.Mutex
 	contactWritesMu   sync.RWMutex
 	contactWrites     *contactWriteObserver
@@ -280,6 +281,10 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
 	bridge.fetchContactsFn = bridge.fetchContactAppState
+	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+		resp, err := cli.SendMessage(ctx, to, msg)
+		return string(resp.ID), err
+	}
 	cli.AddEventHandler(bridge.handleEvent)
 	return bridge, nil
 }
@@ -1398,13 +1403,13 @@ func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (st
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
 	}
-	resp, err := b.client.SendMessage(ctx, target, &waE2E.Message{
+	id, err := b.sendMessageFn(ctx, target, &waE2E.Message{
 		Conversation: proto.String(text),
 	})
 	if err != nil {
 		return "", fmt.Errorf("send text: %w", err)
 	}
-	return string(resp.ID), nil
+	return id, nil
 }
 
 func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error) {
@@ -1420,11 +1425,10 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		selectable = 0
 	}
 	msg := b.client.BuildPollCreation(name, options, selectable)
-	resp, err := b.client.SendMessage(ctx, target, msg)
+	pollID, err := b.sendMessageFn(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("send poll: %w", err)
 	}
-	pollID := string(resp.ID)
 	if err := b.store.SavePollOptions(ctx, pollID, canonicalJID(target), options); err != nil {
 		b.log.Warnf("failed to persist poll options for %s: %v", pollID, err)
 	}
@@ -1449,7 +1453,7 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 	if stored.MsgType != "" && stored.MsgType != "chat" {
 		return "", fmt.Errorf("%w: cannot forward %s attachment as text", errUnsupportedMedia, stored.MsgType)
 	}
-	resp, err := b.client.SendMessage(ctx, target, &waE2E.Message{
+	id, err := b.sendMessageFn(ctx, target, &waE2E.Message{
 		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 			Text: proto.String(stored.Body),
 			ContextInfo: &waE2E.ContextInfo{
@@ -1461,7 +1465,7 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 	if err != nil {
 		return "", fmt.Errorf("forward message: %w", err)
 	}
-	return string(resp.ID), nil
+	return id, nil
 }
 
 func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archived bool) error {

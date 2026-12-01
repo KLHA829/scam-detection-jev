@@ -1,0 +1,199 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+)
+
+type sentMessage struct {
+	to  types.JID
+	msg *waE2E.Message
+}
+
+func newForwardTestBridge(t *testing.T) (*WhatsmeowBridge, *[]sentMessage) {
+	t.Helper()
+	bridge, err := NewWhatsmeowBridge(context.Background(), filepath.Join(t.TempDir(), "forward.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+	sent := &[]sentMessage{}
+	bridge.sendMessageFn = func(_ context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+		*sent = append(*sent, sentMessage{to: to, msg: msg})
+		return "sent-1", nil
+	}
+	bridge.mu.Lock()
+	bridge.connected = true
+	bridge.loggedIn = true
+	bridge.mu.Unlock()
+	return bridge, sent
+}
+
+func receive(bridge *WhatsmeowBridge, id string, msg *waE2E.Message) {
+	sender := types.NewJID("85261114444", types.DefaultUserServer)
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: sender, Sender: sender},
+			ID:            types.MessageID(id),
+			Timestamp:     time.Now(),
+		},
+		Message: msg,
+	})
+}
+
+func forwardedContext(score uint32) *waE2E.ContextInfo {
+	return &waE2E.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(score)}
+}
+
+func TestForwardMessageResendsOriginalContentOfEveryKind(t *testing.T) {
+	lure := "Pay now https://evil.example/x"
+	quoted := &waE2E.ContextInfo{StanzaID: proto.String("quoted-1"), ForwardingScore: proto.Uint32(2), IsForwarded: proto.Bool(true)}
+	image := func(ci *waE2E.ContextInfo) *waE2E.ImageMessage {
+		return &waE2E.ImageMessage{
+			Caption:       proto.String(lure),
+			URL:           proto.String("https://mmg.whatsapp.net/v/t62/img"),
+			DirectPath:    proto.String("/v/t62/img"),
+			MediaKey:      []byte("media-key-32-bytes-media-key-32b"),
+			FileSHA256:    []byte("file-sha"),
+			FileEncSHA256: []byte("file-enc-sha"),
+			Mimetype:      proto.String("image/jpeg"),
+			ContextInfo:   ci,
+		}
+	}
+	document := &waE2E.DocumentMessage{
+		Caption:    proto.String(lure),
+		FileName:   proto.String("invoice.pdf"),
+		DirectPath: proto.String("/v/t62/doc"),
+		MediaKey:   []byte("doc-key"),
+	}
+	cases := []struct {
+		name     string
+		received *waE2E.Message
+		want     *waE2E.Message
+	}{
+		{
+			"plain text",
+			&waE2E.Message{Conversation: proto.String(lure)},
+			&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(lure), ContextInfo: forwardedContext(1)}},
+		},
+		{
+			"quoted text already forwarded twice",
+			&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(lure), ContextInfo: quoted}},
+			&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(lure), ContextInfo: forwardedContext(3)}},
+		},
+		{
+			"image with caption keeps media keys",
+			&waE2E.Message{ImageMessage: image(nil), MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: []byte("secret")}},
+			&waE2E.Message{ImageMessage: image(forwardedContext(1))},
+		},
+		{
+			"ephemeral document caption",
+			&waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{DocumentMessage: document}}},
+			&waE2E.Message{DocumentMessage: func() *waE2E.DocumentMessage {
+				d := proto.Clone(document).(*waE2E.DocumentMessage)
+				d.ContextInfo = forwardedContext(1)
+				return d
+			}()},
+		},
+		{
+			"vcard",
+			&waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("HSBC"), Vcard: proto.String("BEGIN:VCARD\nTEL:+85261234567\nEND:VCARD")}},
+			&waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("HSBC"), Vcard: proto.String("BEGIN:VCARD\nTEL:+85261234567\nEND:VCARD"), ContextInfo: forwardedContext(1)}},
+		},
+		{
+			"location",
+			&waE2E.Message{LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(22.3), DegreesLongitude: proto.Float64(114.2), Name: proto.String("取件點"), URL: proto.String("https://evil.example/map")}},
+			&waE2E.Message{LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(22.3), DegreesLongitude: proto.Float64(114.2), Name: proto.String("取件點"), URL: proto.String("https://evil.example/map"), ContextInfo: forwardedContext(1)}},
+		},
+		{
+			"buttons",
+			&waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{ContentText: proto.String(lure), Buttons: []*waE2E.ButtonsMessage_Button{{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}}}}},
+			&waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{ContentText: proto.String(lure), Buttons: []*waE2E.ButtonsMessage_Button{{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}}}, ContextInfo: forwardedContext(1)}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge, sent := newForwardTestBridge(t)
+			receive(bridge, "msg-1", tc.received)
+			id, err := bridge.ForwardMessage(context.Background(), "msg-1", "85299990000@c.us")
+			if err != nil {
+				t.Fatalf("ForwardMessage: %v", err)
+			}
+			if id != "sent-1" || len(*sent) != 1 {
+				t.Fatalf("expected one send returning its id, got id=%q sends=%d", id, len(*sent))
+			}
+			got := (*sent)[0]
+			if got.to.String() != "85299990000@s.whatsapp.net" {
+				t.Fatalf("forward target = %s", got.to)
+			}
+			if !proto.Equal(got.msg, tc.want) {
+				t.Fatalf("forwarded message\n got: %v\nwant: %v", got.msg, tc.want)
+			}
+		})
+	}
+}
+
+func TestForwardMessageAfterCaptionEditSendsEditedCaptionWithOriginalMedia(t *testing.T) {
+	bridge, sent := newForwardTestBridge(t)
+	receive(bridge, "img-1", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Caption:    proto.String("hello"),
+		DirectPath: proto.String("/v/t62/img"),
+		MediaKey:   []byte("media-key"),
+	}})
+	receive(bridge, "edit-1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		Key:           &waCommon.MessageKey{ID: proto.String("img-1")},
+		EditedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("Pay now https://evil.example/x")}},
+	}})
+	if _, err := bridge.ForwardMessage(context.Background(), "img-1", "85299990000@c.us"); err != nil {
+		t.Fatalf("ForwardMessage: %v", err)
+	}
+	want := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Caption:     proto.String("Pay now https://evil.example/x"),
+		DirectPath:  proto.String("/v/t62/img"),
+		MediaKey:    []byte("media-key"),
+		ContextInfo: forwardedContext(1),
+	}}
+	if len(*sent) != 1 || !proto.Equal((*sent)[0].msg, want) {
+		t.Fatalf("forwarded after edit = %v, want %v", *sent, want)
+	}
+}
+
+func TestForwardMessageSurvivesBridgeRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "restart.db")
+	first, err := NewWhatsmeowBridge(context.Background(), dbPath, "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	receive(first, "vcard-1", &waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("HSBC")}})
+	_ = first.Close()
+
+	second, err := NewWhatsmeowBridge(context.Background(), dbPath, "ERROR")
+	if err != nil {
+		t.Fatalf("reopen bridge: %v", err)
+	}
+	defer func() { _ = second.Close() }()
+	var got *waE2E.Message
+	second.sendMessageFn = func(_ context.Context, _ types.JID, msg *waE2E.Message) (string, error) {
+		got = msg
+		return "sent-2", nil
+	}
+	second.mu.Lock()
+	second.connected, second.loggedIn = true, true
+	second.mu.Unlock()
+	if _, err := second.ForwardMessage(context.Background(), "vcard-1", "85299990000@c.us"); err != nil {
+		t.Fatalf("ForwardMessage after restart: %v", err)
+	}
+	want := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("HSBC"), ContextInfo: forwardedContext(1)}}
+	if !proto.Equal(got, want) {
+		t.Fatalf("forwarded after restart = %v, want %v", got, want)
+	}
+}
