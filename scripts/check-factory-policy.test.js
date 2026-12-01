@@ -12,12 +12,15 @@ const {
   parsePolicyYaml,
   validatePolicy,
   loadAndValidatePolicy,
+  parseLabelEventsJson,
+  verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
   evaluateProtectedPaths,
   matchConditionalGates,
   evaluatePrPolicy,
   getChangedFilesFromGit,
+  parseCliArgs,
 } = require('./check-factory-policy');
 
 const ROOT = path.join(__dirname, '..');
@@ -623,5 +626,331 @@ test('CLI fails closed on unknown flags, missing values, and invalid JSON labels
     assert.equal(result.status, 1);
     const parsed = JSON.parse(result.stdout);
     assert.equal(parsed.ok, false);
+  }
+});
+
+function git(repoRoot, args) {
+  const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+  assert.equal(result.status, 0, `git ${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function writePolicyYaml(root, extraProtected = []) {
+  const entries = [...new Set([...REQUIRED_PROTECTED, ...extraProtected])];
+  const lines = [
+    'version: 1',
+    'limits:',
+    '  concurrency: 2',
+    '  repair_attempts: 2',
+    '  runtime_minutes: 45',
+    'branches:',
+    '  prefix: "factory/"',
+    '  base: "main"',
+    'protected_paths:',
+    ...entries.map((entry) => `  - "${entry.replace(/"/g, '\\"')}"`),
+    'blocked_task_classes:',
+    '  - "direct pushes to main"',
+    'owner_approval_required:',
+    '  - "edits to protected_paths"',
+    'verification:',
+    '  local_required:',
+    '    - "npm run check"',
+    '  local_required_smoke:',
+    '    - "node scripts/review-eval.js --llm dry --mode all"',
+    '  github_required:',
+    '    - "ci-gate"',
+    '  conditional:',
+    '    - when: "wa-bridge/**"',
+    '      run: "npm test"',
+    '',
+  ];
+  fs.writeFileSync(path.join(root, 'factory-policy.yaml'), lines.join('\n'));
+}
+
+function makeGitPolicyRepo(t, extraFiles = [], extraProtected = []) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-policy-git-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  git(root, ['init', '-b', 'main']);
+  git(root, ['config', 'user.name', 'Factory Test']);
+  git(root, ['config', 'user.email', 'factory@example.invalid']);
+  for (const rel of [
+    'factory-policy.yaml',
+    'AGENTS.md',
+    'PRODUCT.md',
+    'ARCHITECTURE.md',
+    'scripts/ci-static-gates.js',
+    'scripts/check-factory-policy.js',
+    'scripts/check-factory-policy.test.js',
+    ...extraFiles,
+  ]) {
+    writeFixture(root, rel);
+  }
+  writePolicyYaml(root, extraProtected);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'initial']);
+  return root;
+}
+
+function prArgs(root, base, head, extra = []) {
+  return [
+    '--pr-check',
+    '--json',
+    '--repo-root', root,
+    '--branch', 'factory/test',
+    '--labels', 'factory:in-progress',
+    '--base', base,
+    '--head', head,
+    '--policy-ref', base,
+    '--head-policy-ref', head,
+    ...extra,
+  ];
+}
+
+test('validatePolicy rejects self-negation, traversal, and missing git-tree files without disk', (t) => {
+  const root = makePolicyRoot(t);
+  for (const negation of ['!**', '!factory-policy.yaml']) {
+    const policy = validPolicy();
+    policy.protected_paths.push(negation);
+    const result = validatePolicy(policy, root);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.join('\n'), /does not effectively protect required path/);
+  }
+
+  const traversal = validPolicy();
+  traversal.protected_paths.push('../secret.txt');
+  const traversalResult = validatePolicy(traversal, root);
+  assert.equal(traversalResult.ok, false);
+  assert.match(traversalResult.errors.join('\n'), /must not contain path traversal/);
+
+  const existingFiles = new Set([
+    'factory-policy.yaml',
+    'AGENTS.md',
+    'PRODUCT.md',
+    'ARCHITECTURE.md',
+    'scripts/ci-static-gates.js',
+    'scripts/check-factory-policy.js',
+    'scripts/check-factory-policy.test.js',
+  ]);
+  assert.equal(validatePolicy(validPolicy(), root, { existingFiles, checkDisk: false }).ok, true);
+  existingFiles.delete('AGENTS.md');
+  const missingTree = validatePolicy(validPolicy(), root, { existingFiles, checkDisk: false });
+  assert.equal(missingTree.ok, false);
+  assert.match(missingTree.errors.join('\n'), /AGENTS\.md/);
+});
+
+test('trusted base policy catches protected file removed from head policy', (t) => {
+  const root = makeGitPolicyRepo(t, ['README.md'], ['README.md']);
+  const base = git(root, ['rev-parse', 'main']);
+  git(root, ['checkout', '-b', 'factory/test']);
+  fs.writeFileSync(path.join(root, 'README.md'), 'weakened\n');
+  writePolicyYaml(root);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'drop readme protection']);
+  const head = git(root, ['rev-parse', 'HEAD']);
+
+  const result = spawnPolicy(prArgs(root, base, head));
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.ok(parsed.protectedHits.some((hit) => hit.path === 'README.md' && hit.matchedPattern === 'README.md'));
+});
+
+test('head policy self-negation or deletion fails closed in git-object mode', (t) => {
+  for (const mode of ['negate', 'negate-self', 'delete']) {
+    const root = makeGitPolicyRepo(t);
+    const base = git(root, ['rev-parse', 'main']);
+    git(root, ['checkout', '-b', 'factory/test']);
+    if (mode === 'negate') writePolicyYaml(root, ['!**']);
+    else if (mode === 'negate-self') writePolicyYaml(root, ['!factory-policy.yaml']);
+    else fs.rmSync(path.join(root, 'factory-policy.yaml'));
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-m', mode]);
+    const head = git(root, ['rev-parse', 'HEAD']);
+    const result = spawnPolicy(prArgs(root, base, head));
+    assert.equal(result.status, 1, `${mode}\n${result.stderr}${result.stdout}`);
+    const parsed = JSON.parse(result.stdout);
+    assert.match(parsed.violations.join('\n'), /invalid factory policy/);
+  }
+});
+
+test('head policy validates new protected files from git tree while worktree remains on main', (t) => {
+  const root = makeGitPolicyRepo(t);
+  const base = git(root, ['rev-parse', 'main']);
+  git(root, ['checkout', '-b', 'factory/zero-checkout']);
+  writeFixture(root, 'new-sensitive.txt');
+  writePolicyYaml(root, ['new-sensitive.txt']);
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'protect new sensitive file']);
+  const head = git(root, ['rev-parse', 'HEAD']);
+  git(root, ['checkout', 'main']);
+  assert.equal(fs.existsSync(path.join(root, 'new-sensitive.txt')), false);
+
+  const result = spawnPolicy(prArgs(root, base, head, ['--branch', 'factory/zero-checkout']));
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.ok(parsed.protectedHits.some((hit) => hit.path === 'new-sensitive.txt'));
+
+  const approved = spawnPolicy(prArgs(root, base, head, ['--branch', 'factory/zero-checkout', '--allow-protected']));
+  assert.equal(approved.status, 0, approved.stderr + approved.stdout);
+});
+
+test('parseLabelEventsJson accepts flat arrays and slurp pages but rejects malformed shapes', () => {
+  const ownerEvent = { event: 'labeled', label: { name: 'factory:protected-approved' }, actor: { login: 'owner' } };
+  assert.deepEqual(parseLabelEventsJson(JSON.stringify([ownerEvent])), [ownerEvent]);
+  assert.deepEqual(parseLabelEventsJson(JSON.stringify([[ownerEvent], []])), [ownerEvent]);
+  assert.deepEqual(parseLabelEventsJson('[]'), []);
+  for (const bad of ['', '{}', 'null', '[[[{}]]]', '[1]', '[[1]]']) {
+    assert.throws(() => parseLabelEventsJson(bad), undefined, bad || '<empty>');
+  }
+});
+
+test('verifyProtectedApprovalFromEvents enforces active repository-owner labeled event', () => {
+  const labelEvent = (event, login) => ({
+    event,
+    label: { name: 'factory:protected-approved' },
+    actor: { login },
+  });
+  const labels = ['factory:protected-approved'];
+  assert.deepEqual(verifyProtectedApprovalFromEvents([], [labelEvent('labeled', 'owner')], 'owner'), {
+    approved: false,
+    actor: null,
+    reason: null,
+  });
+  assert.deepEqual(verifyProtectedApprovalFromEvents(labels, null, ''), {
+    approved: true,
+    actor: null,
+    reason: null,
+  });
+  assert.equal(verifyProtectedApprovalFromEvents(labels, [labelEvent('labeled', 'owner')], 'owner').approved, true);
+  assert.equal(verifyProtectedApprovalFromEvents(labels, [labelEvent('labeled', 'OWNER')], 'owner').approved, true);
+
+  const bot = verifyProtectedApprovalFromEvents(labels, [labelEvent('labeled', 'bot')], 'owner');
+  assert.equal(bot.approved, false);
+  assert.equal(bot.actor, 'bot');
+  assert.match(bot.reason, /applied by bot.*owner/);
+
+  const unlabeled = verifyProtectedApprovalFromEvents(labels, [labelEvent('labeled', 'owner'), labelEvent('unlabeled', 'owner')], 'owner');
+  assert.equal(unlabeled.approved, false);
+  assert.match(unlabeled.reason, /none was found/);
+
+  const relabeledByBot = verifyProtectedApprovalFromEvents(
+    labels,
+    [labelEvent('labeled', 'owner'), labelEvent('unlabeled', 'owner'), labelEvent('labeled', 'bot')],
+    'owner'
+  );
+  assert.equal(relabeledByBot.approved, false);
+  assert.equal(relabeledByBot.actor, 'bot');
+
+  const missing = verifyProtectedApprovalFromEvents(labels, null, 'owner');
+  assert.equal(missing.approved, false);
+  assert.match(missing.reason, /label events are required/);
+});
+
+test('CLI verifies owner label events from JSON and file inputs', (t) => {
+  const event = (name, login) => ({ event: name, label: { name: 'factory:protected-approved' }, actor: { login } });
+  const baseArgs = [
+    '--pr-check',
+    '--json',
+    '--branch', 'factory/test',
+    '--labels', 'factory:protected-approved',
+    '--changed-files', 'factory-policy.yaml',
+    '--repo-owner', 'RepoOwner',
+  ];
+  const ownerEvents = JSON.stringify([event('labeled', 'repoowner')]);
+  const inlinePass = spawnPolicy([...baseArgs, '--label-events-json', ownerEvents]);
+  assert.equal(inlinePass.status, 0, inlinePass.stderr + inlinePass.stdout);
+  assert.equal(JSON.parse(inlinePass.stdout).protectedApproved, true);
+
+  const eventsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-events-')), 'events.json');
+  t.after(() => fs.rmSync(path.dirname(eventsFile), { recursive: true, force: true }));
+  fs.writeFileSync(eventsFile, JSON.stringify([[event('labeled', 'RepoOwner')]]));
+  const filePass = spawnPolicy([...baseArgs, '--label-events-file', eventsFile]);
+  assert.equal(filePass.status, 0, filePass.stderr + filePass.stdout);
+
+  const failures = [
+    ['non-owner actor', [event('labeled', 'bot')], /applied by bot/],
+    ['owner unlabeled', [event('labeled', 'RepoOwner'), event('unlabeled', 'RepoOwner')], /none was found/],
+    ['non-owner relabeled', [event('labeled', 'RepoOwner'), event('unlabeled', 'RepoOwner'), event('labeled', 'bot')], /applied by bot/],
+  ];
+  for (const [label, events, pattern] of failures) {
+    const result = spawnPolicy([...baseArgs, '--label-events-json', JSON.stringify(events)]);
+    assert.equal(result.status, 1, label);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.protectedApproved, false);
+    assert.match(parsed.violations.join('\n'), pattern);
+  }
+
+  const missing = spawnPolicy(baseArgs);
+  assert.equal(missing.status, 1);
+  assert.match(JSON.parse(missing.stdout).violations.join('\n'), /label events are required/);
+
+  const both = spawnPolicy([...baseArgs, '--label-events-json', '[]', '--label-events-file', eventsFile]);
+  assert.equal(both.status, 1);
+  assert.match(JSON.parse(both.stdout).violations.join('\n'), /cannot be used together/);
+});
+
+test('git diff with --no-renames reports both sides of a rename and CLI flags protected deletion', (t) => {
+  const root = makeGitPolicyRepo(t);
+  const base = git(root, ['rev-parse', 'main']);
+  git(root, ['checkout', '-b', 'factory/rename']);
+  git(root, ['mv', 'AGENTS.md', 'notes.md']);
+  git(root, ['commit', '-m', 'rename agents']);
+  const head = git(root, ['rev-parse', 'HEAD']);
+  assert.deepEqual(getChangedFilesFromGit(root, base, head), ['AGENTS.md', 'notes.md']);
+  git(root, ['checkout', 'main']);
+
+  const result = spawnPolicy([
+    '--pr-check',
+    '--json',
+    '--repo-root', root,
+    '--branch', 'factory/rename',
+    '--labels', 'factory:in-progress',
+    '--base', base,
+    '--head', head,
+    '--policy-ref', base,
+  ]);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.ok(parsed.protectedHits.some((hit) => hit.path === 'AGENTS.md'));
+});
+
+test('CLI fails closed when changed files and both git refs are unavailable', () => {
+  for (const extra of [[], ['--base', 'abc'], ['--head', 'def']]) {
+    const result = spawnPolicy(['--pr-check', '--json', '--branch', 'factory/test', ...extra]);
+    assert.equal(result.status, 1);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.branch, 'factory/test');
+    assert.match(parsed.violations.join('\n'), /requires either --changed-files or both --base and --head/);
+  }
+});
+
+test('parsePolicyYaml rejects malformed colon-bearing plain scalars but allows URLs', () => {
+  for (const source of ['run: go vet: ./...\n', 'note: trailing:\n']) {
+    assert.throws(() => parsePolicyYaml(source), /Line \d+:/);
+  }
+  assert.equal(parsePolicyYaml('url: https://example.com\n').url, 'https://example.com');
+});
+
+test('gitignore matcher keeps double-star segment semantics and directory contents strict', () => {
+  assert.equal(matchesGitignorePattern('dir/foo', 'dir/foo/'), false);
+  assert.equal(matchesGitignorePattern('dir/foo/a.txt', 'dir/foo/'), true);
+  assert.equal(matchesGitignorePattern('dir/foo/sub/b.txt', 'dir/foo/'), true);
+  assert.equal(matchesGitignorePattern('a/x/b', 'a**b'), false);
+  assert.equal(matchesGitignorePattern('axb', 'a**b'), true);
+  assert.equal(matchesGitignorePattern('a/x/b', 'a**/b'), false);
+  assert.equal(matchesGitignorePattern('a/x/b', 'a/**b'), false);
+});
+
+test('inline option-like branch values parse while option-like git refs fail closed', () => {
+  const parsedArgs = parseCliArgs(['--branch=--weird']);
+  assert.equal(parsedArgs.branch, '--weird');
+
+  for (const args of [
+    ['--pr-check', '--json', '--branch', 'factory/test', '--base=-foo', '--head=abc'],
+    ['--pr-check', '--json', '--branch', 'factory/test', '--base=abc', '--head=-bar'],
+    ['--pr-check', '--json', '--branch', 'factory/test', '--changed-files', 'lib/x.js', '--policy-ref=-baz'],
+  ]) {
+    const result = spawnPolicy(args);
+    assert.equal(result.status, 1, args.join(' '));
+    assert.match(JSON.parse(result.stdout).violations.join('\n'), /git ref must not start with '-'/);
   }
 });

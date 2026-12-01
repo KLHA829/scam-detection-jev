@@ -36,8 +36,14 @@ branches:
 #     same-named dotenv files nested at any depth, not just at the root;
 #     "!.env.example" then un-protects same-named nested templates
 #     anywhere, including the committed root template.
-#   - Owner-approved protected-path edits on factory PRs are authorized in CI
-#     via the `factory:protected-approved` PR label.
+#   - CI enforces this file through the trusted `pull_request_target` workflow
+#     `.github/workflows/factory-policy.yml`, querying live PR labels and requiring
+#     `factory:protected-approved` to be applied by the repository owner.
+#   - Residual trust boundary: non-factory PRs without a `factory/` branch prefix
+#     or `factory:*` label are not blocked (for Dependabot/manual PR compatibility).
+#     On a single-owner repository where local workers share the owner's `gh`
+#     credentials, local worker compliance is additionally enforced by coordinator
+#     preflight, independent adversarial review, and owner-only merge approval.
 protected_paths:
   - ".github/workflows/**"
   - "factory-policy.yaml"

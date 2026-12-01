@@ -7,13 +7,32 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const LOCAL_ONLY_PROTECTED_PATHS = new Set(['.env']);
-const REQUIRED_PROTECTED_PATHS = [
+const CORE_REQUIRED_PROTECTED_PATHS = [
   'factory-policy.yaml',
   '.github/workflows/**',
   'AGENTS.md',
   'PRODUCT.md',
   'ARCHITECTURE.md',
   'scripts/ci-static-gates.js',
+];
+const SELF_REQUIRED_PROTECTED_PATHS = [
+  'scripts/check-factory-policy.js',
+  'scripts/check-factory-policy.test.js',
+];
+const REQUIRED_PROTECTED_PATHS = [
+  ...CORE_REQUIRED_PROTECTED_PATHS,
+  ...SELF_REQUIRED_PROTECTED_PATHS,
+];
+const CORE_REQUIRED_REPRESENTATIVES = [
+  'factory-policy.yaml',
+  '.github/workflows/test.yml',
+  '.github/workflows/factory-policy.yml',
+  'AGENTS.md',
+  'PRODUCT.md',
+  'ARCHITECTURE.md',
+  'scripts/ci-static-gates.js',
+];
+const SELF_REQUIRED_REPRESENTATIVES = [
   'scripts/check-factory-policy.js',
   'scripts/check-factory-policy.test.js',
 ];
@@ -164,6 +183,9 @@ function parseScalar(raw, line) {
 
   if (/^[[{|>&*!%@`]/.test(value)) {
     throw yamlError(line, 'flow collections, block scalars, anchors, aliases, tags, and reserved indicators are not supported');
+  }
+  if (/:(?:\s|$)/.test(value)) {
+    throw yamlError(line, 'unquoted scalar cannot contain ": " or trailing ":" (quote the value)');
   }
   if (/^-?\d+$/.test(value)) {
     const integer = Number(value);
@@ -349,10 +371,14 @@ function isNonEmptyStringArray(value) {
  * Validate policy shape and concrete protected-path existence without throwing.
  * @param {unknown} policy
  * @param {string} repoRoot
+ * @param {{ existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
-function validatePolicy(policy, repoRoot) {
+function validatePolicy(policy, repoRoot, options = {}) {
   const errors = [];
+  const existingFiles = options.existingFiles === undefined ? null : options.existingFiles;
+  const checkDisk = options.checkDisk !== false;
+  const requireSelfEntries = options.requireSelfEntries !== false;
   if (!isPlainObject(policy)) {
     return { ok: false, errors: ['policy must be a plain object'] };
   }
@@ -378,14 +404,46 @@ function validatePolicy(policy, repoRoot) {
   if (!isNonEmptyStringArray(policy.protected_paths)) {
     errors.push('protected_paths must be a non-empty array of non-empty strings');
   } else {
-    for (const required of REQUIRED_PROTECTED_PATHS) {
+    const requiredEntries = requireSelfEntries ? REQUIRED_PROTECTED_PATHS : CORE_REQUIRED_PROTECTED_PATHS;
+    for (const required of requiredEntries) {
       if (!policy.protected_paths.includes(required)) errors.push(`protected_paths is missing required entry ${required}`);
     }
+
+    const requiredRepresentatives = requireSelfEntries
+      ? [...CORE_REQUIRED_REPRESENTATIVES, ...SELF_REQUIRED_REPRESENTATIVES]
+      : CORE_REQUIRED_REPRESENTATIVES;
+    const effectivelyProtected = new Set(
+      evaluateProtectedPaths(requiredRepresentatives, policy.protected_paths).map((hit) => hit.path)
+    );
+    for (const representative of requiredRepresentatives) {
+      if (!effectivelyProtected.has(representative)) {
+        errors.push(`protected_paths does not effectively protect required path ${representative}`);
+      }
+    }
+
     for (const protectedPath of policy.protected_paths) {
       if (protectedPath.startsWith('!') || protectedPath.includes('*') || protectedPath.includes('?')) continue;
+      const segments = String(protectedPath).replace(/\\/g, '/').split('/');
+      if (segments.includes('..')) {
+        errors.push(`protected path must not contain path traversal: ${protectedPath}`);
+        continue;
+      }
       if (LOCAL_ONLY_PROTECTED_PATHS.has(protectedPath)) continue;
-      const diskPath = path.join(repoRoot, protectedPath.replace(/^\/+/, ''));
-      if (!fs.existsSync(diskPath)) errors.push(`protected path does not exist on disk: ${protectedPath}`);
+      const normalizedConcrete = normalizeRepoPath(protectedPath).replace(/\/+$/, '');
+      if (existingFiles instanceof Set) {
+        const existsInTree = existingFiles.has(normalizedConcrete)
+          || Array.from(existingFiles).some((file) => file.startsWith(`${normalizedConcrete}/`));
+        if (!existsInTree) errors.push(`protected path does not exist in git tree: ${protectedPath}`);
+      } else if (checkDisk) {
+        const resolvedRoot = path.resolve(repoRoot);
+        const diskPath = path.resolve(resolvedRoot, normalizedConcrete);
+        const relative = path.relative(resolvedRoot, diskPath);
+        if (relative.startsWith('..') || path.isAbsolute(relative)) {
+          errors.push(`protected path must not contain path traversal: ${protectedPath}`);
+          continue;
+        }
+        if (!fs.existsSync(diskPath)) errors.push(`protected path does not exist on disk: ${protectedPath}`);
+      }
     }
   }
 
@@ -451,13 +509,14 @@ function compileGitignoreCore(core) {
   while (collapsed.includes('**/**/')) collapsed = collapsed.replace('**/**/', '**/');
   let source = '';
   for (let index = 0; index < collapsed.length;) {
+    const atSegmentStart = index === 0 || collapsed[index - 1] === '/';
     if (collapsed.startsWith('/**', index) && index + 3 === collapsed.length) {
       source += '/.*';
       index += 3;
-    } else if (collapsed.startsWith('**/', index)) {
+    } else if (atSegmentStart && collapsed.startsWith('**/', index)) {
       source += '(?:.+/)?';
       index += 3;
-    } else if (collapsed.startsWith('**', index)) {
+    } else if (atSegmentStart && collapsed.startsWith('**', index) && index + 2 === collapsed.length) {
       source += '.*';
       index += 2;
     } else {
@@ -498,7 +557,7 @@ function matchesGitignorePattern(filePath, pattern) {
     return exact.test(basename);
   }
 
-  if (dirOnly) return new RegExp(`^${source}(?:/.*)?$`).test(normPath);
+  if (dirOnly) return new RegExp(`^${source}/.+$`).test(normPath);
   return exact.test(normPath);
 }
 
@@ -549,36 +608,198 @@ function asPolicyObject(value) {
 }
 
 /**
+ * Reject git refs that are empty, option-like, or whitespace/NUL contaminated.
+ * @param {unknown} ref
+ * @param {string} label
+ * @returns {string}
+ */
+function assertSafeGitRef(ref, label) {
+  if (typeof ref !== 'string' || ref.length === 0) throw new Error(`${label} git ref must be a non-empty string`);
+  if (ref.startsWith('-')) throw new Error(`${label} git ref must not start with '-': ${ref}`);
+  for (const ch of ref) {
+    if (ch.charCodeAt(0) === 0 || /\s/.test(ch)) throw new Error(`${label} git ref must not contain whitespace or NUL`);
+  }
+  return ref;
+}
+
+/**
+ * @param {string} repoRoot
+ * @param {string} ref
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function gitRefHasFile(repoRoot, ref, filePath) {
+  const safeRef = assertSafeGitRef(ref, 'policy');
+  try {
+    execFileSync('git', ['cat-file', '-e', `${safeRef}:${filePath}`], { cwd: repoRoot, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {string} repoRoot
+ * @param {string} ref
+ * @returns {Set<string>}
+ */
+function listFilesFromGitRef(repoRoot, ref) {
+  const safeRef = assertSafeGitRef(ref, 'tree');
+  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', safeRef], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  return new Set(output.split(/\r?\n/).map((line) => normalizeRepoPath(line.trim())).filter(Boolean));
+}
+
+/**
+ * Load and validate factory-policy.yaml from a git object without checking out the ref.
+ * @param {string} repoRoot
+ * @param {string} ref
+ * @param {{ checkDisk?: boolean, requireSelfEntries?: boolean, checkTreeFiles?: boolean }} [options]
+ * @returns {{ ok: boolean, policy: Record<string, unknown> | null, errors: string[], existingFiles: Set<string> | null }}
+ */
+function loadAndValidatePolicyFromGitRef(repoRoot, ref, options = {}) {
+  try {
+    const safeRef = assertSafeGitRef(ref, 'policy');
+    const text = execFileSync('git', ['show', `${safeRef}:factory-policy.yaml`], { cwd: repoRoot, encoding: 'utf8' });
+    const policy = parsePolicyYaml(text);
+    const shouldCheckTree = options.checkTreeFiles !== undefined ? Boolean(options.checkTreeFiles) : options.checkDisk !== false;
+    const existingFiles = shouldCheckTree ? listFilesFromGitRef(repoRoot, safeRef) : null;
+    const validation = validatePolicy(policy, repoRoot, {
+      existingFiles,
+      checkDisk: false,
+      requireSelfEntries: options.requireSelfEntries,
+    });
+    return { ok: validation.ok, policy, errors: validation.errors, existingFiles };
+  } catch (error) {
+    return { ok: false, policy: null, errors: [error instanceof Error ? error.message : String(error)], existingFiles: null };
+  }
+}
+
+/**
+ * Parse label events either as a flat array or gh api --paginate --slurp page arrays.
+ * @param {string} text
+ * @returns {unknown[]}
+ */
+function parseLabelEventsJson(text) {
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error('label events JSON must be an array');
+  /** @type {unknown[]} */
+  const events = [];
+  for (const item of parsed) {
+    if (Array.isArray(item)) {
+      for (const nested of item) {
+        if (!isPlainObject(nested)) throw new Error('label events JSON pages must contain only objects');
+        events.push(nested);
+      }
+    } else {
+      if (!isPlainObject(item)) throw new Error('label events JSON must contain only objects');
+      events.push(item);
+    }
+  }
+  return events;
+}
+
+/**
+ * Verify the current protected-approval label using the latest active labeled event.
+ * @param {unknown} labels
+ * @param {unknown} events
+ * @param {unknown} repoOwner
+ * @returns {{ approved: boolean, actor: string | null, reason: string | null }}
+ */
+function verifyProtectedApprovalFromEvents(labels, events, repoOwner) {
+  if (!Array.isArray(labels) || !labels.includes('factory:protected-approved')) {
+    return { approved: false, actor: null, reason: null };
+  }
+  const owner = typeof repoOwner === 'string' ? repoOwner.trim() : '';
+  if (!owner) return { approved: true, actor: null, reason: null };
+  if (!Array.isArray(events)) {
+    return {
+      approved: false,
+      actor: null,
+      reason: 'label events are required to verify repository owner approval for factory:protected-approved',
+    };
+  }
+
+  /** @type {string | null} */
+  let activeActor = null;
+  for (const entry of events) {
+    if (!isPlainObject(entry)) continue;
+    const label = isPlainObject(entry.label) ? entry.label : {};
+    if (label.name !== 'factory:protected-approved') continue;
+    if (entry.event === 'labeled') {
+      const actor = isPlainObject(entry.actor) ? entry.actor : {};
+      activeActor = typeof actor.login === 'string' && actor.login.trim() ? actor.login.trim() : null;
+    } else if (entry.event === 'unlabeled') {
+      activeActor = null;
+    }
+  }
+
+  if (!activeActor) {
+    return {
+      approved: false,
+      actor: null,
+      reason: `factory:protected-approved requires an active labeled event by repository owner ${owner}, but none was found`,
+    };
+  }
+  if (activeActor.toLowerCase() !== owner.toLowerCase()) {
+    return {
+      approved: false,
+      actor: activeActor,
+      reason: `factory:protected-approved was applied by ${activeActor}, but repository owner ${owner} approval is required`,
+    };
+  }
+  return { approved: true, actor: activeActor, reason: null };
+}
+
+/**
  * Evaluate a pull request against branch, protected-path, approval, and conditional-gate policy.
- * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], allowProtected?: boolean }} options
+ * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], allowProtected?: boolean, basePolicy?: unknown, policyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, basePolicyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, labelEvents?: unknown[] | null, repoOwner?: string }} options
  * @returns {{ ok: boolean, policyValid: boolean, isFactoryPr: boolean, branch: string, branchValid: boolean, protectedApproved: boolean, protectedHits: { path: string, matchedPattern: string }[], conditionalGates: { when: string, run: string, matchedFiles: string[] }[], violations: string[] }}
  */
 function evaluatePrPolicy(options) {
   const policy = asPolicyObject(options.policy);
+  const hasBasePolicy = options.basePolicy !== undefined && options.basePolicy !== null;
+  const basePolicy = hasBasePolicy ? asPolicyObject(options.basePolicy) : null;
   const branch = typeof options.branch === 'string' ? options.branch : '';
   const labels = Array.isArray(options.labels) ? options.labels : [];
   const changedFiles = Array.isArray(options.changedFiles) ? options.changedFiles.map(normalizeRepoPath) : [];
-  const validation = validatePolicy(policy, options.repoRoot);
+  const validation = validatePolicy(policy, options.repoRoot, options.policyValidationOptions);
+  const baseValidation = basePolicy
+    ? validatePolicy(basePolicy, options.repoRoot, options.basePolicyValidationOptions || { checkDisk: false, requireSelfEntries: false })
+    : null;
+  const labelApproval = verifyProtectedApprovalFromEvents(labels, options.labelEvents, options.repoOwner);
   const baseResult = {
     ok: false,
-    policyValid: validation.ok,
+    policyValid: validation.ok && (baseValidation === null || baseValidation.ok),
     isFactoryPr: false,
     branch,
     branchValid: true,
-    protectedApproved: Boolean(options.allowProtected) || labels.includes('factory:protected-approved'),
+    protectedApproved: Boolean(options.allowProtected) || labelApproval.approved,
     protectedHits: /** @type {{ path: string, matchedPattern: string }[]} */ ([]),
     conditionalGates: /** @type {{ when: string, run: string, matchedFiles: string[] }[]} */ ([]),
     violations: /** @type {string[]} */ ([]),
   };
 
-  if (!validation.ok) {
-    baseResult.violations = validation.errors.map((error) => `invalid factory policy: ${error}`);
+  if (!validation.ok || (baseValidation && !baseValidation.ok)) {
+    const violations = [];
+    if (baseValidation && !baseValidation.ok) {
+      violations.push(...baseValidation.errors.map((error) => `invalid base factory policy: ${error}`));
+    }
+    if (!validation.ok) {
+      violations.push(...validation.errors.map((error) => `invalid factory policy: ${error}`));
+    }
+    baseResult.policyValid = false;
+    baseResult.violations = violations;
     return baseResult;
   }
 
-  const branches = /** @type {{ prefix: string }} */ (policy.branches);
+  const effectivePolicy = basePolicy || policy;
+  const branches = /** @type {{ prefix: string }} */ (effectivePolicy.branches);
   const verification = /** @type {{ conditional: { when: string, run: string }[] }} */ (policy.verification);
-  const protectedPaths = /** @type {string[]} */ (policy.protected_paths);
+  const headProtectedPaths = /** @type {string[]} */ (policy.protected_paths);
+  const baseProtectedPaths = basePolicy ? /** @type {string[]} */ (basePolicy.protected_paths) : [];
   const isFactoryBranch = branch.startsWith(branches.prefix);
   const hasFactoryLabel = labels.some((label) => label.startsWith('factory:'));
   const isFactoryPr = isFactoryBranch || hasFactoryLabel;
@@ -600,12 +821,24 @@ function evaluatePrPolicy(options) {
     violations.push(`PRs with factory:* labels must use branch prefix ${branches.prefix} (got ${branch || '<empty>'})`);
   }
 
-  const protectedHits = evaluateProtectedPaths(changedFiles, protectedPaths);
+  const baseHitMap = new Map(evaluateProtectedPaths(changedFiles, baseProtectedPaths).map((hit) => [hit.path, hit]));
+  const headHitMap = new Map(evaluateProtectedPaths(changedFiles, headProtectedPaths).map((hit) => [hit.path, hit]));
+  /** @type {{ path: string, matchedPattern: string }[]} */
+  const protectedHits = [];
+  const seen = new Set();
+  for (const file of changedFiles) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const baseHit = baseHitMap.get(file);
+    const headHit = headHitMap.get(file);
+    if (baseHit || headHit) protectedHits.push({ path: file, matchedPattern: (baseHit || headHit).matchedPattern });
+  }
   baseResult.protectedHits = protectedHits;
   if (protectedHits.length > 0 && !baseResult.protectedApproved) {
     const details = protectedHits.map((hit) => `  - ${hit.path} (matched: ${hit.matchedPattern})`).join('\n');
+    const reason = labelApproval.reason ? `${labelApproval.reason}\n` : '';
     violations.push(
-      `protected factory policy paths require owner approval:\n${details}\n` +
+      `protected factory policy paths require owner approval:\n${details}\n${reason}` +
       'Apply the factory:protected-approved PR label or pass --allow-protected for owner-approved changes.'
     );
   }
@@ -623,23 +856,45 @@ function evaluatePrPolicy(options) {
  * @returns {string[]}
  */
 function getChangedFilesFromGit(repoRoot, baseRef, headRef) {
-  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--name-only', `${baseRef}...${headRef}`], {
+  const safeBase = assertSafeGitRef(baseRef, 'base');
+  const safeHead = assertSafeGitRef(headRef, 'head');
+  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-only', `${safeBase}...${safeHead}`, '--'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
   return output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 }
 
-const VALUE_FLAGS = new Set(['--branch', '--labels', '--labels-json', '--changed-files', '--base', '--head', '--repo-root']);
+const VALUE_FLAGS = new Set(['--branch', '--labels', '--labels-json', '--changed-files', '--base', '--head', '--repo-root', '--policy-ref', '--head-policy-ref', '--repo-owner', '--label-events-json', '--label-events-file']);
 const BOOLEAN_FLAGS = new Set(['--pr-check', '--preflight', '--allow-protected', '--json']);
+
+/**
+ * @typedef {object} CliArgs
+ * @property {boolean} prCheck
+ * @property {boolean} preflight
+ * @property {boolean} allowProtected
+ * @property {boolean} json
+ * @property {string} [branch]
+ * @property {string} [labels]
+ * @property {string} [labelsJson]
+ * @property {string} [changedFiles]
+ * @property {string} [base]
+ * @property {string} [head]
+ * @property {string} [repoRoot]
+ * @property {string} [policyRef]
+ * @property {string} [headPolicyRef]
+ * @property {string} [repoOwner]
+ * @property {string} [labelEventsJson]
+ * @property {string} [labelEventsFile]
+ */
 
 /**
  * Parse CLI flags, supporting both --flag value and --flag=value forms.
  * @param {string[]} argv
- * @returns {{ prCheck: boolean, preflight: boolean, allowProtected: boolean, json: boolean, branch?: string, labels?: string, labelsJson?: string, changedFiles?: string, base?: string, head?: string, repoRoot?: string }}
+ * @returns {CliArgs}
  */
 function parseCliArgs(argv) {
-  /** @type {{ prCheck: boolean, preflight: boolean, allowProtected: boolean, json: boolean, branch?: string, labels?: string, labelsJson?: string, changedFiles?: string, base?: string, head?: string, repoRoot?: string }} */
+  /** @type {CliArgs} */
   const parsed = { prCheck: false, preflight: false, allowProtected: false, json: false };
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -664,7 +919,7 @@ function parseCliArgs(argv) {
       value = argv[index];
     }
     const emptyAllowed = flag === '--labels' || flag === '--changed-files';
-    if (value === undefined || value.startsWith('--') || (value.length === 0 && !emptyAllowed)) {
+    if (value === undefined || (inlineValue === undefined && value.startsWith('--')) || (value.length === 0 && !emptyAllowed)) {
       throw new Error(`missing required value for ${flag}`);
     }
     if (flag === '--branch') parsed.branch = value;
@@ -674,6 +929,11 @@ function parseCliArgs(argv) {
     if (flag === '--base') parsed.base = value;
     if (flag === '--head') parsed.head = value;
     if (flag === '--repo-root') parsed.repoRoot = value;
+    if (flag === '--policy-ref') parsed.policyRef = value;
+    if (flag === '--head-policy-ref') parsed.headPolicyRef = value;
+    if (flag === '--repo-owner') parsed.repoOwner = value;
+    if (flag === '--label-events-json') parsed.labelEventsJson = value;
+    if (flag === '--label-events-file') parsed.labelEventsFile = value;
   }
   return parsed;
 }
@@ -743,7 +1003,7 @@ function emitResult(result, json) {
  */
 function runCli(argv) {
   const wantsJson = argv.includes('--json');
-  /** @type {ReturnType<typeof parseCliArgs>} */
+  /** @type {CliArgs} */
   let args;
   try {
     args = parseCliArgs(argv);
@@ -776,24 +1036,68 @@ function runCli(argv) {
     const branch = args.branch !== undefined ? args.branch : (process.env.GITHUB_HEAD_REF || '');
     const base = args.base !== undefined ? args.base : (process.env.GITHUB_BASE_SHA || '');
     const head = args.head !== undefined ? args.head : (process.env.GITHUB_HEAD_SHA || '');
-    /** @type {string[]} */
-    let changedFiles = [];
-    if (args.changedFiles !== undefined) {
-      changedFiles = parseCommaList(args.changedFiles);
-    } else if (base && head) {
-      changedFiles = getChangedFilesFromGit(repoRoot, base, head);
+
+    if (args.changedFiles === undefined && (!base || !head)) {
+      const result = failedPrResult(['--pr-check/--preflight requires either --changed-files or both --base and --head']);
+      result.branch = branch;
+      emitResult(result, args.json);
+      return 1;
     }
 
-    const loaded = loadAndValidatePolicy(repoRoot);
-    if (!loaded.ok || !loaded.policy) {
-      const result = failedPrResult(loaded.errors.map((error) => `invalid factory policy: ${error}`));
+    /** @type {unknown[] | null} */
+    let labelEvents = null;
+    if (args.labelEventsJson !== undefined && args.labelEventsFile !== undefined) {
+      throw new Error('--label-events-json and --label-events-file cannot be used together');
+    }
+    if (args.labelEventsJson !== undefined) labelEvents = parseLabelEventsJson(args.labelEventsJson);
+    if (args.labelEventsFile !== undefined) {
+      labelEvents = parseLabelEventsJson(fs.readFileSync(args.labelEventsFile, 'utf8'));
+    }
+
+    /** @type {string[]} */
+    let changedFiles = [];
+    if (args.changedFiles !== undefined) changedFiles = parseCommaList(args.changedFiles);
+    else changedFiles = getChangedFilesFromGit(repoRoot, base, head);
+
+    /** @type {{ ok: boolean, policy: Record<string, unknown> | null, errors: string[], existingFiles: Set<string> | null } | null} */
+    let baseLoaded = null;
+    /** @type {string | null} */
+    let policyRef = null;
+    if (args.policyRef !== undefined) policyRef = args.policyRef;
+    else if (base) policyRef = gitRefHasFile(repoRoot, base, 'factory-policy.yaml') ? base : null;
+    if (policyRef) {
+      baseLoaded = loadAndValidatePolicyFromGitRef(repoRoot, policyRef, { checkDisk: false, requireSelfEntries: false });
+      if (!baseLoaded.ok || !baseLoaded.policy) {
+        const result = failedPrResult(baseLoaded.errors.map((error) => `invalid base factory policy: ${error}`));
+        result.branch = branch;
+        emitResult(result, args.json);
+        return 1;
+      }
+    }
+
+    /** @type {{ ok: boolean, policy: Record<string, unknown> | null, errors: string[], existingFiles?: Set<string> | null }} */
+    let headLoaded;
+    if (args.headPolicyRef !== undefined) {
+      headLoaded = loadAndValidatePolicyFromGitRef(repoRoot, args.headPolicyRef, { requireSelfEntries: true });
+    } else {
+      headLoaded = loadAndValidatePolicy(repoRoot);
+    }
+    if (!headLoaded.ok || !headLoaded.policy) {
+      const result = failedPrResult(headLoaded.errors.map((error) => `invalid factory policy: ${error}`));
       result.branch = branch;
       emitResult(result, args.json);
       return 1;
     }
 
     const result = evaluatePrPolicy({
-      policy: loaded.policy,
+      policy: headLoaded.policy,
+      basePolicy: baseLoaded ? baseLoaded.policy : undefined,
+      policyValidationOptions: args.headPolicyRef !== undefined
+        ? { existingFiles: headLoaded.existingFiles, checkDisk: false, requireSelfEntries: true }
+        : undefined,
+      basePolicyValidationOptions: { checkDisk: false, requireSelfEntries: false },
+      labelEvents,
+      repoOwner: args.repoOwner,
       repoRoot,
       branch,
       labels,
@@ -818,6 +1122,9 @@ module.exports = {
   parsePolicyYaml,
   validatePolicy,
   loadAndValidatePolicy,
+  loadAndValidatePolicyFromGitRef,
+  parseLabelEventsJson,
+  verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
   evaluateProtectedPaths,
