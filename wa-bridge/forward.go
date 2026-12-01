@@ -28,20 +28,37 @@ func storableContent(content *waE2E.Message) *waE2E.Message {
 	return out
 }
 
-// editedContent applies an edit to the cached original. An edit carries only
-// what changed (a caption edit has no media keys), so it is merged over the
-// original rather than replacing it.
+// editedContent applies an edit to the cached original. An edit replaces the
+// message, except a caption edit, which carries no media key: it is merged
+// over the original so the media stays forwardable.
 func editedContent(original []byte, edit *waE2E.Message) *waE2E.Message {
 	edited := storableContent(edit)
 	if edited == nil || len(original) == 0 {
 		return edited
 	}
 	merged := &waE2E.Message{}
-	if proto.Unmarshal(original, merged) != nil {
+	if proto.Unmarshal(original, merged) != nil || !editKeepsOriginalMedia(merged, edited) {
 		return edited
 	}
 	proto.Merge(merged, edited)
 	return merged
+}
+
+func editKeepsOriginalMedia(original, edited *waE2E.Message) bool {
+	keeps := false
+	orig := original.ProtoReflect()
+	edited.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() || !orig.Has(fd) {
+			return true
+		}
+		mediaKey := fd.Message().Fields().ByName("mediaKey")
+		if mediaKey == nil {
+			return true
+		}
+		keeps = orig.Get(fd).Message().Has(mediaKey) && !v.Message().Has(mediaKey)
+		return !keeps
+	})
+	return keeps
 }
 
 func marshalContent(content *waE2E.Message) []byte {

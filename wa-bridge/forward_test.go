@@ -168,6 +168,31 @@ func TestForwardMessageAfterCaptionEditSendsEditedCaptionWithOriginalMedia(t *te
 	}
 }
 
+func TestForwardMessageAfterTextEditDropsOldLinkPreview(t *testing.T) {
+	bridge, sent := newForwardTestBridge(t)
+	receive(bridge, "txt-1", &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:          proto.String("Pay now https://evil.example/x"),
+		MatchedText:   proto.String("https://evil.example/x"),
+		Title:         proto.String("Evil Bank"),
+		JPEGThumbnail: []byte("thumb"),
+	}})
+	receive(bridge, "edit-1", &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		Key:           &waCommon.MessageKey{ID: proto.String("txt-1")},
+		EditedMessage: &waE2E.Message{Conversation: proto.String("sorry, wrong chat")},
+	}})
+	if _, err := bridge.ForwardMessage(context.Background(), "txt-1", "85299990000@c.us"); err != nil {
+		t.Fatalf("ForwardMessage: %v", err)
+	}
+	want := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String("sorry, wrong chat"),
+		ContextInfo: forwardedContext(1),
+	}}
+	if len(*sent) != 1 || !proto.Equal((*sent)[0].msg, want) {
+		t.Fatalf("forwarded after edit = %v, want %v", *sent, want)
+	}
+}
+
 func TestForwardMessageSurvivesBridgeRestart(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "restart.db")
 	first, err := NewWhatsmeowBridge(context.Background(), dbPath, "ERROR")
