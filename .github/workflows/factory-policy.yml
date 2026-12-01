@@ -9,12 +9,13 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && github.event.action == 'synchronize' }}
 
 permissions:
   contents: read
   pull-requests: read
   issues: read
+  checks: read
 
 jobs:
   factory-policy:
@@ -31,6 +32,9 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_SENDER: ${{ github.event.sender.login }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -49,20 +53,30 @@ jobs:
               git fetch --no-tags origin "${GITHUB_HEAD_SHA}"
             fi
             git cat-file -e "${GITHUB_HEAD_SHA}^{commit}"
-            LIVE_LABELS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.labels[].name]')"
+            PR_FILE="$(mktemp)"
             EVENTS_FILE="$(mktemp)"
-            trap 'rm -f "$EVENTS_FILE"' EXIT
+            CHECK_RUNS_FILE="$(mktemp)"
+            trap 'rm -f "$PR_FILE" "$EVENTS_FILE" "$CHECK_RUNS_FILE"' EXIT
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" > "$PR_FILE"
+            LIVE_HEAD_SHA="$(node -e 'const pr=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!pr||!pr.head||typeof pr.head.sha!=="string") process.exit(1); process.stdout.write(pr.head.sha);' "$PR_FILE")"
+            LIVE_LABELS_JSON="$(node -e 'const pr=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!pr||!Array.isArray(pr.labels)) process.exit(1); process.stdout.write(JSON.stringify(pr.labels.map((l)=>l.name)));' "$PR_FILE")"
             gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events?per_page=100" > "$EVENTS_FILE"
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_HEAD_SHA}/check-runs?check_name=factory-policy&per_page=100" > "$CHECK_RUNS_FILE"
             node scripts/check-factory-policy.js \
               --pr-check \
               --branch="$GITHUB_HEAD_REF" \
               --base="$GITHUB_BASE_SHA" \
               --head="$GITHUB_HEAD_SHA" \
+              --live-head-sha="$LIVE_HEAD_SHA" \
               --policy-ref="$GITHUB_BASE_SHA" \
               --head-policy-ref="$GITHUB_HEAD_SHA" \
               --labels-json="$LIVE_LABELS_JSON" \
               --label-events-file="$EVENTS_FILE" \
-              --repo-owner="$REPO_OWNER"
+              --check-runs-file="$CHECK_RUNS_FILE" \
+              --repo-owner="$REPO_OWNER" \
+              --event-action="$EVENT_ACTION" \
+              --event-label="$EVENT_LABEL" \
+              --event-sender="$EVENT_SENDER"
           else
             node scripts/check-factory-policy.js
           fi

@@ -13,6 +13,7 @@ const {
   validatePolicy,
   loadAndValidatePolicy,
   parseLabelEventsJson,
+  parseCheckRunsJson,
   verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
@@ -952,5 +953,374 @@ test('inline option-like branch values parse while option-like git refs fail clo
     const result = spawnPolicy(args);
     assert.equal(result.status, 1, args.join(' '));
     assert.match(JSON.parse(result.stdout).violations.join('\n'), /git ref must not start with '-'/);
+  }
+});
+
+function gitWithInput(repoRoot, args, input) {
+  const result = spawnSync('git', args, { cwd: repoRoot, input, encoding: 'utf8' });
+  assert.equal(result.status, 0, `git ${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+  return result.stdout;
+}
+
+test('git -z output preserves special filenames (backslash, quote, newline, spaces) and CLI flags all under .github/workflows/**', (t) => {
+  const root = makeGitPolicyRepo(t);
+  const base = git(root, ['rev-parse', 'main']);
+  const blob = gitWithInput(root, ['hash-object', '-w', '--stdin'], 'name: evil\n').trim();
+
+  const specialNames = [
+    'evil\\backslash.yml',
+    'evil"quote.yml',
+    'evil\nnewline.yml',
+    ' space.yml ',
+  ];
+  const workflowsTreeInput = specialNames
+    .map((name) => `100644 blob ${blob}\t${name}\0`)
+    .join('');
+  const workflowsTree = gitWithInput(root, ['mktree', '-z'], workflowsTreeInput).trim();
+  const dotGithubTree = gitWithInput(root, ['mktree', '-z'], `040000 tree ${workflowsTree}\tworkflows\0`).trim();
+  const baseTreeEntries = gitWithInput(root, ['ls-tree', '-z', base], undefined);
+  const headTree = gitWithInput(
+    root,
+    ['mktree', '-z'],
+    `${baseTreeEntries}040000 tree ${dotGithubTree}\t.github\0`
+  ).trim();
+  const head = gitWithInput(root, ['commit-tree', headTree, '-p', base, '-m', 'add special workflow files'], undefined).trim();
+
+  const expectedPaths = specialNames.map((name) => `.github/workflows/${name}`);
+  const changed = getChangedFilesFromGit(root, base, head);
+  assert.deepEqual([...changed].sort(), [...expectedPaths].sort());
+
+  assert.equal(normalizeRepoPath('.github/workflows/evil\\backslash.yml', { rawPosix: true }), '.github/workflows/evil\\backslash.yml');
+  assert.equal(matchesGitignorePattern('.github/workflows/evil\\backslash.yml', '.github/workflows/*.yml', { rawPosixPaths: true }), true);
+  assert.deepEqual(
+    evaluateProtectedPaths(['.github/workflows/evil\\backslash.yml'], ['.github/workflows/*.yml'], { rawPosixPaths: true }),
+    [{ path: '.github/workflows/evil\\backslash.yml', matchedPattern: '.github/workflows/*.yml' }]
+  );
+  assert.equal(matchesGitignorePattern('.github/workflows/evil\nnewline.yml', '.github/workflows/**'), true);
+  assert.equal(matchesGitignorePattern('a/x\ny/b', 'a/**/b'), true);
+  assert.equal(matchesGitignorePattern('dir\nname/file.txt', '**/file.txt'), true);
+  assert.equal(matchesGitignorePattern('line1\nline2', '**'), true);
+
+  const result = spawnPolicy(prArgs(root, base, head));
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.ok, false);
+  const hitMap = new Map(parsed.protectedHits.map((hit) => [hit.path, hit.matchedPattern]));
+  for (const expected of expectedPaths) {
+    assert.equal(hitMap.get(expected), '.github/workflows/**', `expected ${JSON.stringify(expected)} to match .github/workflows/**`);
+  }
+});
+
+test('parseCheckRunsJson accepts response object, slurp pages, and flat arrays while rejecting invalid inputs', () => {
+  const run1 = { id: 1, name: 'factory-policy', status: 'completed', conclusion: 'success' };
+  const run2 = { id: 2, name: 'factory-policy', status: 'completed', conclusion: 'failure' };
+  assert.deepEqual(parseCheckRunsJson(JSON.stringify({ total_count: 1, check_runs: [run1] })), [run1]);
+  assert.deepEqual(
+    parseCheckRunsJson(JSON.stringify([{ total_count: 2, check_runs: [run1] }, { total_count: 2, check_runs: [run2] }])),
+    [run1, run2]
+  );
+  assert.deepEqual(parseCheckRunsJson(JSON.stringify([run1, run2])), [run1, run2]);
+  assert.deepEqual(parseCheckRunsJson('[]'), []);
+
+  for (const bad of [
+    '',
+    '{}',
+    'null',
+    '123',
+    '[1]',
+    '[[{}]]',
+    '{"check_runs":[1]}',
+    '[{"check_runs":"bad"}]',
+    '[{"check_runs":[null]}]',
+  ]) {
+    assert.throws(() => parseCheckRunsJson(bad), undefined, bad || '<empty>');
+  }
+});
+
+test('verifyProtectedApprovalFromEvents and CLI bind factory:protected-approved strictly to the evaluated head commit', (t) => {
+  const ownerEvent = {
+    event: 'labeled',
+    label: { name: 'factory:protected-approved' },
+    actor: { login: 'KLHA829' },
+  };
+  const ownerEventsJson = JSON.stringify([ownerEvent]);
+  const labels = ['factory:protected-approved'];
+  const checkRun = (overrides) => ({
+    id: 100,
+    name: 'factory-policy',
+    head_sha: 'headB',
+    status: 'completed',
+    conclusion: 'success',
+    completed_at: '2026-12-01T10:00:00Z',
+    app: { slug: 'github-actions' },
+    ...overrides,
+  });
+
+  // Unit assertions
+  assert.equal(
+    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+      eventAction: 'labeled',
+      eventLabel: 'factory:protected-approved',
+      eventSender: 'klha829',
+      headSha: 'headA',
+      liveHeadSha: 'headA',
+    }).approved,
+    true
+  );
+
+  for (const action of ['synchronize', 'opened', 'reopened']) {
+    const res = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+      eventAction: action,
+      eventLabel: '',
+      eventSender: 'KLHA829',
+      headSha: 'headB',
+      liveHeadSha: 'headB',
+      checkRuns: [checkRun({ head_sha: 'headB', conclusion: 'success' })],
+    });
+    assert.equal(res.approved, false, action);
+    assert.match(res.reason, new RegExp(`not bound to this ${action} head commit \\(headB\\)`));
+  }
+
+  const stale = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+    eventAction: 'labeled',
+    eventLabel: 'factory:protected-approved',
+    eventSender: 'KLHA829',
+    headSha: 'headA',
+    liveHeadSha: 'headB',
+  });
+  assert.equal(stale.approved, false);
+  assert.match(stale.reason, /PR head moved from headA to headB/);
+
+  const wrongSender = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+    eventAction: 'labeled',
+    eventLabel: 'factory:protected-approved',
+    eventSender: 'worker-bot',
+    headSha: 'headA',
+    liveHeadSha: 'headA',
+  });
+  assert.equal(wrongSender.approved, false);
+  assert.match(wrongSender.reason, /sender worker-bot does not match repository owner KLHA829/);
+
+  const unknownAction = verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+    eventAction: 'edited',
+    eventLabel: '',
+    eventSender: 'KLHA829',
+    headSha: 'headB',
+    liveHeadSha: 'headB',
+    checkRuns: [checkRun()],
+  });
+  assert.equal(unknownAction.approved, false);
+  assert.match(unknownAction.reason, /unsupported pull_request_target action/);
+
+  // Tie-breaking: newer failure overrides older success; higher numeric id wins on equal timestamp
+  assert.equal(
+    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+      eventAction: 'labeled',
+      eventLabel: 'factory:ready-to-merge',
+      eventSender: 'KLHA829',
+      headSha: 'headB',
+      liveHeadSha: 'headB',
+      checkRuns: [
+        checkRun({ id: 10, conclusion: 'success', completed_at: '2026-12-01T10:00:00Z' }),
+        checkRun({ id: 11, conclusion: 'failure', completed_at: '2026-12-01T10:05:00Z' }),
+      ],
+    }).approved,
+    false
+  );
+  assert.equal(
+    verifyProtectedApprovalFromEvents(labels, [ownerEvent], 'KLHA829', {
+      eventAction: 'labeled',
+      eventLabel: 'factory:ready-to-merge',
+      eventSender: 'KLHA829',
+      headSha: 'headB',
+      liveHeadSha: 'headB',
+      checkRuns: [
+        checkRun({ id: 10, conclusion: 'failure', completed_at: '2026-12-01T10:05:00Z' }),
+        checkRun({ id: 11, conclusion: 'success', completed_at: '2026-12-01T10:05:00Z' }),
+      ],
+    }).approved,
+    true
+  );
+
+  // CLI end-to-end assertions
+  const cliBase = [
+    '--pr-check',
+    '--json',
+    '--branch=factory/test',
+    '--changed-files=factory-policy.yaml',
+    '--labels-json=["factory:protected-approved"]',
+    '--repo-owner=KLHA829',
+    `--label-events-json=${ownerEventsJson}`,
+  ];
+
+  // Owner labels head A -> PASS
+  const labelPass = spawnPolicy([
+    ...cliBase,
+    '--head=headA',
+    '--live-head-sha=headA',
+    '--event-action=labeled',
+    '--event-label=factory:protected-approved',
+    '--event-sender=KLHA829',
+  ]);
+  assert.equal(labelPass.status, 0, labelPass.stderr + labelPass.stdout);
+  assert.equal(JSON.parse(labelPass.stdout).protectedApproved, true);
+
+  // synchronize, opened, reopened on head B with persisted owner label -> FAIL
+  for (const action of ['synchronize', 'opened', 'reopened']) {
+    const res = spawnPolicy([
+      ...cliBase,
+      '--head=headB',
+      '--live-head-sha=headB',
+      `--event-action=${action}`,
+      '--event-label=',
+      '--event-sender=KLHA829',
+    ]);
+    assert.equal(res.status, 1, `${action} should fail`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.protectedApproved, false);
+    assert.match(parsed.violations.join('\n'), new RegExp(`not bound to this ${action} head commit`));
+  }
+
+  // Unrelated label when latest check-run on headB is failure or missing -> FAIL
+  for (const [desc, runsPayload] of [
+    ['missing check-runs', '[]'],
+    ['latest check-run failure', JSON.stringify([{ check_runs: [checkRun({ conclusion: 'failure' })] }])],
+    ['only check-run on old headA', JSON.stringify([{ check_runs: [checkRun({ head_sha: 'headA', conclusion: 'success' })] }])],
+    ['in_progress check-run only', JSON.stringify([{ check_runs: [checkRun({ status: 'in_progress', conclusion: null })] }])],
+    ['spoofed non-github-actions app', JSON.stringify([{ check_runs: [checkRun({ app: { slug: 'evil-app' } })] }])],
+  ]) {
+    const res = spawnPolicy([
+      ...cliBase,
+      '--head=headB',
+      '--live-head-sha=headB',
+      '--event-action=labeled',
+      '--event-label=factory:ready-to-merge',
+      '--event-sender=KLHA829',
+      `--check-runs-json=${runsPayload}`,
+    ]);
+    assert.equal(res.status, 1, `${desc} should fail`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.protectedApproved, false);
+    assert.match(parsed.violations.join('\n'), /no prior passing factory-policy approval check exists/);
+  }
+
+  // Unrelated label with passing github-actions check-run on headB via --check-runs-file -> PASS
+  const checkRunsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-checks-')), 'checks.json');
+  t.after(() => fs.rmSync(path.dirname(checkRunsFile), { recursive: true, force: true }));
+  fs.writeFileSync(
+    checkRunsFile,
+    JSON.stringify([
+      {
+        total_count: 2,
+        check_runs: [
+          checkRun({ id: 1, conclusion: 'failure', completed_at: '2026-12-01T10:00:00Z' }),
+          checkRun({ id: 2, conclusion: 'success', completed_at: '2026-12-01T10:05:00Z' }),
+        ],
+      },
+    ])
+  );
+  const unrelatedPass = spawnPolicy([
+    ...cliBase,
+    '--head=headB',
+    '--live-head-sha=headB',
+    '--event-action=labeled',
+    '--event-label=factory:ready-to-merge',
+    '--event-sender=KLHA829',
+    `--check-runs-file=${checkRunsFile}`,
+  ]);
+  assert.equal(unrelatedPass.status, 0, unrelatedPass.stderr + unrelatedPass.stdout);
+  assert.equal(JSON.parse(unrelatedPass.stdout).protectedApproved, true);
+
+  // Stale head -> FAIL even on labeled factory:protected-approved
+  const staleCli = spawnPolicy([
+    ...cliBase,
+    '--head=headA',
+    '--live-head-sha=headB',
+    '--event-action=labeled',
+    '--event-label=factory:protected-approved',
+    '--event-sender=KLHA829',
+  ]);
+  assert.equal(staleCli.status, 1);
+  assert.match(JSON.parse(staleCli.stdout).violations.join('\n'), /PR head moved from headA to headB/);
+
+  // Non-owner eventSender -> FAIL
+  const badSenderCli = spawnPolicy([
+    ...cliBase,
+    '--head=headA',
+    '--live-head-sha=headA',
+    '--event-action=labeled',
+    '--event-label=factory:protected-approved',
+    '--event-sender=some-worker',
+  ]);
+  assert.equal(badSenderCli.status, 1);
+  assert.match(JSON.parse(badSenderCli.stdout).violations.join('\n'), /does not match repository owner KLHA829/);
+
+  // --check-runs-json and --check-runs-file together -> FAIL
+  const bothChecks = spawnPolicy([
+    ...cliBase,
+    '--check-runs-json=[]',
+    `--check-runs-file=${checkRunsFile}`,
+  ]);
+  assert.equal(bothChecks.status, 1);
+  assert.match(JSON.parse(bothChecks.stdout).violations.join('\n'), /cannot be used together/);
+});
+
+test('true gitignore ancestor-directory protection semantics match git check-ignore', (t) => {
+  const patterns = ['.env', '.env.*', '!.env.example', 'models/sub', 'dir/foo/'];
+  const expected = [
+    ['sub/.env/secret', '.env'],
+    ['sub/.env.local/secret', '.env.*'],
+    ['sub/.env/.env.example', '.env'],
+    ['sub/.env.example', null],
+    ['sub/.env.example/secret', null],
+    ['models/sub/weights.pt', 'models/sub'],
+    ['dir/foo', null],
+    ['dir/foo/a.txt', 'dir/foo/'],
+  ];
+
+  for (const [filePath, expectedPattern] of expected) {
+    const hits = evaluateProtectedPaths([filePath], patterns);
+    if (expectedPattern === null) {
+      assert.deepEqual(hits, [], `${filePath} should be unprotected`);
+    } else {
+      assert.deepEqual(hits, [{ path: filePath, matchedPattern: expectedPattern }], `${filePath} should match ${expectedPattern}`);
+    }
+  }
+
+  assert.equal(matchesGitignorePattern('sub/.env/secret', '.env'), true);
+  assert.equal(matchesGitignorePattern('models/sub/weights.pt', 'models/sub'), true);
+  assert.equal(matchesGitignorePattern('dir/foo', 'dir/foo/'), false);
+  assert.equal(matchesGitignorePattern('dir/foo/a.txt', 'dir/foo/'), true);
+
+  // Cross-check every case against real `git check-ignore` in a temp git repo
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-gitignore-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  git(root, ['init', '-b', 'main']);
+  fs.writeFileSync(path.join(root, '.gitignore'), `${patterns.join('\n')}\n`);
+
+  for (const [filePath, expectedPattern] of expected) {
+    const topEntry = filePath.split('/')[0];
+    fs.rmSync(path.join(root, topEntry), { recursive: true, force: true });
+    writeFixture(root, filePath);
+    const res = spawnSync('git', ['check-ignore', '--no-index', '-q', filePath], { cwd: root });
+    const gitIgnored = res.status === 0;
+    assert.equal(
+      gitIgnored,
+      expectedPattern !== null,
+      `git check-ignore mismatch for ${filePath}: git=${gitIgnored}, expected=${expectedPattern !== null}`
+    );
+  }
+});
+
+test('parsePolicyYaml rejects __proto__ mapping keys at top-level, nested, and sequence mappings', () => {
+  const cases = [
+    ['single top-level __proto__', '__proto__: 1\n'],
+    ['duplicate top-level __proto__', '__proto__: 1\n__proto__: 2\n'],
+    ['nested __proto__', 'limits:\n  __proto__: 1\n'],
+    ['sequence mapping first key __proto__', 'conditional:\n  - __proto__: 1\n    run: x\n'],
+    ['sequence mapping subsequent key __proto__', 'conditional:\n  - when: a\n    __proto__: 1\n'],
+  ];
+  for (const [label, source] of cases) {
+    assert.throws(() => parsePolicyYaml(source), /Line \d+:.*__proto__/, label);
   }
 });

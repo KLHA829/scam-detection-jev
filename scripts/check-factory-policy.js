@@ -215,6 +215,7 @@ function isSequenceItem(content) {
 function splitMappingEntry(content, line) {
   const match = content.match(/^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
   if (!match) throw yamlError(line, 'expected a mapping entry in the form key: value');
+  if (match[1] === '__proto__') throw yamlError(line, 'reserved mapping key "__proto__" is not allowed');
   return { key: match[1], value: match[2] };
 }
 
@@ -286,6 +287,7 @@ function parseSequence(state, indent) {
     /** @type {Record<string, unknown>} */
     const object = {};
     const firstKey = mappingMatch[1];
+    if (firstKey === '__proto__') throw yamlError(row.line, 'reserved mapping key "__proto__" is not allowed');
     const firstValue = mappingMatch[2];
     object[firstKey] = firstValue === undefined ? null : parseScalar(firstValue, row.line);
 
@@ -490,10 +492,12 @@ function loadAndValidatePolicy(repoRoot) {
 /**
  * Normalize a repository-relative path to POSIX form.
  * @param {string} filePath
+ * @param {{ rawPosix?: boolean }} [options]
  * @returns {string}
  */
-function normalizeRepoPath(filePath) {
-  let normalized = String(filePath).replace(/\\/g, '/');
+function normalizeRepoPath(filePath, options = {}) {
+  let normalized = String(filePath);
+  if (!options.rawPosix) normalized = normalized.replace(/\\/g, '/');
   while (normalized.startsWith('./')) normalized = normalized.slice(2);
   normalized = normalized.replace(/^\/+/, '');
   return normalized;
@@ -511,13 +515,13 @@ function compileGitignoreCore(core) {
   for (let index = 0; index < collapsed.length;) {
     const atSegmentStart = index === 0 || collapsed[index - 1] === '/';
     if (collapsed.startsWith('/**', index) && index + 3 === collapsed.length) {
-      source += '/.*';
+      source += '/[\\s\\S]*';
       index += 3;
     } else if (atSegmentStart && collapsed.startsWith('**/', index)) {
-      source += '(?:.+/)?';
+      source += '(?:[\\s\\S]+/)?';
       index += 3;
     } else if (atSegmentStart && collapsed.startsWith('**', index) && index + 2 === collapsed.length) {
-      source += '.*';
+      source += '[\\s\\S]*';
       index += 2;
     } else {
       const ch = collapsed[index];
@@ -531,50 +535,94 @@ function compileGitignoreCore(core) {
 }
 
 /**
- * Match a repo-relative file path with gitignore-style glob semantics.
- * @param {string} filePath
+ * Return leading ancestor directory prefixes of a normalized repo path, top-down.
+ * @param {string} normPath
+ * @returns {string[]}
+ */
+function getAncestorDirPrefixes(normPath) {
+  const parts = normPath.split('/');
+  const prefixes = [];
+  let current = '';
+  for (let index = 0; index < parts.length - 1; index += 1) {
+    current = index === 0 ? parts[index] : `${current}/${parts[index]}`;
+    prefixes.push(current);
+  }
+  return prefixes;
+}
+
+/**
+ * Match a single normalized path (directory prefix or file) against a gitignore pattern.
+ * @param {string} normPath
  * @param {string} pattern
+ * @param {boolean} isDir
  * @returns {boolean}
  */
-function matchesGitignorePattern(filePath, pattern) {
-  const normPath = normalizeRepoPath(filePath);
+function matchesGitignoreSinglePath(normPath, pattern, isDir) {
   let pat = String(pattern);
   if (pat.startsWith('!')) pat = pat.slice(1);
   const hasLeadingSlash = pat.startsWith('/');
   if (hasLeadingSlash) pat = pat.replace(/^\/+/, '');
   const dirOnly = pat.endsWith('/');
+  if (dirOnly && !isDir) return false;
   const core = dirOnly ? pat.slice(0, -1) : pat;
   const anchored = hasLeadingSlash || core.includes('/');
   const source = compileGitignoreCore(core);
   const exact = new RegExp(`^${source}$`);
 
   if (!anchored) {
-    if (dirOnly) {
-      const segments = normPath.split('/').slice(0, -1);
-      return segments.some((segment) => exact.test(segment));
-    }
     const basename = normPath.slice(normPath.lastIndexOf('/') + 1);
     return exact.test(basename);
   }
 
-  if (dirOnly) return new RegExp(`^${source}/.+$`).test(normPath);
   return exact.test(normPath);
+}
+
+/**
+ * Match a repo-relative file path with gitignore-style glob semantics.
+ * @param {string} filePath
+ * @param {string} pattern
+ * @param {{ rawPosixPaths?: boolean }} [options]
+ * @returns {boolean}
+ */
+function matchesGitignorePattern(filePath, pattern, options = {}) {
+  const normPath = normalizeRepoPath(filePath, { rawPosix: Boolean(options.rawPosixPaths) });
+  for (const dirPrefix of getAncestorDirPrefixes(normPath)) {
+    if (matchesGitignoreSinglePath(dirPrefix, pattern, true)) return true;
+  }
+  return matchesGitignoreSinglePath(normPath, pattern, false);
 }
 
 /**
  * Evaluate ordered protected-path patterns; the last matching pattern wins.
  * @param {string[]} changedFiles
  * @param {string[]} patterns
+ * @param {{ rawPosixPaths?: boolean }} [options]
  * @returns {{ path: string, matchedPattern: string }[]}
  */
-function evaluateProtectedPaths(changedFiles, patterns) {
+function evaluateProtectedPaths(changedFiles, patterns, options = {}) {
+  const rawPosix = Boolean(options.rawPosixPaths);
   const hits = [];
-  for (const file of changedFiles.map(normalizeRepoPath)) {
+  for (const rawFile of changedFiles) {
+    const file = normalizeRepoPath(rawFile, { rawPosix });
     /** @type {string | null} */
     let matchedPattern = null;
-    for (const pattern of patterns) {
-      if (!matchesGitignorePattern(file, pattern)) continue;
-      matchedPattern = pattern.startsWith('!') ? null : pattern;
+    for (const dirPrefix of getAncestorDirPrefixes(file)) {
+      /** @type {string | null} */
+      let dirMatch = null;
+      for (const pattern of patterns) {
+        if (!matchesGitignoreSinglePath(dirPrefix, pattern, true)) continue;
+        dirMatch = pattern.startsWith('!') ? null : pattern;
+      }
+      if (dirMatch !== null) {
+        matchedPattern = dirMatch;
+        break;
+      }
+    }
+    if (matchedPattern === null) {
+      for (const pattern of patterns) {
+        if (!matchesGitignoreSinglePath(file, pattern, false)) continue;
+        matchedPattern = pattern.startsWith('!') ? null : pattern;
+      }
     }
     if (matchedPattern !== null) hits.push({ path: file, matchedPattern });
   }
@@ -585,15 +633,17 @@ function evaluateProtectedPaths(changedFiles, patterns) {
  * Find conditional verification gates triggered by changed files.
  * @param {string[]} changedFiles
  * @param {{ when: string, run: string }[]} conditional
+ * @param {{ rawPosixPaths?: boolean }} [options]
  * @returns {{ when: string, run: string, matchedFiles: string[] }[]}
  */
-function matchConditionalGates(changedFiles, conditional) {
-  const normalized = changedFiles.map(normalizeRepoPath);
+function matchConditionalGates(changedFiles, conditional, options = {}) {
+  const rawPosixPaths = Boolean(options.rawPosixPaths);
+  const normalized = changedFiles.map((file) => normalizeRepoPath(file, { rawPosix: rawPosixPaths }));
   const triggered = [];
   for (const gate of conditional) {
     if (!gate || typeof gate.when !== 'string' || typeof gate.run !== 'string') continue;
     if (gate.when.startsWith('!')) continue;
-    const matchedFiles = normalized.filter((file) => matchesGitignorePattern(file, gate.when));
+    const matchedFiles = normalized.filter((file) => matchesGitignorePattern(file, gate.when, { rawPosixPaths }));
     if (matchedFiles.length > 0) triggered.push({ when: gate.when, run: gate.run, matchedFiles });
   }
   return triggered;
@@ -645,11 +695,16 @@ function gitRefHasFile(repoRoot, ref, filePath) {
  */
 function listFilesFromGitRef(repoRoot, ref) {
   const safeRef = assertSafeGitRef(ref, 'tree');
-  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', safeRef], {
+  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', '-z', safeRef], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
-  return new Set(output.split(/\r?\n/).map((line) => normalizeRepoPath(line.trim())).filter(Boolean));
+  return new Set(
+    output
+      .split('\0')
+      .filter((entry) => entry.length > 0)
+      .map((entry) => normalizeRepoPath(entry, { rawPosix: true }))
+  );
 }
 
 /**
@@ -702,60 +757,198 @@ function parseLabelEventsJson(text) {
 }
 
 /**
- * Verify the current protected-approval label using the latest active labeled event.
+ * Parse GitHub check-runs JSON from a single response object, --paginate --slurp pages, or a flat array.
+ * @param {string} text
+ * @returns {Record<string, unknown>[]}
+ */
+function parseCheckRunsJson(text) {
+  const parsed = JSON.parse(text);
+  /** @type {Record<string, unknown>[]} */
+  const runs = [];
+  if (isPlainObject(parsed)) {
+    if (!Array.isArray(parsed.check_runs)) throw new Error('check-runs JSON object must contain a check_runs array');
+    for (const entry of parsed.check_runs) {
+      if (!isPlainObject(entry)) throw new Error('check-runs JSON must contain only objects');
+      runs.push(entry);
+    }
+    return runs;
+  }
+  if (!Array.isArray(parsed)) throw new Error('check-runs JSON must be an object or array');
+  for (const item of parsed) {
+    if (!isPlainObject(item)) throw new Error('check-runs JSON must contain only objects');
+    if (Object.prototype.hasOwnProperty.call(item, 'check_runs')) {
+      if (!Array.isArray(item.check_runs)) throw new Error('check-runs JSON page check_runs must be an array');
+      for (const entry of item.check_runs) {
+        if (!isPlainObject(entry)) throw new Error('check-runs JSON pages must contain only objects');
+        runs.push(entry);
+      }
+    } else {
+      runs.push(item);
+    }
+  }
+  return runs;
+}
+
+/**
+ * @param {Record<string, unknown>} run
+ * @returns {number}
+ */
+function checkRunTimestamp(run) {
+  if (typeof run.completed_at !== 'string') return 0;
+  const ts = Date.parse(run.completed_at);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * @param {Record<string, unknown>} run
+ * @returns {number}
+ */
+function checkRunId(run) {
+  return typeof run.id === 'number' && Number.isFinite(run.id) ? run.id : 0;
+}
+
+/**
+ * Find the most recent completed GitHub Actions factory-policy check-run for a head commit.
+ * @param {unknown[]} checkRuns
+ * @param {string} headSha
+ * @returns {Record<string, unknown> | null}
+ */
+function findLatestCompletedPolicyCheckRun(checkRuns, headSha) {
+  /** @type {Record<string, unknown> | null} */
+  let latest = null;
+  for (const run of checkRuns) {
+    if (!isPlainObject(run)) continue;
+    if (run.name !== 'factory-policy') continue;
+    if (run.status !== 'completed') continue;
+    const app = run.app;
+    if (app && (!isPlainObject(app) || app.slug !== 'github-actions')) continue;
+    if (headSha && run.head_sha !== headSha) continue;
+    if (!latest) {
+      latest = run;
+      continue;
+    }
+    const runTs = checkRunTimestamp(run);
+    const latestTs = checkRunTimestamp(latest);
+    if (runTs > latestTs || (runTs === latestTs && checkRunId(run) > checkRunId(latest))) {
+      latest = run;
+    }
+  }
+  return latest;
+}
+
+/**
+ * Verify the current protected-approval label using the latest active labeled event and head-commit context.
  * @param {unknown} labels
  * @param {unknown} events
  * @param {unknown} repoOwner
+ * @param {{ eventAction?: string, eventLabel?: string, eventSender?: string, headSha?: string, liveHeadSha?: string, checkRuns?: unknown[] | null }} [context]
  * @returns {{ approved: boolean, actor: string | null, reason: string | null }}
  */
-function verifyProtectedApprovalFromEvents(labels, events, repoOwner) {
+function verifyProtectedApprovalFromEvents(labels, events, repoOwner, context = {}) {
   if (!Array.isArray(labels) || !labels.includes('factory:protected-approved')) {
     return { approved: false, actor: null, reason: null };
   }
-  const owner = typeof repoOwner === 'string' ? repoOwner.trim() : '';
-  if (!owner) return { approved: true, actor: null, reason: null };
-  if (!Array.isArray(events)) {
+  const ctx = isPlainObject(context) ? context : {};
+  const headSha = typeof ctx.headSha === 'string' ? ctx.headSha.trim() : '';
+  const liveHeadSha = typeof ctx.liveHeadSha === 'string' ? ctx.liveHeadSha.trim() : '';
+  if (liveHeadSha && headSha && liveHeadSha !== headSha) {
     return {
       approved: false,
       actor: null,
-      reason: 'label events are required to verify repository owner approval for factory:protected-approved',
+      reason: `PR head moved from ${headSha} to ${liveHeadSha}; approval cannot apply to a stale commit`,
     };
   }
 
+  const owner = typeof repoOwner === 'string' ? repoOwner.trim() : '';
   /** @type {string | null} */
   let activeActor = null;
-  for (const entry of events) {
-    if (!isPlainObject(entry)) continue;
-    const label = isPlainObject(entry.label) ? entry.label : {};
-    if (label.name !== 'factory:protected-approved') continue;
-    if (entry.event === 'labeled') {
-      const actor = isPlainObject(entry.actor) ? entry.actor : {};
-      activeActor = typeof actor.login === 'string' && actor.login.trim() ? actor.login.trim() : null;
-    } else if (entry.event === 'unlabeled') {
-      activeActor = null;
+  if (owner) {
+    if (!Array.isArray(events)) {
+      return {
+        approved: false,
+        actor: null,
+        reason: 'label events are required to verify repository owner approval for factory:protected-approved',
+      };
+    }
+
+    for (const entry of events) {
+      if (!isPlainObject(entry)) continue;
+      const label = isPlainObject(entry.label) ? entry.label : {};
+      if (label.name !== 'factory:protected-approved') continue;
+      if (entry.event === 'labeled') {
+        const actor = isPlainObject(entry.actor) ? entry.actor : {};
+        activeActor = typeof actor.login === 'string' && actor.login.trim() ? actor.login.trim() : null;
+      } else if (entry.event === 'unlabeled') {
+        activeActor = null;
+      }
+    }
+
+    if (!activeActor) {
+      return {
+        approved: false,
+        actor: null,
+        reason: `factory:protected-approved requires an active labeled event by repository owner ${owner}, but none was found`,
+      };
+    }
+    if (activeActor.toLowerCase() !== owner.toLowerCase()) {
+      return {
+        approved: false,
+        actor: activeActor,
+        reason: `factory:protected-approved was applied by ${activeActor}, but repository owner ${owner} approval is required`,
+      };
     }
   }
 
-  if (!activeActor) {
-    return {
-      approved: false,
-      actor: null,
-      reason: `factory:protected-approved requires an active labeled event by repository owner ${owner}, but none was found`,
-    };
-  }
-  if (activeActor.toLowerCase() !== owner.toLowerCase()) {
+  const eventAction = typeof ctx.eventAction === 'string' ? ctx.eventAction.trim() : '';
+  const eventLabel = typeof ctx.eventLabel === 'string' ? ctx.eventLabel.trim() : '';
+  const eventSender = typeof ctx.eventSender === 'string' ? ctx.eventSender.trim() : '';
+
+  if (eventAction) {
+    if (eventAction === 'opened' || eventAction === 'synchronize' || eventAction === 'reopened') {
+      return {
+        approved: false,
+        actor: activeActor,
+        reason: `factory:protected-approved is not bound to this ${eventAction} head commit${headSha ? ` (${headSha})` : ''}; remove and re-apply factory:protected-approved as repository owner after reviewing this commit`,
+      };
+    }
+
+    if (eventAction === 'labeled' && eventLabel === 'factory:protected-approved') {
+      if (owner && (!eventSender || eventSender.toLowerCase() !== owner.toLowerCase())) {
+        return {
+          approved: false,
+          actor: eventSender || activeActor,
+          reason: `factory:protected-approved labeled event sender ${eventSender || '<missing>'} does not match repository owner ${owner}`,
+        };
+      }
+      return { approved: true, actor: activeActor || eventSender || null, reason: null };
+    }
+
+    if (eventAction === 'labeled' || eventAction === 'unlabeled') {
+      const checkRuns = Array.isArray(ctx.checkRuns) ? ctx.checkRuns : null;
+      const latestRun = checkRuns ? findLatestCompletedPolicyCheckRun(checkRuns, headSha) : null;
+      if (latestRun && latestRun.conclusion === 'success') {
+        return { approved: true, actor: activeActor, reason: null };
+      }
+      return {
+        approved: false,
+        actor: activeActor,
+        reason: `no prior passing factory-policy approval check exists for commit ${headSha || '<unknown>'}; remove and re-apply factory:protected-approved as repository owner`,
+      };
+    }
+
     return {
       approved: false,
       actor: activeActor,
-      reason: `factory:protected-approved was applied by ${activeActor}, but repository owner ${owner} approval is required`,
+      reason: `unsupported pull_request_target action "${eventAction}" for factory:protected-approved verification`,
     };
   }
+
   return { approved: true, actor: activeActor, reason: null };
 }
 
 /**
  * Evaluate a pull request against branch, protected-path, approval, and conditional-gate policy.
- * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], allowProtected?: boolean, basePolicy?: unknown, policyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, basePolicyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, labelEvents?: unknown[] | null, repoOwner?: string }} options
+ * @param {{ policy: unknown, repoRoot: string, branch?: string, labels?: string[], changedFiles?: string[], rawPosixPaths?: boolean, allowProtected?: boolean, basePolicy?: unknown, policyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, basePolicyValidationOptions?: { existingFiles?: Set<string> | null, checkDisk?: boolean, requireSelfEntries?: boolean }, labelEvents?: unknown[] | null, repoOwner?: string, headSha?: string, liveHeadSha?: string, eventAction?: string, eventLabel?: string, eventSender?: string, checkRuns?: unknown[] | null }} options
  * @returns {{ ok: boolean, policyValid: boolean, isFactoryPr: boolean, branch: string, branchValid: boolean, protectedApproved: boolean, protectedHits: { path: string, matchedPattern: string }[], conditionalGates: { when: string, run: string, matchedFiles: string[] }[], violations: string[] }}
  */
 function evaluatePrPolicy(options) {
@@ -764,12 +957,23 @@ function evaluatePrPolicy(options) {
   const basePolicy = hasBasePolicy ? asPolicyObject(options.basePolicy) : null;
   const branch = typeof options.branch === 'string' ? options.branch : '';
   const labels = Array.isArray(options.labels) ? options.labels : [];
-  const changedFiles = Array.isArray(options.changedFiles) ? options.changedFiles.map(normalizeRepoPath) : [];
+  const rawPosixPaths = Boolean(options.rawPosixPaths);
+  const pathOptions = { rawPosixPaths };
+  const changedFiles = Array.isArray(options.changedFiles)
+    ? options.changedFiles.map((file) => normalizeRepoPath(file, { rawPosix: rawPosixPaths }))
+    : [];
   const validation = validatePolicy(policy, options.repoRoot, options.policyValidationOptions);
   const baseValidation = basePolicy
     ? validatePolicy(basePolicy, options.repoRoot, options.basePolicyValidationOptions || { checkDisk: false, requireSelfEntries: false })
     : null;
-  const labelApproval = verifyProtectedApprovalFromEvents(labels, options.labelEvents, options.repoOwner);
+  const labelApproval = verifyProtectedApprovalFromEvents(labels, options.labelEvents, options.repoOwner, {
+    eventAction: options.eventAction,
+    eventLabel: options.eventLabel,
+    eventSender: options.eventSender,
+    headSha: options.headSha,
+    liveHeadSha: options.liveHeadSha,
+    checkRuns: options.checkRuns,
+  });
   const baseResult = {
     ok: false,
     policyValid: validation.ok && (baseValidation === null || baseValidation.ok),
@@ -804,7 +1008,7 @@ function evaluatePrPolicy(options) {
   const hasFactoryLabel = labels.some((label) => label.startsWith('factory:'));
   const isFactoryPr = isFactoryBranch || hasFactoryLabel;
   const branchValid = !hasFactoryLabel || isFactoryBranch;
-  const conditionalGates = matchConditionalGates(changedFiles, verification.conditional);
+  const conditionalGates = matchConditionalGates(changedFiles, verification.conditional, pathOptions);
 
   baseResult.isFactoryPr = isFactoryPr;
   baseResult.branchValid = branchValid;
@@ -821,8 +1025,8 @@ function evaluatePrPolicy(options) {
     violations.push(`PRs with factory:* labels must use branch prefix ${branches.prefix} (got ${branch || '<empty>'})`);
   }
 
-  const baseHitMap = new Map(evaluateProtectedPaths(changedFiles, baseProtectedPaths).map((hit) => [hit.path, hit]));
-  const headHitMap = new Map(evaluateProtectedPaths(changedFiles, headProtectedPaths).map((hit) => [hit.path, hit]));
+  const baseHitMap = new Map(evaluateProtectedPaths(changedFiles, baseProtectedPaths, pathOptions).map((hit) => [hit.path, hit]));
+  const headHitMap = new Map(evaluateProtectedPaths(changedFiles, headProtectedPaths, pathOptions).map((hit) => [hit.path, hit]));
   /** @type {{ path: string, matchedPattern: string }[]} */
   const protectedHits = [];
   const seen = new Set();
@@ -858,14 +1062,33 @@ function evaluatePrPolicy(options) {
 function getChangedFilesFromGit(repoRoot, baseRef, headRef) {
   const safeBase = assertSafeGitRef(baseRef, 'base');
   const safeHead = assertSafeGitRef(headRef, 'head');
-  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-only', `${safeBase}...${safeHead}`, '--'], {
+  const output = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-only', '-z', `${safeBase}...${safeHead}`, '--'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
-  return output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return output.split('\0').filter((entry) => entry.length > 0);
 }
 
-const VALUE_FLAGS = new Set(['--branch', '--labels', '--labels-json', '--changed-files', '--base', '--head', '--repo-root', '--policy-ref', '--head-policy-ref', '--repo-owner', '--label-events-json', '--label-events-file']);
+const VALUE_FLAGS = new Set([
+  '--branch',
+  '--labels',
+  '--labels-json',
+  '--changed-files',
+  '--base',
+  '--head',
+  '--live-head-sha',
+  '--repo-root',
+  '--policy-ref',
+  '--head-policy-ref',
+  '--repo-owner',
+  '--label-events-json',
+  '--label-events-file',
+  '--check-runs-json',
+  '--check-runs-file',
+  '--event-action',
+  '--event-label',
+  '--event-sender',
+]);
 const BOOLEAN_FLAGS = new Set(['--pr-check', '--preflight', '--allow-protected', '--json']);
 
 /**
@@ -880,12 +1103,18 @@ const BOOLEAN_FLAGS = new Set(['--pr-check', '--preflight', '--allow-protected',
  * @property {string} [changedFiles]
  * @property {string} [base]
  * @property {string} [head]
+ * @property {string} [liveHeadSha]
  * @property {string} [repoRoot]
  * @property {string} [policyRef]
  * @property {string} [headPolicyRef]
  * @property {string} [repoOwner]
  * @property {string} [labelEventsJson]
  * @property {string} [labelEventsFile]
+ * @property {string} [checkRunsJson]
+ * @property {string} [checkRunsFile]
+ * @property {string} [eventAction]
+ * @property {string} [eventLabel]
+ * @property {string} [eventSender]
  */
 
 /**
@@ -918,7 +1147,7 @@ function parseCliArgs(argv) {
       index += 1;
       value = argv[index];
     }
-    const emptyAllowed = flag === '--labels' || flag === '--changed-files';
+    const emptyAllowed = flag === '--labels' || flag === '--changed-files' || flag === '--event-label';
     if (value === undefined || (inlineValue === undefined && value.startsWith('--')) || (value.length === 0 && !emptyAllowed)) {
       throw new Error(`missing required value for ${flag}`);
     }
@@ -928,12 +1157,18 @@ function parseCliArgs(argv) {
     if (flag === '--changed-files') parsed.changedFiles = value;
     if (flag === '--base') parsed.base = value;
     if (flag === '--head') parsed.head = value;
+    if (flag === '--live-head-sha') parsed.liveHeadSha = value;
     if (flag === '--repo-root') parsed.repoRoot = value;
     if (flag === '--policy-ref') parsed.policyRef = value;
     if (flag === '--head-policy-ref') parsed.headPolicyRef = value;
     if (flag === '--repo-owner') parsed.repoOwner = value;
     if (flag === '--label-events-json') parsed.labelEventsJson = value;
     if (flag === '--label-events-file') parsed.labelEventsFile = value;
+    if (flag === '--check-runs-json') parsed.checkRunsJson = value;
+    if (flag === '--check-runs-file') parsed.checkRunsFile = value;
+    if (flag === '--event-action') parsed.eventAction = value;
+    if (flag === '--event-label') parsed.eventLabel = value;
+    if (flag === '--event-sender') parsed.eventSender = value;
   }
   return parsed;
 }
@@ -1054,10 +1289,25 @@ function runCli(argv) {
       labelEvents = parseLabelEventsJson(fs.readFileSync(args.labelEventsFile, 'utf8'));
     }
 
+    /** @type {unknown[] | null} */
+    let checkRuns = null;
+    if (args.checkRunsJson !== undefined && args.checkRunsFile !== undefined) {
+      throw new Error('--check-runs-json and --check-runs-file cannot be used together');
+    }
+    if (args.checkRunsJson !== undefined) checkRuns = parseCheckRunsJson(args.checkRunsJson);
+    if (args.checkRunsFile !== undefined) {
+      checkRuns = parseCheckRunsJson(fs.readFileSync(args.checkRunsFile, 'utf8'));
+    }
+
     /** @type {string[]} */
     let changedFiles = [];
-    if (args.changedFiles !== undefined) changedFiles = parseCommaList(args.changedFiles);
-    else changedFiles = getChangedFilesFromGit(repoRoot, base, head);
+    let rawPosixPaths = false;
+    if (args.changedFiles !== undefined) {
+      changedFiles = parseCommaList(args.changedFiles);
+    } else {
+      changedFiles = getChangedFilesFromGit(repoRoot, base, head);
+      rawPosixPaths = true;
+    }
 
     /** @type {{ ok: boolean, policy: Record<string, unknown> | null, errors: string[], existingFiles: Set<string> | null } | null} */
     let baseLoaded = null;
@@ -1097,11 +1347,18 @@ function runCli(argv) {
         : undefined,
       basePolicyValidationOptions: { checkDisk: false, requireSelfEntries: false },
       labelEvents,
+      checkRuns,
       repoOwner: args.repoOwner,
+      headSha: head || undefined,
+      liveHeadSha: args.liveHeadSha,
+      eventAction: args.eventAction,
+      eventLabel: args.eventLabel,
+      eventSender: args.eventSender,
       repoRoot,
       branch,
       labels,
       changedFiles,
+      rawPosixPaths,
       allowProtected: args.allowProtected,
     });
     emitResult(result, args.json);
@@ -1124,6 +1381,7 @@ module.exports = {
   loadAndValidatePolicy,
   loadAndValidatePolicyFromGitRef,
   parseLabelEventsJson,
+  parseCheckRunsJson,
   verifyProtectedApprovalFromEvents,
   normalizeRepoPath,
   matchesGitignorePattern,
