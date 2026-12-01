@@ -211,16 +211,30 @@ func TestBridgeStoreAddsContentColumnToExistingCache(t *testing.T) {
 		from_me INTEGER NOT NULL, msg_type TEXT NOT NULL DEFAULT 'chat', body TEXT NOT NULL, ts_unix INTEGER NOT NULL)`); err != nil {
 		t.Fatalf("create old schema: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO bridge_messages VALUES ('old-1', 'a@c.us', 'a@c.us', 0, 'chat', 'hi', 1)`); err != nil {
-		t.Fatalf("insert old row: %v", err)
+	if _, err := db.ExecContext(ctx, `INSERT INTO bridge_messages VALUES
+		('old-text', 'a@c.us', 'a@c.us', 0, 'chat', 'Pay now https://evil.example/x', 1),
+		('old-image', 'a@c.us', 'a@c.us', 0, 'image', 'caption', 1)`); err != nil {
+		t.Fatalf("insert old rows: %v", err)
 	}
 	store, err := NewBridgeStore(ctx, db)
 	if err != nil {
 		t.Fatalf("NewBridgeStore on old schema: %v", err)
 	}
-	old, found, err := store.GetMessage(ctx, "old-1")
-	if err != nil || !found || old.Content != nil {
-		t.Fatalf("old row = %+v found=%v err=%v, want found with no content", old, found, err)
+	oldText, _, err := store.GetMessage(ctx, "old-text")
+	if err != nil {
+		t.Fatalf("GetMessage old-text: %v", err)
+	}
+	gotText := &waE2E.Message{}
+	if err := proto.Unmarshal(oldText.Content, gotText); err != nil {
+		t.Fatalf("decode old-text content: %v", err)
+	}
+	wantText := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Pay now https://evil.example/x")}}
+	if !proto.Equal(gotText, wantText) {
+		t.Fatalf("old text content = %v, want %v", gotText, wantText)
+	}
+	oldImage, found, err := store.GetMessage(ctx, "old-image")
+	if err != nil || !found || oldImage.Content != nil {
+		t.Fatalf("old image = %+v found=%v err=%v, want found without content", oldImage, found, err)
 	}
 	if err := store.SaveMessage(ctx, StoredMessage{ID: "new-1", ChatJID: "a@c.us", SenderJID: "a@c.us", Body: "hi", Content: []byte{1, 2}}); err != nil {
 		t.Fatalf("SaveMessage: %v", err)

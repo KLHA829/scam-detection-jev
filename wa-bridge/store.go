@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -177,8 +180,49 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN content BLOB`); err != nil {
 			return fmt.Errorf("migrate bridge_messages.content: %w", err)
 		}
+		if err := backfillTextContent(ctx, db); err != nil {
+			return fmt.Errorf("migrate bridge_messages.content: %w", err)
+		}
 	}
 	return nil
+}
+
+// backfillTextContent rebuilds the content of text rows cached before the
+// content column existed; their body is the whole message, so they stay
+// forwardable. Other kinds never kept their payload and stay without content.
+func backfillTextContent(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT msg_id, body FROM bridge_messages WHERE msg_type = 'chat' AND content IS NULL`)
+	if err != nil {
+		return err
+	}
+	type textRow struct{ id, body string }
+	var texts []textRow
+	for rows.Next() {
+		var r textRow
+		if err := rows.Scan(&r.id, &r.body); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		texts = append(texts, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range texts {
+		content := marshalContent(storableContent(&waE2E.Message{Conversation: proto.String(r.body)}))
+		if _, err := tx.ExecContext(ctx, `UPDATE bridge_messages SET content = ? WHERE msg_id = ?`, content, r.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func ensureBridgeArchiveStateColumns(ctx context.Context, db *sql.DB) error {
