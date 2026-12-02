@@ -4187,3 +4187,31 @@ func TestParseMemoryLimit(t *testing.T) {
 		}
 	}
 }
+
+// A view-once envelope stays view-once whichever envelope it sits in, so the
+// cached copy guided review forwards is never a regular media message.
+func TestExtractMessageContentKeepsViewOnceInsideEveryFutureProofField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	viewOnce := &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: image}}
+	envelopeName := (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil || fd.Message().FullName() != envelopeName {
+			continue
+		}
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			envelope := &waE2E.FutureProofMessage{Message: viewOnce}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(envelope.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != "image" || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (image, %q)", got.msgType, got.body, caption)
+			}
+			if !proto.Equal(got.content.GetViewOnceMessageV2().GetMessage(), image) {
+				t.Fatalf("cached content lost view-once: %v", got.content)
+			}
+		})
+	}
+}

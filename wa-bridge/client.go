@@ -1006,20 +1006,21 @@ func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 
 // unwrapE2EEnvelopes returns the content inside every envelope and whether one
 // of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
-// envelopes it knows, so it repeats until no envelope is left, and any other
-// FutureProofMessage envelope (album children, spoilers, polls V4, …) is
-// stripped by type.
+// envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
+// finds nothing is any other FutureProofMessage envelope (album children,
+// spoilers, polls V4, …) stripped by type, so every envelope UnwrapRaw exposes,
+// view-once included, still goes through UnwrapRaw.
 func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
 	viewOnce := false
 	for msg != nil {
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
 		inner := evt.Message
-		if wrapped := futureProofContent(inner); wrapped != nil {
-			inner = wrapped
-		}
 		if inner == msg {
-			return msg, viewOnce
+			inner = futureProofContent(msg)
+			if inner == nil {
+				return msg, viewOnce
+			}
 		}
 		msg = inner
 	}
