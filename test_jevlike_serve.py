@@ -597,6 +597,9 @@ class LabelMetricTests(unittest.TestCase):
         with patch.object(serve, "API_KEY", "秘密"):
             self.assertTrue(serve.authorized(Handler("Bearer 秘密")))
             self.assertFalse(serve.authorized(Handler("Bearer secret")))
+        with patch.object(serve, "API_KEY", " secret "):
+            self.assertTrue(serve.authorized(Handler("Bearer  secret ")))
+            self.assertFalse(serve.authorized(Handler("Bearer secret")))
 
     def test_authorized_uses_constant_time_compare_digest(self):
         import hmac
