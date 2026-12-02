@@ -62,7 +62,7 @@ ENCODER_DOWNLOAD_NOTE = (
 DEVICE = os.environ.get("JEVLIKE_DEVICE", "cpu")
 HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
 PORT = env_int("JEVLIKE_PORT", DEFAULT_PORT)
-API_KEY = os.environ.get("JEVLIKE_API_KEY", "")
+API_KEY = env_str("JEVLIKE_API_KEY", "")
 MAX_BODY = env_int("JEVLIKE_MAX_BODY", 65536)
 
 _ENCODER = None
@@ -1233,14 +1233,15 @@ def mask_payload(messages: list) -> dict:
 
 
 def authorized(handler: BaseHTTPRequestHandler) -> bool:
-    if not API_KEY.strip():
+    key = API_KEY.strip()
+    if not key:
         return True
     header = handler.headers.get("Authorization") or ""
     if not isinstance(header, str):
         return False
     return hmac.compare_digest(
         header.encode("utf-8"),
-        f"Bearer {API_KEY}".encode("utf-8"),
+        f"Bearer {key}".encode("utf-8"),
     )
 
 
