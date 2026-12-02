@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	_ "modernc.org/sqlite"
 )
 
@@ -1004,17 +1005,18 @@ func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 }
 
 // unwrapE2EEnvelopes returns the content inside every envelope and whether one
-// of them marked it view-once. UnwrapRaw makes one pass in a fixed order, so it
-// repeats until no envelope is left. UnwrapRaw leaves the PollCreationMessageV4
-// envelope in place, so it is stripped here too.
+// of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
+// envelopes it knows, so it repeats until no envelope is left, and any other
+// FutureProofMessage envelope (album children, spoilers, polls V4, …) is
+// stripped by type.
 func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
 	viewOnce := false
 	for msg != nil {
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
 		inner := evt.Message
-		if poll := inner.GetPollCreationMessageV4().GetMessage(); poll != nil {
-			inner = poll
+		if wrapped := futureProofContent(inner); wrapped != nil {
+			inner = wrapped
 		}
 		if inner == msg {
 			return msg, viewOnce
@@ -1022,6 +1024,77 @@ func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
 		msg = inner
 	}
 	return nil, viewOnce
+}
+
+var futureProofMessageName = (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+
+// futureProofContent returns the message inside a FutureProofMessage envelope set on msg, if any.
+func futureProofContent(msg *waE2E.Message) *waE2E.Message {
+	var inner *waE2E.Message
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil || fd.Message().FullName() != futureProofMessageName {
+			return true
+		}
+		inner = v.Message().Interface().(*waE2E.FutureProofMessage).GetMessage()
+		return inner == nil
+	})
+	return inner
+}
+
+var (
+	e2eMessageName = (&waE2E.Message{}).ProtoReflect().Descriptor().FullName()
+	mediaTypes     = map[protoreflect.FullName]string{
+		(&waE2E.ImageMessage{}).ProtoReflect().Descriptor().FullName():    "image",
+		(&waE2E.VideoMessage{}).ProtoReflect().Descriptor().FullName():    "video",
+		(&waE2E.DocumentMessage{}).ProtoReflect().Descriptor().FullName(): "document",
+	}
+)
+
+type captionedMedia interface {
+	GetCaption() string
+	GetContextInfo() *waE2E.ContextInfo
+}
+
+// mediaContent finds captioned media by its message type, so every field that
+// holds an image, video or document (instant media, video notes, …) is read.
+func mediaContent(msg *waE2E.Message) (extractedMessage, bool) {
+	var out extractedMessage
+	found := false
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil {
+			return true
+		}
+		msgType, ok := mediaTypes[fd.Message().FullName()]
+		if !ok {
+			return true
+		}
+		media := v.Message().Interface().(captionedMedia)
+		quotedID, isForwarded := extractContextMeta(media.GetContextInfo())
+		out = extractedMessage{msgType: msgType, body: media.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+		found = true
+		return false
+	})
+	return out, found
+}
+
+// nestedMessage returns a whole message carried inside msg's content, such as
+// the note of a payment request or the body of a comment.
+func nestedMessage(msg *waE2E.Message) *waE2E.Message {
+	var nested *waE2E.Message
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil || fd.IsList() || fd.IsMap() {
+			return true
+		}
+		v.Message().Range(func(inner protoreflect.FieldDescriptor, iv protoreflect.Value) bool {
+			if inner.Message() == nil || inner.Message().FullName() != e2eMessageName || inner.IsList() {
+				return true
+			}
+			nested = iv.Message().Interface().(*waE2E.Message)
+			return false
+		})
+		return nested == nil
+	})
+	return nested
 }
 
 func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded bool) {
@@ -1078,17 +1151,8 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 			isForwarded: isForwarded,
 		}
 	}
-	if img := msg.GetImageMessage(); img != nil {
-		quotedID, isForwarded := extractContextMeta(img.GetContextInfo())
-		return extractedMessage{msgType: "image", body: img.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
-	}
-	if vid := msg.GetVideoMessage(); vid != nil {
-		quotedID, isForwarded := extractContextMeta(vid.GetContextInfo())
-		return extractedMessage{msgType: "video", body: vid.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
-	}
-	if doc := msg.GetDocumentMessage(); doc != nil {
-		quotedID, isForwarded := extractContextMeta(doc.GetContextInfo())
-		return extractedMessage{msgType: "document", body: doc.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+	if media, ok := mediaContent(msg); ok {
+		return media
 	}
 	if msg.GetAudioMessage() != nil {
 		return extractedMessage{msgType: "audio"}
@@ -1098,6 +1162,9 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	}
 	if structured, ok := extractStructuredMessage(msg); ok {
 		return structured
+	}
+	if nested := nestedMessage(msg); nested != nil {
+		return extractMessageContent(nested)
 	}
 	return extractedMessage{msgType: "unknown"}
 }
