@@ -1,0 +1,139 @@
+# factory-policy.yaml — autonomous software factory operating policy for
+# KLHA829/scam-detection-jev.
+#
+# This file is itself protected: editing it requires owner approval.
+# Scope of authority: factory workers may create branches under
+# `factory/` and open pull requests; they may never push to main, merge, or
+# self-approve. One PR solves exactly one problem (AGENTS.md).
+version: 1
+
+# Hard caps on factory execution.
+limits:
+  concurrency: 2          # max simultaneously active factory workers
+  repair_attempts: 2      # automated repair attempts per pull request
+  runtime_minutes: 45     # wall-clock cap per task
+
+# Branching rules for factory-produced work.
+branches:
+  prefix: "factory/"      # all factory branches must use this prefix
+  base: "main"            # branch from main; never force-push
+
+# Files factory workers may not edit without explicit owner approval.
+# Matching semantics (true gitignore behavior, ordered):
+#   - Patterns match repo-relative POSIX paths. `*` matches within a path
+#     segment, `**` crosses any number of directories, `?` matches one char.
+#   - Anchoring follows gitignore: a pattern containing no `/` matches that
+#     basename at ANY depth (".env" matches "./.env" and "sub/dir/.env");
+#     a pattern containing a `/` is anchored to the repo root
+#     ("scripts/review-eval.js" pins only that root-level file,
+#     "wa-bridge/**" covers everything under root-level "wa-bridge/").
+#     Entries deliberately keep their slashless vs root-anchored form to
+#     express exactly that intent.
+#   - Entries are evaluated top to bottom and the LAST matching pattern
+#     wins. A leading `!` negates the match (un-protects the path); it is
+#     only meaningful after a broader protective pattern above it.
+#   - Example below: ".env" and ".env.*" are slashless, so they protect
+#     same-named dotenv files nested at any depth, not just at the root;
+#     "!.env.example" then un-protects same-named nested templates
+#     anywhere, including the committed root template.
+#   - CI enforces this file through the trusted `pull_request_target` workflow
+#     `.github/workflows/factory-policy.yml`, querying live PR labels and requiring
+#     `factory:protected-approved` to be applied by the repository owner directly on
+#     the evaluated head commit (and re-applied last after any subsequent commits or label changes).
+#   - Residual trust boundary: non-factory PRs without a `factory/` branch prefix
+#     or `factory:*` label are not blocked (for Dependabot/manual PR compatibility).
+#     On a single-owner repository where local workers share the owner's `gh`
+#     credentials, local worker compliance is additionally enforced by coordinator
+#     preflight, independent adversarial review, and owner-only merge approval.
+protected_paths:
+  - ".github/workflows/**"
+  - "factory-policy.yaml"
+  - "AGENTS.md"
+  - "PRODUCT.md"
+  - "ARCHITECTURE.md"
+  - "DESIGN_DECISIONS.md"
+  - "SCORING_RUBRIC.md"
+  - "README.md"
+  - "fixtures/**"
+  - "data/corpus/**"
+  - "data/malicious-hosts.json"
+  - "data/threat-feed-hosts.json"
+  - "models/**"
+  - "package.json"
+  - "package-lock.json"
+  - "requirements.txt"
+  - "requirements-onnx.txt"
+  - "eslint.config.js"
+  - "tsconfig.json"
+  - "ruff.toml"
+  - "wa-bridge/go.mod"
+  - "wa-bridge/go.sum"
+  - "scripts/run-tests.js"
+  - "scripts/run-py-tests.js"
+  - "scripts/block-log-test-setup.js"
+  - "scripts/ci-verify-smoke.sh"
+  - "scripts/ci-static-gates.js"
+  - "scripts/check-factory-policy.js"
+  - "scripts/check-factory-policy.test.js"
+  - "scripts/review-eval.js"
+  - "scripts/legit-fpr.js"
+  - "scripts/eval_pii_mask.py"
+  - "scripts/e2e-mock-http.js"
+  - "scripts/mini-wa-smoke.js"
+  - "scripts/mini-whatsapp.js"
+  - "scripts/build-wa-bridge.js"
+  - "scripts/e2e-boot-qr.js"
+  - "lib/agent-trust.test.js"
+  - "lib/agents-invariants.test.js"
+  - "lib/legit-fpr.test.js"
+  - "lib/mini-whatsapp.js"
+  - "lib/mini-whatsapp-ui.js"
+  - "lib/test-llm.js"
+  - "test/support/legit-fpr.js"
+  - "test/support/mask-spans-stub.js"
+  - "stub-jevlike.js"
+  - ".cursor/skills/verify-scam-bot/**"
+  - ".cursor/skills/verify-scam-detection-jev/**"
+  - ".env"
+  - ".env.*"
+  - "!.env.example"
+  - "wa-bridge.db*"
+
+# Task classes the factory must refuse outright; they can never be delegated
+# to or completed by an automated worker.
+blocked_task_classes:
+  - "secret or credential changes"
+  - "authentication or permission logic changes"
+  - "destructive migrations or data deletion"
+  - "weakening tests, gates, or evaluation metrics"
+  - "direct pushes to main"
+  - "self-approval of pull requests"
+  - "merging pull requests"
+
+# Task classes that must pause for explicit owner approval before proceeding.
+owner_approval_required:
+  - "edits to protected_paths"
+  - "detection-threshold or precision/recall tradeoff changes (e.g. LLM_REVIEW_MIN_CONFIDENCE semantics, block/archive criteria, FPR baseline intent)"
+  - "product-scope ambiguity (PRODUCT.md OWNER TODO / Not yet specified gaps)"
+  - "high-risk changes (auth-adjacent state, transport/session handling, PII mask contract)"
+
+# Verification gates every factory PR must pass. `local_required` commands
+# run in the worktree before a PR is opened or updated; `local_required_smoke`
+# is equally mandatory — it must pass in the worktree before every PR is
+# opened or updated, not just once. `github_required` names required status
+# checks; `conditional` gates apply only when the PR touches the listed
+# paths. `conditional.when` patterns are matched against the PR's changed
+# file list with the same gitignore-style matcher as `protected_paths`
+# above (slashless = basename at any depth, slash-containing = root-anchored).
+verification:
+  local_required:
+    - "npm run check"
+    - "ruff check ."
+  local_required_smoke:
+    - "node scripts/review-eval.js --llm dry --mode all"
+  github_required:
+    - "ci-gate"
+  conditional:
+    - when: "wa-bridge/**"
+      run: "(cd wa-bridge && go vet ./... && go test ./...)"
+  notes: "Never weaken a check to make it pass; report failures against the base branch instead."
