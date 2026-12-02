@@ -117,9 +117,6 @@ func joinReviewText(parts []string) string {
 }
 
 func pollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {
-	if wrapped := msg.GetPollCreationMessageV4().GetMessage(); wrapped != nil {
-		return pollCreation(wrapped)
-	}
 	for _, poll := range []*waE2E.PollCreationMessage{
 		msg.GetPollCreationMessage(),
 		msg.GetPollCreationMessageV2(),

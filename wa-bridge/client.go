@@ -1005,16 +1005,21 @@ func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 
 // unwrapE2EEnvelopes returns the content inside every envelope and whether one
 // of them marked it view-once. UnwrapRaw makes one pass in a fixed order, so it
-// repeats until no envelope is left.
+// repeats until no envelope is left. UnwrapRaw leaves the PollCreationMessageV4
+// envelope in place, so it is stripped here too.
 func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
 	viewOnce := false
 	for msg != nil {
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
-		if evt.Message == msg {
+		inner := evt.Message
+		if poll := inner.GetPollCreationMessageV4().GetMessage(); poll != nil {
+			inner = poll
+		}
+		if inner == msg {
 			return msg, viewOnce
 		}
-		msg = evt.Message
+		msg = inner
 	}
 	return nil, viewOnce
 }
