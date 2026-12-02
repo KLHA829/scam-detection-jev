@@ -155,6 +155,7 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 type WhatsmeowBridge struct {
 	db                *sql.DB
 	store             *BridgeStore
+	storeID           string
 	rawChatSettings   store.ChatSettingsStore
 	client            *whatsmeow.Client
 	hub               *EventHub
@@ -255,6 +256,11 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		_ = db.Close()
 		return nil, fmt.Errorf("load whatsmeow device: %w", err)
 	}
+	storeID, err := bridgeStore.StoreID(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	chmodSQLiteSidecars(dbPath)
 	hub := NewEventHub()
 	if err := hub.SetJournal(ctx, bridgeStore); err != nil {
@@ -266,6 +272,7 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 	bridge := &WhatsmeowBridge{
 		db:                 db,
 		store:              bridgeStore,
+		storeID:            storeID,
 		hub:                hub,
 		log:                logger,
 		ctx:                bridgeCtx,
@@ -546,6 +553,7 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 		ContactsSynced: contactsSynced,
 		SelfWid:        selfWid,
 		SelfLid:        selfLid,
+		StoreID:        b.storeID,
 	}
 }
 
