@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2725,6 +2726,76 @@ func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
 	stored, found, err := bridge.store.GetMessage(ctx, "buttons-1")
 	if err != nil || !found || stored.Body != "你有一筆退稅未領取 https://evil.example/tax\n立即領取" {
 		t.Fatalf("stored message = (%+v, %v, %v)", stored, found, err)
+	}
+}
+
+func TestGroupAndChannelTrafficDoesNotEvictDMMessages(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+	bridge.store, err = newBridgeStoreWithLimits(ctx, bridge.db, 5, 5, 1)
+	if err != nil {
+		t.Fatalf("newBridgeStoreWithLimits: %v", err)
+	}
+
+	dm := types.NewJID("85261115555", types.DefaultUserServer)
+	group := types.NewJID("1203630001", types.GroupServer)
+	channel := types.NewJID("1203630002", types.NewsletterServer)
+	member := types.NewJID("85261116666", types.DefaultUserServer)
+	base := time.Now()
+	text := func(body string) *waE2E.Message { return &waE2E.Message{Conversation: proto.String(body)} }
+
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: dm, Sender: dm},
+			ID:            "dm-1",
+			Timestamp:     base,
+		},
+		Message: text("你好，我係銀行職員"),
+	})
+	for i := 1; i <= 10; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		bridge.handleIncomingMessage(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},
+				ID:            types.MessageID(fmt.Sprintf("group-%d", i)),
+				Timestamp:     ts,
+			},
+			Message: text(fmt.Sprintf("group chatter %d", i)),
+		})
+		bridge.handleIncomingMessage(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: channel, Sender: channel},
+				ID:            types.MessageID(fmt.Sprintf("channel-%d", i)),
+				Timestamp:     ts,
+			},
+			Message: text(fmt.Sprintf("channel post %d", i)),
+		})
+	}
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},
+			ID:            "group-edit-1",
+			Timestamp:     base.Add(time.Minute),
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("group-1")},
+			EditedMessage: text("group chatter 1 (edited)"),
+		}},
+	})
+
+	if stored, found, err := bridge.store.GetMessage(ctx, "dm-1"); err != nil || !found || stored.Body != "你好，我係銀行職員" {
+		t.Fatalf("DM message evicted by group/channel traffic: (%+v, %v, %v)", stored, found, err)
+	}
+	if last, found, err := bridge.store.GetLastChatMessage(ctx, canonicalJID(dm)); err != nil || !found || last.ID != "dm-1" {
+		t.Fatalf("DM chat lost its last message for archive ranges: (%+v, %v, %v)", last, found, err)
+	}
+	if got := orderedMessageIDs(t, bridge.db); len(got) != 1 || got[0] != "dm-1" {
+		t.Fatalf("bridge_messages must hold only DM rows, got %v", got)
 	}
 }
 
