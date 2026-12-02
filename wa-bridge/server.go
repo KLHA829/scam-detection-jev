@@ -363,10 +363,10 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 }
 
 var (
-	errNotReady         = errors.New("whatsapp client not ready")
-	errBadRequest       = errors.New("bad request")
-	errNotFound         = errors.New("not found")
-	errUnsupportedMedia = errors.New("unsupported media forward")
+	errNotReady       = errors.New("whatsapp client not ready")
+	errBadRequest     = errors.New("bad request")
+	errNotFound       = errors.New("not found")
+	errNotForwardable = errors.New("message cannot be forwarded")
 )
 
 func statusForError(err error) int {
@@ -375,7 +375,7 @@ func statusForError(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, errUnsupportedMedia):
+	case errors.Is(err, errNotForwardable):
 		return http.StatusUnprocessableEntity
 	case errors.Is(err, errNotReady):
 		return http.StatusServiceUnavailable
