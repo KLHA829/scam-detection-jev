@@ -2929,11 +2929,11 @@ func TestEventHubConcurrentPublishAndCancel(t *testing.T) {
 }
 
 type fakeBackend struct {
-	hub              *EventHub
-	health           HealthStatus
-	lastCall         string
-	notReady         bool
-	unsupportedMedia bool
+	hub            *EventHub
+	health         HealthStatus
+	lastCall       string
+	notReady       bool
+	notForwardable bool
 }
 
 func (f *fakeBackend) Health() HealthStatus { return f.health }
@@ -2959,8 +2959,8 @@ func (f *fakeBackend) SendPoll(_ context.Context, chatID, name string, options [
 	return "msg-poll-1", nil
 }
 func (f *fakeBackend) ForwardMessage(_ context.Context, messageID, targetChatID string) (string, error) {
-	if f.unsupportedMedia {
-		return "", errUnsupportedMedia
+	if f.notForwardable {
+		return "", errNotForwardable
 	}
 	f.lastCall = "forward:" + messageID + ":" + targetChatID
 	return "msg-fwd-1", nil
@@ -3115,10 +3115,10 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	}
 	_ = notReadyResp.Body.Close()
 
-	backend.unsupportedMedia = true
+	backend.notForwardable = true
 	mediaResp := doReq("POST", "/v1/message/forward", map[string]any{"messageId": "img-1", "targetChatId": "me@c.us"})
 	if mediaResp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for unsupported media forward, got %d", mediaResp.StatusCode)
+		t.Fatalf("expected 422 for unforwardable message, got %d", mediaResp.StatusCode)
 	}
 	_ = mediaResp.Body.Close()
 
@@ -3477,8 +3477,8 @@ recovered:
 	}); err != nil {
 		t.Fatalf("SaveMessage image: %v", err)
 	}
-	if _, err := bridge.ForwardMessage(ctx, "img-msg-1", "85299990000@c.us"); !errors.Is(err, errUnsupportedMedia) {
-		t.Fatalf("expected errUnsupportedMedia when forwarding image, got %v", err)
+	if _, err := bridge.ForwardMessage(ctx, "img-msg-1", "85299990000@c.us"); !errors.Is(err, errNotFound) {
+		t.Fatalf("expected errNotFound when the original content is not cached, got %v", err)
 	}
 }
 
