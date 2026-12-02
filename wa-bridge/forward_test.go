@@ -120,6 +120,11 @@ func TestForwardMessageResendsOriginalContentOfEveryKind(t *testing.T) {
 			&waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{ContentText: proto.String(lure), Buttons: []*waE2E.ButtonsMessage_Button{{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}}}}},
 			&waE2E.Message{ButtonsMessage: &waE2E.ButtonsMessage{ContentText: proto.String(lure), Buttons: []*waE2E.ButtonsMessage_Button{{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("立即領取")}}}, ContextInfo: forwardedContext(1)}},
 		},
+		{
+			"poll v4",
+			&waE2E.Message{PollCreationMessageV4: &waE2E.FutureProofMessage{Message: &waE2E.Message{PollCreationMessage: &waE2E.PollCreationMessage{Name: proto.String(lure), Options: []*waE2E.PollCreationMessage_Option{{OptionName: proto.String("立即領取")}}}}}},
+			&waE2E.Message{PollCreationMessage: &waE2E.PollCreationMessage{Name: proto.String(lure), Options: []*waE2E.PollCreationMessage_Option{{OptionName: proto.String("立即領取")}}, ContextInfo: forwardedContext(1)}},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

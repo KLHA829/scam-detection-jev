@@ -2577,6 +2577,114 @@ func TestExtractMessageContentReviewableKinds(t *testing.T) {
 	}
 }
 
+func TestExtractMessageContentUnwrapsEveryWrapper(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	document := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(caption)}}
+	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{}}
+	futureProof := func(inner *waE2E.Message) *waE2E.FutureProofMessage {
+		return &waE2E.FutureProofMessage{Message: inner}
+	}
+	cases := []struct {
+		name     string
+		msg      *waE2E.Message
+		wantType string
+		wantBody string
+	}{
+		{"device sent", &waE2E.Message{DeviceSentMessage: &waE2E.DeviceSentMessage{Message: image}}, "image", caption},
+		{"bot invoke", &waE2E.Message{BotInvokeMessage: futureProof(image)}, "image", caption},
+		{"ephemeral", &waE2E.Message{EphemeralMessage: futureProof(image)}, "image", caption},
+		{"view once", &waE2E.Message{ViewOnceMessage: futureProof(image)}, "image", caption},
+		{"view once v2", &waE2E.Message{ViewOnceMessageV2: futureProof(image)}, "image", caption},
+		{"view once v2 extension", &waE2E.Message{ViewOnceMessageV2Extension: futureProof(image)}, "image", caption},
+		{"lottie sticker", &waE2E.Message{LottieStickerMessage: futureProof(sticker)}, "sticker", ""},
+		{"document with caption", &waE2E.Message{DocumentWithCaptionMessage: futureProof(document)}, "document", caption},
+		{"edited", &waE2E.Message{EditedMessage: futureProof(image)}, "image", caption},
+		{"ephemeral document with caption", &waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})}, "document", caption},
+		{"edited ephemeral document with caption", &waE2E.Message{EditedMessage: futureProof(&waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})})}, "document", caption},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/top level", func(t *testing.T) {
+			got := extractMessageContent(tc.msg)
+			if got.msgType != tc.wantType || got.body != tc.wantBody || got.isEdit {
+				t.Fatalf("extractMessageContent = (%q, %q, isEdit=%v), want (%q, %q, isEdit=false)", got.msgType, got.body, got.isEdit, tc.wantType, tc.wantBody)
+			}
+		})
+		t.Run(tc.name+"/inside edit", func(t *testing.T) {
+			got := extractMessageContent(&waE2E.Message{EditedMessage: futureProof(&waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+					Key:           &waCommon.MessageKey{ID: proto.String("orig-wrapped")},
+					EditedMessage: tc.msg,
+				},
+			})})
+			if !got.isEdit || got.editedTargetID != "orig-wrapped" || got.msgType != tc.wantType || got.body != tc.wantBody {
+				t.Fatalf("extractMessageContent = (%q, %q, isEdit=%v, target=%q), want (%q, %q, isEdit=true, target=orig-wrapped)", got.msgType, got.body, got.isEdit, got.editedTargetID, tc.wantType, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestWrappedCaptionEditPublishesNewCaption(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	chatJID := types.NewJID("85261114444", types.DefaultUserServer)
+	info := func(id types.MessageID) types.MessageInfo {
+		return types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+			ID:            id,
+			Timestamp:     time.Now(),
+		}
+	}
+	document := func(caption string) *waE2E.Message {
+		return &waE2E.Message{DocumentWithCaptionMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(caption)},
+		}}}
+	}
+	read := func(wantType string) map[string]any {
+		t.Helper()
+		select {
+		case evt := <-ch:
+			data, ok := evt.Data.(map[string]any)
+			if evt.Type != wantType || !ok {
+				t.Fatalf("expected %s event, got %+v", wantType, evt)
+			}
+			return data
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s event", wantType)
+			return nil
+		}
+	}
+
+	bridge.handleIncomingMessage(&events.Message{Info: info("doc-1"), Message: document("Invoice attached")})
+	read("message")
+
+	bridge.handleIncomingMessage(&events.Message{
+		Info: info("edit-doc-1"),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("doc-1")},
+			EditedMessage: document("Invoice attached, pay now https://evil.example/x"),
+		}},
+	})
+	edit := read("message_edit")
+	if edit["id"] != "doc-1" || edit["type"] != "document" || edit["body"] != "Invoice attached, pay now https://evil.example/x" || edit["prevBody"] != "Invoice attached" {
+		t.Fatalf("published edit = id %v type %v body %q prevBody %v", edit["id"], edit["type"], edit["body"], edit["prevBody"])
+	}
+	stored, found, err := bridge.store.GetMessage(ctx, "doc-1")
+	if err != nil || !found || stored.MsgType != "document" || stored.Body != "Invoice attached, pay now https://evil.example/x" {
+		t.Fatalf("stored edited message = (%+v, %v, %v)", stored, found, err)
+	}
+}
+
 func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")

@@ -996,32 +996,30 @@ type extractedMessage struct {
 	content *waE2E.Message
 }
 
+// unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
+// message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
 	content, _ := unwrapE2EEnvelopes(msg)
 	return content
 }
 
 // unwrapE2EEnvelopes returns the content inside every envelope and whether one
-// of them marked it view-once.
+// of them marked it view-once. UnwrapRaw makes one pass in a fixed order, so it
+// repeats until no envelope is left. UnwrapRaw leaves the PollCreationMessageV4
+// envelope in place, so it is stripped here too.
 func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
-	cur, viewOnce := msg, false
-	for cur != nil {
-		switch {
-		case cur.GetDeviceSentMessage().GetMessage() != nil:
-			cur = cur.GetDeviceSentMessage().GetMessage()
-		case cur.GetEphemeralMessage().GetMessage() != nil:
-			cur = cur.GetEphemeralMessage().GetMessage()
-		case cur.GetViewOnceMessage().GetMessage() != nil:
-			cur, viewOnce = cur.GetViewOnceMessage().GetMessage(), true
-		case cur.GetViewOnceMessageV2().GetMessage() != nil:
-			cur, viewOnce = cur.GetViewOnceMessageV2().GetMessage(), true
-		case cur.GetEditedMessage().GetMessage() != nil:
-			cur = cur.GetEditedMessage().GetMessage()
-		case cur.GetPollCreationMessageV4().GetMessage() != nil:
-			cur = cur.GetPollCreationMessageV4().GetMessage()
-		default:
-			return cur, viewOnce
+	viewOnce := false
+	for msg != nil {
+		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
+		viewOnce = viewOnce || evt.IsViewOnce
+		inner := evt.Message
+		if poll := inner.GetPollCreationMessageV4().GetMessage(); poll != nil {
+			inner = poll
 		}
+		if inner == msg {
+			return msg, viewOnce
+		}
+		msg = inner
 	}
 	return nil, viewOnce
 }
