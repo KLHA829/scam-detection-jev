@@ -492,7 +492,7 @@ func (s *BridgeStore) GetLastChatMessage(ctx context.Context, chatJID string) (S
 	err := s.db.QueryRowContext(
 		ctx,
 		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix
-		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC LIMIT 1`,
+		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC, rowid DESC LIMIT 1`,
 		chatJID,
 	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
 	if errors.Is(err, sql.ErrNoRows) {

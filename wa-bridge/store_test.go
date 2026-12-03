@@ -422,3 +422,21 @@ func TestSaveMessageKeepsEarliestTimestampForSameMessage(t *testing.T) {
 		t.Fatalf("GetLastChatMessage = (%s, %v, %v), want sent-later", last.ID, found, err)
 	}
 }
+
+func TestGetLastChatMessageBreaksSameSecondTieByArrival(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTestBridgeStore(t)
+
+	saveTestMessage(t, store, "first", 100)
+	saveTestMessage(t, store, "second", 100)
+	last, found, err := store.GetLastChatMessage(ctx, "85261112222@c.us")
+	if err != nil || !found || last.ID != "second" {
+		t.Fatalf("GetLastChatMessage with same-second messages = (%s, %v, %v), want second", last.ID, found, err)
+	}
+
+	saveTestMessage(t, store, "second", 160)
+	last, found, err = store.GetLastChatMessage(ctx, "85261112222@c.us")
+	if err != nil || !found || last.ID != "second" {
+		t.Fatalf("GetLastChatMessage after editing the later same-second message = (%s, %v, %v), want second", last.ID, found, err)
+	}
+}
