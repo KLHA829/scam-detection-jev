@@ -205,7 +205,7 @@ func TestBridgeStoreUpsertsStillUpdateRows(t *testing.T) {
 		t.Fatalf("message rows after upsert = %d, want 1", got)
 	}
 	msg, found, err := store.GetMessage(ctx, "m-upsert")
-	if err != nil || !found || msg.Body != "updated body" || msg.MsgType != "image" || msg.Timestamp.Unix() != 200 {
+	if err != nil || !found || msg.Body != "updated body" || msg.MsgType != "image" || msg.Timestamp.Unix() != 100 {
 		t.Fatalf("upserted message = (%+v, %v, %v)", msg, found, err)
 	}
 
@@ -399,5 +399,26 @@ END;`); err != nil {
 	assertIDs(t, orderedPollIDs(t, db), []string{"p-4", "p-3"})
 	if store.messagePrunePending.Load() || store.pollPrunePending.Load() {
 		t.Fatalf("expected prune pending flags cleared (msg=%v, poll=%v)", store.messagePrunePending.Load(), store.pollPrunePending.Load())
+	}
+}
+
+func TestSaveMessageKeepsEarliestTimestampForSameMessage(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTestBridgeStore(t)
+
+	saveTestMessage(t, store, "edited-first", 300)
+	saveTestMessage(t, store, "edited-first", 100)
+	saveTestMessage(t, store, "sent-later", 200)
+	saveTestMessage(t, store, "sent-later", 400)
+
+	for id, want := range map[string]int64{"edited-first": 100, "sent-later": 200} {
+		msg, found, err := store.GetMessage(ctx, id)
+		if err != nil || !found || msg.Timestamp.Unix() != want {
+			t.Fatalf("GetMessage(%s) = (ts %d, %v, %v), want ts %d", id, msg.Timestamp.Unix(), found, err, want)
+		}
+	}
+	last, found, err := store.GetLastChatMessage(ctx, "85261112222@c.us")
+	if err != nil || !found || last.ID != "sent-later" {
+		t.Fatalf("GetLastChatMessage = (%s, %v, %v), want sent-later", last.ID, found, err)
 	}
 }
