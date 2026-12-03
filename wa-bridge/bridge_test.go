@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func TestJIDCanonicalizationAndParsing(t *testing.T) {
@@ -2625,6 +2626,105 @@ func TestExtractMessageContentUnwrapsEveryWrapper(t *testing.T) {
 	}
 }
 
+func TestExtractMessageContentNewerEnvelopesAndMedia(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	futureProof := func(inner *waE2E.Message) *waE2E.FutureProofMessage {
+		return &waE2E.FutureProofMessage{Message: inner}
+	}
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	text := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(caption)}}
+	cases := []struct {
+		name     string
+		msg      *waE2E.Message
+		wantType string
+	}{
+		{"album photo", &waE2E.Message{AssociatedChildMessage: futureProof(image)}, "image"},
+		{"spoiler", &waE2E.Message{SpoilerMessage: futureProof(text)}, "chat"},
+		{"question", &waE2E.Message{QuestionMessage: futureProof(text)}, "chat"},
+		{"bot forwarded", &waE2E.Message{BotForwardedMessage: futureProof(text)}, "chat"},
+		{"limit sharing", &waE2E.Message{LimitSharingMessage: futureProof(text)}, "chat"},
+		{"status mention", &waE2E.Message{StatusMentionMessage: futureProof(image)}, "image"},
+		{"instant image", &waE2E.Message{InstantImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}, "image"},
+		{"instant video", &waE2E.Message{InstantVideoMessage: &waE2E.VideoMessage{Caption: proto.String(caption)}}, "video"},
+		{"video note", &waE2E.Message{PtvMessage: &waE2E.VideoMessage{Caption: proto.String(caption)}}, "video"},
+		{"ephemeral album photo", &waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{AssociatedChildMessage: futureProof(image)})}, "image"},
+		{"payment request note", &waE2E.Message{RequestPaymentMessage: &waE2E.RequestPaymentMessage{NoteMessage: text}}, "chat"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractMessageContent(tc.msg)
+			if got.msgType != tc.wantType || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (%q, %q)", got.msgType, got.body, tc.wantType, caption)
+			}
+		})
+	}
+}
+
+// Every FutureProofMessage field of waE2E.Message is an envelope, so a field added
+// by a whatsmeow update is covered here without editing the test.
+func TestExtractMessageContentUnwrapsEveryFutureProofField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	envelopeName := (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	tested := 0
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil || fd.Message().FullName() != envelopeName {
+			continue
+		}
+		tested++
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			envelope := &waE2E.FutureProofMessage{Message: image}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(envelope.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != "image" || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (image, %q)", got.msgType, got.body, caption)
+			}
+			if !proto.Equal(got.content, image) && !proto.Equal(got.content.GetViewOnceMessageV2().GetMessage(), image) {
+				t.Fatalf("cached content still wrapped: %v", got.content)
+			}
+		})
+	}
+	if tested < 30 {
+		t.Fatalf("found %d FutureProofMessage fields, want at least 30", tested)
+	}
+}
+
+// Media is recognised by its message type, so every field that holds an image,
+// video or document (instant media, video notes, …) gets its caption reviewed.
+func TestExtractMessageContentReadsEveryMediaField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	media := map[protoreflect.FullName]struct {
+		msgType string
+		content proto.Message
+	}{
+		(&waE2E.ImageMessage{}).ProtoReflect().Descriptor().FullName():    {"image", &waE2E.ImageMessage{Caption: proto.String(caption)}},
+		(&waE2E.VideoMessage{}).ProtoReflect().Descriptor().FullName():    {"video", &waE2E.VideoMessage{Caption: proto.String(caption)}},
+		(&waE2E.DocumentMessage{}).ProtoReflect().Descriptor().FullName(): {"document", &waE2E.DocumentMessage{Caption: proto.String(caption)}},
+	}
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil {
+			continue
+		}
+		want, ok := media[fd.Message().FullName()]
+		if !ok {
+			continue
+		}
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(want.content.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != want.msgType || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (%q, %q)", got.msgType, got.body, want.msgType, caption)
+			}
+		})
+	}
+}
+
 func TestWrappedCaptionEditPublishesNewCaption(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
@@ -4114,5 +4214,33 @@ func TestBridgeStoreIDIsStableAcrossReopenAndUniquePerDB(t *testing.T) {
 	}
 	if other := storeID(filepath.Join(dir, "b.db")); other == first {
 		t.Fatalf("separate databases share StoreID %q", other)
+	}
+}
+
+// A view-once envelope stays view-once whichever envelope it sits in, so the
+// cached copy guided review forwards is never a regular media message.
+func TestExtractMessageContentKeepsViewOnceInsideEveryFutureProofField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	viewOnce := &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: image}}
+	envelopeName := (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil || fd.Message().FullName() != envelopeName {
+			continue
+		}
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			envelope := &waE2E.FutureProofMessage{Message: viewOnce}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(envelope.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != "image" || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (image, %q)", got.msgType, got.body, caption)
+			}
+			if !proto.Equal(got.content.GetViewOnceMessageV2().GetMessage(), image) {
+				t.Fatalf("cached content lost view-once: %v", got.content)
+			}
+		})
 	}
 }
