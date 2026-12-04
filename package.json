@@ -17,7 +17,7 @@
     "test:e2e:boot:whatsmeow": "node scripts/e2e-boot-qr.js",
     "stub": "node stub-jevlike.js",
     "jevlike": "python jevlike_serve.py",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.strict.json"
   },
   "engines": {
     "node": ">=20"
