@@ -565,4 +565,44 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(operator.setupPollId(), null);
     assert.equal(operator.needsSetup(), true);
   });
+
+  it('keeps an already-chosen mode poll on re-pair and does not block QR when clearSetupPoll throws', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-chosen-mode-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+
+    const transport1 = makeEmitterTransport('85211111111@c.us');
+    const operator = createOperatorState({
+      env: {},
+      filePath: path.join(dir, 'mode.json'),
+    });
+    operator.rememberSetupPoll('chosen-poll-id');
+    operator.choose('auto');
+    attachHandlers(transport1, { operator });
+    transport1.emit('ready');
+    transport1.emit('qr', 'relink-qr');
+    assert.equal(operator.setupPollId(), 'chosen-poll-id');
+    assert.equal(operator.needsSetup(), false);
+
+    const transport2 = makeEmitterTransport('85211111111@c.us');
+    const recentContext = createRecentContext({ limit: 6 });
+    attachHandlers(transport2, {
+      recentContext,
+      operator: {
+        pinned: () => false,
+        choose: () => null,
+        rememberSetupPoll: () => null,
+        rememberReconfigurePoll: () => null,
+        clearSetupPoll: () => {
+          throw new Error('EACCES: read-only');
+        },
+      },
+    });
+    transport2.emit('ready');
+    recentContext.push('85260009999@c.us', 'msg 1');
+    recentContext.push('85260009999@c.us', 'msg 2');
+    assert.doesNotThrow(() => transport2.emit('qr', 'new-qr-code'));
+    recentContext.push('85260009999@c.us', 'fresh msg');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), true);
+  });
 });

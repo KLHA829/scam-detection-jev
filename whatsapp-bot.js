@@ -380,11 +380,21 @@ function attachHandlers(transport, deps) {
 
   let activeAccountId = null;
 
+  function clearPendingSetupPoll() {
+    try {
+      deps.operator?.clearSetupPoll?.();
+    } catch (err) {
+      log.warn('failed to clear pending setup poll on re-pair', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   transport.on('qr', (qr) => {
     if (activeAccountId !== null) {
-      deps.recentContext?.clear?.();
-      deps.operator?.clearSetupPoll?.();
       activeAccountId = null;
+      deps.recentContext?.clear?.();
+      clearPendingSetupPoll();
     }
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
@@ -403,7 +413,7 @@ function attachHandlers(transport, deps) {
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       deps.recentContext?.clear?.();
-      deps.operator?.clearSetupPoll?.();
+      clearPendingSetupPoll();
     }
     if (currentAccountId) activeAccountId = currentAccountId;
     log.ok('WhatsApp client ready');
