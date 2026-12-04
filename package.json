@@ -10,6 +10,7 @@
     "mini-wa": "node scripts/mini-whatsapp.js",
     "wa-bridge:build": "node scripts/build-wa-bridge.js",
     "test": "node scripts/run-tests.js",
+    "test:coverage": "node scripts/check-coverage.js",
     "check": "node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm test",
     "test:e2e": "node scripts/e2e-mock-http.js",
     "test:e2e:mini-wa": "node scripts/mini-wa-smoke.js",
