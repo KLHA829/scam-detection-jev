@@ -23,6 +23,8 @@ type HealthStatus struct {
 	ContactsSynced bool   `json:"contactsSynced"`
 	SelfWid        string `json:"selfWid,omitempty"`
 	SelfLid        string `json:"selfLid,omitempty"`
+	// StoreID identifies the bridge database (and its event journal) across restarts.
+	StoreID string `json:"storeId,omitempty"`
 }
 
 type ContactResponse struct {
@@ -85,6 +87,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		if !hasValidAuth(r) {
 			status.SelfWid = ""
 			status.SelfLid = ""
+			status.StoreID = ""
 		}
 		writeJSON(w, http.StatusOK, status)
 	})

@@ -18,7 +18,7 @@
     "test:e2e:boot:whatsmeow": "node scripts/e2e-boot-qr.js",
     "stub": "node stub-jevlike.js",
     "jevlike": "python jevlike_serve.py",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.strict.json"
   },
   "engines": {
     "node": ">=20"
@@ -31,7 +31,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^20.19.43",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "globals": "^17.14.0",
     "typescript": "^7.0.2",
     "yaml": "^2.8.1"
