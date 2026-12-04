@@ -51,7 +51,6 @@ const {
   defaultLlmReviewCooldownPath,
   recordChatLlmReviewSuccess,
 } = require('./lib/llm-review-cooldown');
-const { recoverLegacyPollState } = require('./lib/legacy-poll-state');
 
 /**
  * @typedef {import('./lib/types').WhatsAppTransport & {
@@ -397,18 +396,6 @@ function attachHandlers(transport, deps) {
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
     (async () => {
-      try {
-        await recoverLegacyPollState({
-          transport,
-          operator: deps.operator,
-          queue: deps.reviewQueue,
-          exclusive: deps.pacer && typeof deps.pacer.exclusive === 'function'
-            ? (fn) => deps.pacer.exclusive(fn)
-            : (fn) => fn(),
-        });
-      } catch (err) {
-        log.error('legacy poll recovery failed', { error: err.message });
-      }
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
     })()
       .catch((err) => {

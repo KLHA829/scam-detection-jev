@@ -132,4 +132,4 @@ When operator-facing behavior changes, update this skill and `features/` with `/
 
 Corrections belong in **tests, CI, skill drivers, or structure** — not only AGENTS.md paragraphs. See AGENTS.md gardener note.
 
-**Alias:** `.cursor/skills/verify-scam-detection-jev/` redirects here (thin `bin/` shims only). Do not maintain a second feature map there.
+The retired `verify-scam-detection-jev` alias stays deleted. Do not add a second verify skill.
