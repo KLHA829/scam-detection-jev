@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-# shellcheck source=./_canonical
-source "$(cd "$(dirname "$0")" && pwd)/_canonical"
-canonical_helper launch-stub "$@"

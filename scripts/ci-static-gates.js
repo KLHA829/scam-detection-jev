@@ -107,24 +107,11 @@ function gateContextLlmDefault() {
 }
 
 function gateVerifyAliasRedirect() {
-  const aliasSkill = readRepo(`${VERIFY_ALIAS}/SKILL.md`);
-  if (!/verify-scam-bot/.test(aliasSkill) || !/Canonical verification skill/i.test(aliasSkill)) {
-    fail(`${VERIFY_ALIAS}/SKILL.md must redirect to verify-scam-bot`);
+  if (fs.existsSync(path.join(ROOT, VERIFY_ALIAS))) {
+    fail(`${VERIFY_ALIAS} must stay removed (verify-scam-bot is the only verify skill)`);
+  } else {
+    pass('retired verify-scam-detection-jev alias stays removed');
   }
-  const shim = readRepo(`${VERIFY_ALIAS}/bin/_canonical`);
-  if (!/verify-scam-bot\/bin/.test(shim)) {
-    fail(`${VERIFY_ALIAS}/bin/_canonical must point at verify-scam-bot/bin`);
-  }
-  const legacyArtifacts = path.join(ROOT, VERIFY_ALIAS, 'artifacts');
-  if (fs.existsSync(legacyArtifacts)) {
-    fail(`${VERIFY_ALIAS}/artifacts must not exist (legacy duplicate harness)`);
-  }
-  const featDir = path.join(ROOT, VERIFY_ALIAS, 'features');
-  const md = fs.readdirSync(featDir).filter((n) => n.endsWith('.md')).sort();
-  if (md.join(',') !== 'README.md') {
-    fail(`${VERIFY_ALIAS}/features must only contain README.md redirect`);
-  }
-  pass('verify-scam-detection-jev alias still redirects to verify-scam-bot');
 }
 
 function gateAgentsMdPaths() {
