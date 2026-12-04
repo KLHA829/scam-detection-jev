@@ -492,9 +492,93 @@ class LabelMetricTests(unittest.TestCase):
 
         with patch.object(serve, "API_KEY", ""):
             self.assertTrue(serve.authorized(Handler("")))
+        with patch.object(serve, "API_KEY", "   "):
+            self.assertTrue(serve.authorized(Handler("")))
         with patch.object(serve, "API_KEY", "secret"):
             self.assertTrue(serve.authorized(Handler("Bearer secret")))
             self.assertFalse(serve.authorized(Handler("Bearer other")))
+            self.assertFalse(serve.authorized(Handler("secret")))
+            self.assertFalse(serve.authorized(Handler("")))
+            self.assertFalse(serve.authorized(Handler(None)))
+            self.assertFalse(serve.authorized(Handler("Bearer 秘密")))
+        with patch.object(serve, "API_KEY", "秘密"):
+            self.assertTrue(serve.authorized(Handler("Bearer 秘密")))
+            self.assertFalse(serve.authorized(Handler("Bearer secret")))
+        for padded in (" secret ", " secret", "secret ", "\tsecret\t"):
+            with patch.object(serve, "API_KEY", padded):
+                self.assertTrue(serve.authorized(Handler("Bearer secret")), padded)
+                self.assertFalse(serve.authorized(Handler(f"Bearer {padded}")), padded)
+
+    def test_authorized_uses_constant_time_compare_digest(self):
+        import hmac
+
+        class Header:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self, _name, default=""):
+                return self.value
+
+        class Handler:
+            def __init__(self, value):
+                self.headers = Header(value)
+
+        with patch.object(serve, "API_KEY", "secret"):
+            with patch.object(
+                serve.hmac, "compare_digest", wraps=hmac.compare_digest
+            ) as mock_compare:
+                self.assertTrue(serve.authorized(Handler("Bearer secret")))
+                self.assertFalse(serve.authorized(Handler("Bearer wrong")))
+                self.assertEqual(mock_compare.call_count, 2)
+
+    def test_is_loopback_host(self):
+        for allowed in ("127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST", "::1", "[::1]", " 127.0.0.1 "):
+            self.assertTrue(serve.is_loopback_host(allowed), allowed)
+        for denied in ("", "0.0.0.0", "::", "[::]", "192.168.1.5", "example.com"):
+            self.assertFalse(serve.is_loopback_host(denied), denied)
+
+    def test_validate_bind_auth_refuses_open_non_loopback_bind(self):
+        for host in ("127.0.0.1", "localhost", "::1", "[::1]"):
+            serve.validate_bind_auth(host, "")
+        for host in ("0.0.0.0", "::", "192.168.1.5", "example.com"):
+            with self.assertRaises(ValueError):
+                serve.validate_bind_auth(host, "")
+            with self.assertRaises(ValueError):
+                serve.validate_bind_auth(host, "   ")
+            serve.validate_bind_auth(host, "secret")
+
+    def test_main_refuses_non_loopback_bind_before_loading_runtime(self):
+        import io
+        import subprocess
+        import sys
+
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(serve, "HOST", "0.0.0.0"),
+            patch.object(serve, "API_KEY", ""),
+            patch.object(serve, "load_runtime") as mock_load,
+            patch.object(serve, "ThreadingHTTPServer") as mock_server,
+            patch.object(sys, "stderr", stderr_buf),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                serve.main()
+            self.assertEqual(ctx.exception.code, 1)
+            mock_load.assert_not_called()
+            mock_server.assert_not_called()
+            self.assertIn("JEVLIKE_API_KEY", stderr_buf.getvalue())
+
+        env = os.environ.copy()
+        env["JEVLIKE_HOST"] = "0.0.0.0"
+        env["JEVLIKE_API_KEY"] = ""
+        proc = subprocess.run(
+            [sys.executable, str(serve.ROOT / "jevlike_serve.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("JEVLIKE_API_KEY", proc.stderr)
 
 
 class HeadStateTests(unittest.TestCase):
@@ -607,6 +691,26 @@ class UnloadedWorkerTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(denied)
                 self.assertEqual(ctx.exception.code, 401)
+
+                wrong_key = Request(
+                    f"http://127.0.0.1:{port}/v1/mask",
+                    method="POST",
+                    data=json.dumps({"messages": ["hi"]}).encode(),
+                    headers={"Authorization": "Bearer wrong"},
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(wrong_key)
+                self.assertEqual(ctx.exception.code, 401)
+
+                valid_key = Request(
+                    f"http://127.0.0.1:{port}/v1/mask",
+                    method="POST",
+                    data=json.dumps({"messages": ["hi"]}).encode(),
+                    headers={"Authorization": "Bearer secret"},
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(valid_key)
+                self.assertEqual(ctx.exception.code, 503)
 
             import http.client
 
