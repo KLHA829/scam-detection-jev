@@ -105,6 +105,7 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
 | `hfl/chinese-roberta-wwm-ext` + `jevlike_hf_pii_mask.pt` | Local token-classification head (PyTorch / ONNX FP32) | PII span detection behind `POST /v1/mask`; no jevlike score drives live actions. |
 | OpenAI-compatible chat LLM (`LLM_REVIEW_MODEL`, default `gpt-4o-mini`) | External API | Scam judgment on masked text only; recommends archive, never directly blocks. |
 | `lib/link-rules.js` | Structural heuristics | Host, lookalike, and email-domain evidence for the prompt; never an action by itself. |
+| `lib/url-extract.js`, `lib/lookalike.js` | Link-rule internals | URL/host/email extraction and brand-lookalike detection used by `lib/link-rules.js`. |
 | `data/malicious-hosts.json` | Curated blocklist | The only automatic-block signal (exact/suffix URL match + unsaved sender + AI-confirmed scam). |
 | `data/threat-feed-hosts.json` | Offline PhishTank snapshot | Prompt evidence note only; manual/cron refresh via `scripts/update-threat-feeds.js`. |
 
