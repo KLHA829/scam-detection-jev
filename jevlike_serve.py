@@ -983,7 +983,7 @@ def authorized(handler: BaseHTTPRequestHandler) -> bool:
         return False
     return hmac.compare_digest(
         header.encode("utf-8"),
-        f"Bearer {key}".encode("utf-8"),
+        f"Bearer {key}".encode(),
     )
 
 
@@ -1001,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path not in ("/health", "/healthz"):
             self._send(404, {"error": "not found"})
@@ -1022,7 +1022,7 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         if not authorized(self):
             self._send(401, {"error": "unauthorized"})
             return
@@ -1065,7 +1065,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(422, {"error": str(exc)})
         except RuntimeError:
             self._send(503, {"error": "pii mask head is not loaded"})
-        except Exception:
+        except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
             traceback.print_exc()
             self._send(500, {"error": "mask failed"})
 
