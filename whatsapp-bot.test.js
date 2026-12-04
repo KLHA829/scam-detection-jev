@@ -250,6 +250,28 @@ describe('processIncomingMessage', () => {
     assert.equal(masked, false);
   });
 
+  it('skips a message with no chat id before masking or any write', async () => {
+    let masked = false;
+    let archived = false;
+    const out = await processIncomingMessage(
+      { body: 'hi', savedContact: false },
+      {
+        maskClient: {
+          async maskMessages() {
+            masked = true;
+            return { messages: [{ spans: [] }] };
+          },
+        },
+        archiveChat: async () => {
+          archived = true;
+        },
+      },
+    );
+    assert.deepEqual(out, { ignored: true, reason: 'no_chat_id' });
+    assert.equal(masked, false);
+    assert.equal(archived, false);
+  });
+
   it('archives via callback when LLM says scam', async () => {
     const { primaryPathDeps, scamLlmFetch } = require('./lib/test-llm');
     const reasons = [];
