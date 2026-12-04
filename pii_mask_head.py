@@ -119,7 +119,7 @@ def spans_from_flags(text: str, flags: list[bool], label: str = "model") -> list
 
 def flags_from_offsets(text: str, offsets, probs, threshold: float) -> list[bool]:
     flags = [False] * len(text)
-    for span, prob in zip(offsets, probs):
+    for span, prob in zip(offsets, probs, strict=True):
         if prob < threshold:
             continue
         start, end = int(span[0]), int(span[1])

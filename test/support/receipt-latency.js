@@ -13,7 +13,6 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   let started;
   const maskStarted = new Promise((resolve) => { started = resolve; });
   let archiveLatency;
-  let bStarted;
   const transport = {
     getSelfWid: () => 'self@c.us',
     async sendText(_wid, text) {
@@ -96,7 +95,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   }
   const a = handleWaMessage(message('A', '85290001111'), deps);
   await maskStarted;
-  bStarted = performance.now();
+  const bStarted = performance.now();
   const b = handleWaMessage(message('B', '85290002222'), deps);
   await Promise.all([a, b]);
   return { archiveLatency, bArchivedWhileMaskPending, events, notices, prompts };

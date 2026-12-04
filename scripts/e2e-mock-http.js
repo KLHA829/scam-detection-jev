@@ -332,8 +332,8 @@ async function executeScenario({
   // like <PHONE_1>, so scanning the whole request would match vacuously.
   const userTurnText = scenarioRequests
     .map((record) => {
-      const messages = record.body && Array.isArray(record.body.messages) ? record.body.messages : [];
-      return messages.filter((m) => m && m.role === 'user').map((m) => String(m.content || '')).join('\n');
+      const turns = record.body && Array.isArray(record.body.messages) ? record.body.messages : [];
+      return turns.filter((m) => m && m.role === 'user').map((m) => String(m.content || '')).join('\n');
     })
     .join('\n');
   const actual = {
