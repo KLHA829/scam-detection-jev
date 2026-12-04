@@ -21,6 +21,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 20
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node scripts/ci-static-gates.js
 
   changes:
