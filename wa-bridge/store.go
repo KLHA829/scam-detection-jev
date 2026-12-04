@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -47,6 +48,8 @@ type BridgeStore struct {
 	journalWrites       atomic.Int64
 	journalPrunePending atomic.Bool
 }
+
+const metaKeyStoreID = "store_id"
 
 func NewBridgeStore(ctx context.Context, db *sql.DB) (*BridgeStore, error) {
 	return newBridgeStoreWithLimits(ctx, db, maxStoredMessages, maxStoredPolls, defaultPruneInterval)
@@ -626,6 +629,24 @@ func (s *BridgeStore) GetMeta(ctx context.Context, key string) (string, bool, er
 		return "", false, fmt.Errorf("get meta %q: %w", key, err)
 	}
 	return val, true, nil
+}
+
+// StoreID returns this database's durable identity, created on first use. SSE
+// cursors are only meaningful against the journal of the same database.
+func (s *BridgeStore) StoreID(ctx context.Context) (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate store id: %w", err)
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO bridge_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
+		metaKeyStoreID, hex.EncodeToString(buf[:]),
+	); err != nil {
+		return "", fmt.Errorf("init store id: %w", err)
+	}
+	id, _, err := s.GetMeta(ctx, metaKeyStoreID)
+	return id, err
 }
 
 func (s *BridgeStore) SetMeta(ctx context.Context, key, value string) error {

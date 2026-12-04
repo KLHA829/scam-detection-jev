@@ -3280,8 +3280,8 @@ func TestHTTPAndSSEServer(t *testing.T) {
 		t.Fatalf("decode unauth /health: %v", err)
 	}
 	_ = res.Body.Close()
-	if unauthHealth.SelfWid != "" || unauthHealth.SelfLid != "" {
-		t.Fatalf("unauthenticated /health must omit selfWid/selfLid, got %+v", unauthHealth)
+	if unauthHealth.SelfWid != "" || unauthHealth.SelfLid != "" || unauthHealth.StoreID != "" {
+		t.Fatalf("unauthenticated /health must omit selfWid/selfLid/storeId, got %+v", unauthHealth)
 	}
 
 	authHealthReq, err := http.NewRequest(http.MethodGet, srv.URL+"/health", nil)
@@ -4226,6 +4226,35 @@ func TestParseMemoryLimit(t *testing.T) {
 		if got, enabled, err := parseMemoryLimit(raw); err == nil || enabled || got != 0 {
 			t.Fatalf("parseMemoryLimit(%q) = (%d, %v, %v), want error", raw, got, enabled, err)
 		}
+	}
+}
+
+func TestBridgeStoreIDIsStableAcrossReopenAndUniquePerDB(t *testing.T) {
+	ctx := context.Background()
+	storeID := func(dbPath string) string {
+		t.Helper()
+		db, err := openBridgeSQLite(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		store, err := NewBridgeStore(ctx, db)
+		if err != nil {
+			t.Fatalf("new store: %v", err)
+		}
+		id, err := store.StoreID(ctx)
+		if err != nil || id == "" {
+			t.Fatalf("StoreID = (%q, %v)", id, err)
+		}
+		return id
+	}
+	dir := t.TempDir()
+	first := storeID(filepath.Join(dir, "a.db"))
+	if again := storeID(filepath.Join(dir, "a.db")); again != first {
+		t.Fatalf("StoreID after reopen = %q, want %q", again, first)
+	}
+	if other := storeID(filepath.Join(dir, "b.db")); other == first {
+		t.Fatalf("separate databases share StoreID %q", other)
 	}
 }
 
