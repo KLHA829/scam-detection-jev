@@ -378,7 +378,13 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  let activeAccountId = null;
+
   transport.on('qr', (qr) => {
+    if (activeAccountId !== null) {
+      deps.recentContext?.clear?.();
+      activeAccountId = null;
+    }
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
   });
@@ -392,6 +398,12 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('ready', () => {
+    const currentAccountId =
+      typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+      deps.recentContext?.clear?.();
+    }
+    if (currentAccountId) activeAccountId = currentAccountId;
     log.ok('WhatsApp client ready');
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
