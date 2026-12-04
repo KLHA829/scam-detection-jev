@@ -36,6 +36,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 ## Commands
 
 - `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`.
+- `npm run test:coverage` — `npm test` plus JS coverage; CI fails when lines/branches/functions drop below the floors in `scripts/check-coverage.js`.
 - `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.
