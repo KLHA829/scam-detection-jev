@@ -1,6 +1,6 @@
 # AGENTS.md — read this before changing anything
 
-Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends masked text to a required OpenAI-compatible LLM on every 1:1 DM, and auto-blocks **unsaved contacts only** on curated malicious-host URL matches after AI confirms scam. Human docs: [README.md](README.md), [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md), [SCORING_RUBRIC.md](SCORING_RUBRIC.md).
+Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends masked text to a required OpenAI-compatible LLM on every 1:1 DM, and auto-blocks **unsaved contacts only** on curated malicious-host URL matches after AI confirms scam. Human docs: [README.md](README.md), [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md).
 
 ## Pull requests
 
@@ -40,7 +40,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.
 - `node scripts/legit-fpr.js` — false-positive report on `fixtures/legit-messages.json` (`lib/legit-fpr.test.js` in `npm test` compares vs `fixtures/legit-fpr-baseline.json`; `--update-baseline` only for intended changes).
-- `.venv/bin/python scripts/eval_pii_mask.py --checkpoint models/jevlike_hf_pii_mask.pt` — lab-only PII mask eval (not in offline CI).
+- PII mask training, corpus ingest, and lab eval live in [scam-detection-jev-lab](https://github.com/KLHA829/scam-detection-jev-lab).
 - `npm run wa-bridge:build` — build pure-Go `wa-bridge/` (`CGO_ENABLED=0`; supports `--goos`/`--goarch`); run before `npm start`.
 - `(cd wa-bridge && go vet ./... && go test ./...)` — verify Go `whatsmeow` sidecar.
 - `npm run test:e2e:boot` / `npm run test:e2e:boot:whatsmeow` — Chromium-free boot smoke waiting for QR (**never scan the QR**).

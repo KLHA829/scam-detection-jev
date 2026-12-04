@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const YAML = require('yaml');
 
 const LOCAL_ONLY_PROTECTED_PATHS = new Set(['.env']);
 const CORE_REQUIRED_PROTECTED_PATHS = [
@@ -46,303 +47,97 @@ function yamlError(line, message) {
   return new Error(`Line ${line}: ${message}`);
 }
 
-/**
- * Strip comments and blank lines while preserving quoted content.
- * @param {string} text
- * @returns {{ line: number, indent: number, content: string }[]}
- */
-function preprocessYamlLines(text) {
-  const rows = [];
-  const rawLines = text.split(/\r?\n/);
-  for (let index = 0; index < rawLines.length; index += 1) {
-    const lineNumber = index + 1;
-    const raw = rawLines[index];
-    let output = '';
-    let inSingle = false;
-    let inDouble = false;
-    let escaped = false;
-
-    for (let column = 0; column < raw.length; column += 1) {
-      const ch = raw[column];
-      if (inDouble) {
-        output += ch;
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === '"') inDouble = false;
-        continue;
-      }
-      if (inSingle) {
-        output += ch;
-        if (ch === "'") {
-          if (raw[column + 1] === "'") {
-            output += raw[column + 1];
-            column += 1;
-          } else {
-            inSingle = false;
-          }
-        }
-        continue;
-      }
-      if (ch === '\t') throw yamlError(lineNumber, 'tabs are not allowed outside quoted strings or comments');
-      const beginsToken = column === 0 || /\s/.test(raw[column - 1]);
-      if (ch === "'" && beginsToken) {
-        inSingle = true;
-        output += ch;
-        continue;
-      }
-      if (ch === '"' && beginsToken) {
-        inDouble = true;
-        output += ch;
-        continue;
-      }
-      if (ch === '#' && (column === 0 || /\s/.test(raw[column - 1]))) break;
-      output += ch;
-    }
-
-    const trimmedEnd = output.replace(/\s+$/, '');
-    if (trimmedEnd.trim().length === 0) continue;
-    const indentMatch = trimmedEnd.match(/^ */);
-    const indent = indentMatch ? indentMatch[0].length : 0;
-    if (indent % 2 !== 0) throw yamlError(lineNumber, 'indentation must use two-space steps');
-    const content = trimmedEnd.slice(indent);
-    if (content === '---' || content === '...') throw yamlError(lineNumber, 'YAML document markers are not supported');
-    if (content.startsWith('%')) throw yamlError(lineNumber, 'YAML directives are not supported');
-    rows.push({ line: lineNumber, indent, content });
-  }
-  return rows;
-}
+const PLAIN_INTEGER = /^-?\d+$/;
+const PLAIN_FLOAT = /^-?\d+\.\d+$/;
 
 /**
- * @param {string} raw
+ * @param {string} value
  * @param {number} line
  * @returns {string | number | boolean | null}
  */
-function parseScalar(raw, line) {
-  const value = raw.trim();
-  if (value.length === 0) return null;
-
-  if (value.startsWith("'")) {
-    let result = '';
-    for (let index = 1; index < value.length; index += 1) {
-      const ch = value[index];
-      if (ch !== "'") {
-        result += ch;
-        continue;
-      }
-      if (value[index + 1] === "'") {
-        result += "'";
-        index += 1;
-        continue;
-      }
-      const trailing = value.slice(index + 1).trim();
-      if (trailing.length > 0) throw yamlError(line, 'unexpected text after closing single quote');
-      return result;
-    }
-    throw yamlError(line, 'unclosed single-quoted string');
-  }
-
-  if (value.startsWith('"')) {
-    let result = '';
-    for (let index = 1; index < value.length; index += 1) {
-      const ch = value[index];
-      if (ch === '"') {
-        const trailing = value.slice(index + 1).trim();
-        if (trailing.length > 0) throw yamlError(line, 'unexpected text after closing double quote');
-        return result;
-      }
-      if (ch !== '\\') {
-        result += ch;
-        continue;
-      }
-      index += 1;
-      if (index >= value.length) throw yamlError(line, 'unclosed double-quoted string');
-      const esc = value[index];
-      const escapes = new Map([
-        ['"', '"'],
-        ['\\', '\\'],
-        ['n', '\n'],
-        ['r', '\r'],
-        ['t', '\t'],
-        ['/', '/'],
-        ['b', '\b'],
-        ['f', '\f'],
-        ['0', '\0'],
-      ]);
-      if (esc === 'u') {
-        const hex = value.slice(index + 1, index + 5);
-        if (!/^[0-9A-Fa-f]{4}$/.test(hex)) throw yamlError(line, 'invalid unicode escape in double-quoted string');
-        result += String.fromCharCode(parseInt(hex, 16));
-        index += 4;
-        continue;
-      }
-      if (!escapes.has(esc)) throw yamlError(line, `invalid escape \\${esc} in double-quoted string`);
-      result += escapes.get(esc);
-    }
-    throw yamlError(line, 'unclosed double-quoted string');
-  }
-
-  if (/^[[{|>&*!%@`]/.test(value)) {
-    throw yamlError(line, 'flow collections, block scalars, anchors, aliases, tags, and reserved indicators are not supported');
-  }
-  if (/:(?:\s|$)/.test(value)) {
-    throw yamlError(line, 'unquoted scalar cannot contain ": " or trailing ":" (quote the value)');
-  }
-  if (/^-?\d+$/.test(value)) {
+function plainScalarValue(value, line) {
+  if (PLAIN_INTEGER.test(value)) {
     const integer = Number(value);
     if (!Number.isSafeInteger(integer)) throw yamlError(line, 'integer is outside the safe numeric range');
     return integer;
   }
-  if (/^-?\d+\.\d+$/.test(value)) return Number(value);
+  if (PLAIN_FLOAT.test(value)) return Number(value);
   if (value === 'true') return true;
   if (value === 'false') return false;
-  if (value === 'null' || value === '~') return null;
+  if (value === 'null' || value === '~' || value === '') return null;
   return value;
 }
 
 /**
- * @param {string} content
- * @returns {boolean}
- */
-function isSequenceItem(content) {
-  return content === '-' || content.startsWith('- ');
-}
-
-/**
- * @param {string} content
- * @param {number} line
- * @returns {{ key: string, value: string | undefined }}
- */
-function splitMappingEntry(content, line) {
-  const match = content.match(/^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
-  if (!match) throw yamlError(line, 'expected a mapping entry in the form key: value');
-  if (match[1] === '__proto__') throw yamlError(line, 'reserved mapping key "__proto__" is not allowed');
-  return { key: match[1], value: match[2] };
-}
-
-/**
- * @param {{ lines: { line: number, indent: number, content: string }[], index: number }} state
- * @param {number} indent
- * @returns {Record<string, unknown>}
- */
-function parseMapping(state, indent) {
-  /** @type {Record<string, unknown>} */
-  const output = {};
-  while (state.index < state.lines.length) {
-    const row = state.lines[state.index];
-    if (row.indent < indent) break;
-    if (row.indent > indent) throw yamlError(row.line, 'unexpected indentation in mapping');
-    if (isSequenceItem(row.content)) throw yamlError(row.line, 'sequence item cannot appear directly in a mapping');
-
-    const { key, value } = splitMappingEntry(row.content, row.line);
-    if (Object.prototype.hasOwnProperty.call(output, key)) throw yamlError(row.line, `duplicate mapping key "${key}"`);
-    state.index += 1;
-
-    if (value !== undefined) {
-      output[key] = parseScalar(value, row.line);
-      const next = state.lines[state.index];
-      if (next && next.indent > indent) throw yamlError(next.line, 'unexpected indentation after a scalar value');
-      continue;
-    }
-
-    const next = state.lines[state.index];
-    if (next && next.indent > indent) {
-      if (next.indent !== indent + 2) throw yamlError(next.line, 'nested blocks must indent by exactly two spaces');
-      output[key] = parseYamlNode(state, next.indent);
-    } else {
-      output[key] = null;
-    }
-  }
-  return output;
-}
-
-/**
- * @param {{ lines: { line: number, indent: number, content: string }[], index: number }} state
- * @param {number} indent
- * @returns {unknown[]}
- */
-function parseSequence(state, indent) {
-  const output = [];
-  while (state.index < state.lines.length) {
-    const row = state.lines[state.index];
-    if (row.indent < indent) break;
-    if (row.indent > indent) throw yamlError(row.line, 'unexpected indentation in sequence');
-    if (!isSequenceItem(row.content)) {
-      if (row.content.startsWith('-')) throw yamlError(row.line, 'sequence items require a space after the dash');
-      throw yamlError(row.line, 'mapping entry cannot appear directly in a sequence');
-    }
-
-    const item = row.content === '-' ? '' : row.content.slice(2).trim();
-    if (item.length === 0) throw yamlError(row.line, 'empty sequence items are not supported');
-    state.index += 1;
-
-    const startsQuoted = item.startsWith("'") || item.startsWith('"');
-    const mappingMatch = startsQuoted ? null : item.match(/^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
-    if (!mappingMatch) {
-      output.push(parseScalar(item, row.line));
-      const next = state.lines[state.index];
-      if (next && next.indent > indent) throw yamlError(next.line, 'unexpected indentation after a scalar sequence item');
-      continue;
-    }
-
-    /** @type {Record<string, unknown>} */
-    const object = {};
-    const firstKey = mappingMatch[1];
-    if (firstKey === '__proto__') throw yamlError(row.line, 'reserved mapping key "__proto__" is not allowed');
-    const firstValue = mappingMatch[2];
-    object[firstKey] = firstValue === undefined ? null : parseScalar(firstValue, row.line);
-
-    while (state.index < state.lines.length) {
-      const nested = state.lines[state.index];
-      if (nested.indent <= indent) break;
-      if (nested.indent !== indent + 2) throw yamlError(nested.line, 'sequence mapping keys must align two spaces after the dash');
-      if (isSequenceItem(nested.content)) throw yamlError(nested.line, 'nested sequence items are not supported in sequence mappings');
-      const { key, value } = splitMappingEntry(nested.content, nested.line);
-      if (Object.prototype.hasOwnProperty.call(object, key)) throw yamlError(nested.line, `duplicate mapping key "${key}"`);
-      state.index += 1;
-      if (value !== undefined) {
-        object[key] = parseScalar(value, nested.line);
-        const next = state.lines[state.index];
-        if (next && next.indent > indent + 2) throw yamlError(next.line, 'unexpected indentation after a scalar value');
-      } else {
-        const next = state.lines[state.index];
-        if (next && next.indent > indent + 2) {
-          if (next.indent !== indent + 4) throw yamlError(next.line, 'nested blocks must indent by exactly two spaces');
-          object[key] = parseYamlNode(state, next.indent);
-        } else {
-          object[key] = null;
-        }
-      }
-    }
-    output.push(object);
-  }
-  return output;
-}
-
-/**
- * @param {{ lines: { line: number, indent: number, content: string }[], index: number }} state
- * @param {number} indent
+ * Convert a failsafe-schema node to plain JS, allowing only block maps, block
+ * sequences, and plain/quoted scalars.
+ * @param {unknown} node
+ * @param {(offset: number | undefined) => number} lineOf
+ * @param {boolean} inSequence
  * @returns {unknown}
  */
-function parseYamlNode(state, indent) {
-  const row = state.lines[state.index];
-  if (!row || row.indent !== indent) throw yamlError(row ? row.line : 1, 'malformed indentation');
-  return isSequenceItem(row.content) ? parseSequence(state, indent) : parseMapping(state, indent);
+function policyNodeValue(node, lineOf, inSequence) {
+  const line = lineOf(/** @type {any} */ (node)?.range?.[0]);
+  if (YAML.isAlias(node)) throw yamlError(line, 'aliases are not supported');
+  if (!YAML.isNode(node)) throw yamlError(line, 'empty values are not supported');
+  if (node.anchor) throw yamlError(line, 'anchors are not supported');
+  if (node.tag) throw yamlError(line, 'tags are not supported');
+  if (YAML.isScalar(node)) {
+    if (lineOf(node.range?.[1]) !== line) throw yamlError(line, 'multi-line scalars are not supported');
+    const value = String(node.value);
+    if (node.type === 'PLAIN') {
+      if (inSequence && value === '') throw yamlError(line, 'empty sequence items are not supported');
+      return plainScalarValue(value, line);
+    }
+    if (node.type === 'QUOTE_DOUBLE' || node.type === 'QUOTE_SINGLE') return value;
+    throw yamlError(line, 'block scalars are not supported');
+  }
+  if (YAML.isCollection(node) && node.flow) throw yamlError(line, 'flow collections are not supported');
+  if (YAML.isSeq(node)) return node.items.map((item) => policyNodeValue(item, lineOf, true));
+  if (!YAML.isMap(node)) throw yamlError(line, 'unsupported YAML node');
+  /** @type {Record<string, unknown>} */
+  const output = {};
+  for (const pair of node.items) {
+    const keyLine = lineOf(/** @type {any} */ (pair.key)?.range?.[0]);
+    if (!YAML.isScalar(pair.key) || pair.key.type !== 'PLAIN') throw yamlError(keyLine, 'mapping keys must be plain scalars');
+    const key = String(pair.key.value);
+    if (key === '__proto__') throw yamlError(keyLine, 'reserved mapping key "__proto__" is not allowed');
+    if (Object.prototype.hasOwnProperty.call(output, key)) throw yamlError(keyLine, `duplicate mapping key "${key}"`);
+    if (YAML.isScalar(pair.value) && lineOf(pair.value.range?.[0]) !== keyLine) {
+      throw yamlError(keyLine, 'scalar values must be on the same line as their key');
+    }
+    output[key] = policyNodeValue(pair.value, lineOf, false);
+  }
+  return output;
 }
 
 /**
- * Parse the strict zero-dependency YAML subset used by factory-policy.yaml.
+ * Parse factory-policy.yaml with the `yaml` package, restricted to the strict
+ * subset the policy uses: one document of two-space block maps/sequences and
+ * scalars (no tabs, markers, directives, flow, block scalars, anchors, tags).
  * @param {string} text
  * @returns {Record<string, unknown>}
  */
 function parsePolicyYaml(text) {
-  const lines = preprocessYamlLines(text);
-  if (lines.length === 0) throw yamlError(1, 'empty YAML documents are not supported');
-  if (lines[0].indent !== 0) throw yamlError(lines[0].line, 'top-level mapping must start at indentation zero');
-  const state = { lines, index: 0 };
-  const parsed = parseYamlNode(state, 0);
-  if (state.index < lines.length) throw yamlError(lines[state.index].line, 'trailing unconsumed YAML tokens');
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw yamlError(1, 'top-level YAML value must be a mapping');
-  return /** @type {Record<string, unknown>} */ (parsed);
+  const rawLines = text.split(/\r?\n/);
+  for (let index = 0; index < rawLines.length; index += 1) {
+    const raw = rawLines[index];
+    if (raw.includes('\t')) throw yamlError(index + 1, 'tabs are not allowed');
+    const body = raw.trimStart();
+    if (body.length === 0 || body.startsWith('#')) continue;
+    if ((raw.length - body.length) % 2 !== 0) throw yamlError(index + 1, 'indentation must use two-space steps');
+    if (/^(---|\.\.\.)(\s|$)/.test(raw)) throw yamlError(index + 1, 'YAML document markers are not supported');
+    if (raw.startsWith('%')) throw yamlError(index + 1, 'YAML directives are not supported');
+  }
+  const lineCounter = new YAML.LineCounter();
+  const doc = YAML.parseDocument(text, { lineCounter, schema: 'failsafe', uniqueKeys: false, prettyErrors: false });
+  const lineOf = (/** @type {number | undefined} */ offset) => lineCounter.linePos(offset ?? 0).line;
+  if (doc.contents === null) throw yamlError(1, 'empty YAML documents are not supported');
+  const problem = doc.errors[0] || doc.warnings[0];
+  if (problem) throw yamlError(lineOf(problem.pos[0]), problem.message.split('\n')[0]);
+  const parsed = policyNodeValue(doc.contents, lineOf, false);
+  if (!isPlainObject(parsed)) throw yamlError(1, 'top-level YAML value must be a mapping');
+  return parsed;
 }
 
 /**

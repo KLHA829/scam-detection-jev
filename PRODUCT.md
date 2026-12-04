@@ -1,7 +1,7 @@
 # PRODUCT.md — scam-detection-jev
 
 Drafted for the autonomous software factory from repo-local evidence
-(`README.md`, `DESIGN_DECISIONS.md`, `SCORING_RUBRIC.md`, `AGENTS.md`).
+(`README.md`, `DESIGN_DECISIONS.md`, `AGENTS.md`).
 Items marked **OWNER TODO** / **Not yet specified** are gaps the repository
 does not answer; do not guess them.
 
@@ -30,7 +30,7 @@ automatic-action rules route to the operator's self-chat for review.
   traditional-Chinese DMs — FPS 轉數快, OTP 驗證碼, courier and impersonation
   tropes; HK and TW DM patterns are named in DESIGN_DECISIONS.md, and the
   committed corpus includes a Cantonese-focus subset
-  (`data/corpus/README.md`).
+  ([scam-detection-jev-lab](https://github.com/KLHA829/scam-detection-jev-lab) `data/corpus/README.md`).
 - **OWNER TODO:** whether the product stays a single-operator personal tool
   or is meant to be packaged for other elderly users / caregivers is not
   stated anywhere in the repo.
@@ -96,7 +96,7 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   `fixtures/legit-fpr-baseline.json` in `npm test`.
 - **OWNER TODO:** no numeric FPR/FN budget or recall target is documented.
   The baseline fixture gates *changes* in the false-positive set, not an
-  absolute rate. `scripts/eval_pii_mask.py` measures PII-mask
+  absolute rate. `scripts/eval_pii_mask.py` (lab repo) measures PII-mask
   recall/overmasking against the real checkpoint (lab only); scam/LLM
   judgment is evaluated by the `scripts/review-eval.js --llm live`
   harness, which is also outside offline CI.
@@ -125,7 +125,6 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 |---|---|
 | AGENTS.md | Invariants, file map, and commands for agents |
 | DESIGN_DECISIONS.md | Why the live path works this way + action matrix |
-| SCORING_RUBRIC.md | Decision rubric, confidence/cooldown, eval harness |
 | README.md | Setup and runtime configuration |
 | ARCHITECTURE.md | Components, data flow, evaluation boundaries |
 | factory-policy.yaml | Factory worker caps and protected files |
