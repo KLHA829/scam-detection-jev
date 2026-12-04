@@ -183,6 +183,24 @@ function resolveRequireTarget(fromFile, specifier) {
   return null;
 }
 
+function gateChatApiChokepoint() {
+  const owner = path.normalize(path.join(ROOT, 'lib/llm-review.js'));
+  const files = [
+    path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
+    ...walkProductionJs(path.join(ROOT, 'lib')),
+  ];
+  const banned = /\bpostChat(?:Completions|Json)\b|chat\/completions/;
+  let bad = 0;
+  for (const file of files) {
+    if (file === owner) continue;
+    if (banned.test(fs.readFileSync(file, 'utf8'))) {
+      fail(`${path.relative(ROOT, file)} must reach the chat API only through requestMaskedChat (lib/llm-review.js)`);
+      bad += 1;
+    }
+  }
+  if (!bad) pass('chat API is reached only through requestMaskedChat');
+}
+
 function gateNoCircularRequires() {
   const files = [
     path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
@@ -236,6 +254,7 @@ gateContextLlmDefault();
 gateVerifyAliasRedirect();
 gateAgentsMdPaths();
 gateNoCircularRequires();
+gateChatApiChokepoint();
 
 if (failures > 0) {
   console.error(`ci-static-gates: ${failures} gate(s) failed`);
