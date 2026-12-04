@@ -15,7 +15,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `lib/handle-incoming.js` | inbound pipeline: structural link check → mask → LLM → block/operator policy |
 | `lib/operator-handlers.js` | self-chat operator setup/review/unblock polls, commands, and action notices |
 | `jevlike_serve.py`, `mask_spans.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required), its offline regex span/UTF-16 helpers, and HTTP client (`createMaskClient`) |
-| `lib/link-rules.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
+| `lib/link-rules.js`, `lib/url-extract.js`, `lib/lookalike.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes; `link-rules` is the public API over URL extraction and lookalike detection); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
 | `lib/context-llm.js`, `lib/llm-review.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**) and single-message fallback review |
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
 | `lib/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
@@ -36,6 +36,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 ## Commands
 
 - `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`.
+- `npm run test:coverage` — `npm test` plus JS coverage; CI fails when lines/branches/functions drop below the floors in `scripts/check-coverage.js`.
 - `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.

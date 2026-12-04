@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -47,6 +48,8 @@ type BridgeStore struct {
 	journalWrites       atomic.Int64
 	journalPrunePending atomic.Bool
 }
+
+const metaKeyStoreID = "store_id"
 
 func NewBridgeStore(ctx context.Context, db *sql.DB) (*BridgeStore, error) {
 	return newBridgeStoreWithLimits(ctx, db, maxStoredMessages, maxStoredPolls, defaultPruneInterval)
@@ -439,11 +442,13 @@ func (s *BridgeStore) SaveMessage(ctx context.Context, msg StoredMessage) error 
 	if ts.IsZero() {
 		ts = time.Now()
 	}
+	// A message keeps the time it was sent: an edit (or a replay) of the same msg_id updates
+	// its content but never moves it later in the chat, whichever copy arrives first.
 	_, err := s.db.ExecContext(
 		ctx,
 		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = excluded.ts_unix, content = excluded.content`,
+		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = MIN(ts_unix, excluded.ts_unix), content = excluded.content`,
 		msg.ID, msg.ChatJID, msg.SenderJID, fromMe, msgType, msg.Body, ts.Unix(), msg.Content,
 	)
 	if err != nil {
@@ -490,7 +495,7 @@ func (s *BridgeStore) GetLastChatMessage(ctx context.Context, chatJID string) (S
 	err := s.db.QueryRowContext(
 		ctx,
 		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix
-		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC LIMIT 1`,
+		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC, rowid DESC LIMIT 1`,
 		chatJID,
 	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -624,6 +629,24 @@ func (s *BridgeStore) GetMeta(ctx context.Context, key string) (string, bool, er
 		return "", false, fmt.Errorf("get meta %q: %w", key, err)
 	}
 	return val, true, nil
+}
+
+// StoreID returns this database's durable identity, created on first use. SSE
+// cursors are only meaningful against the journal of the same database.
+func (s *BridgeStore) StoreID(ctx context.Context) (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate store id: %w", err)
+	}
+	if _, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO bridge_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
+		metaKeyStoreID, hex.EncodeToString(buf[:]),
+	); err != nil {
+		return "", fmt.Errorf("init store id: %w", err)
+	}
+	id, _, err := s.GetMeta(ctx, metaKeyStoreID)
+	return id, err
 }
 
 func (s *BridgeStore) SetMeta(ctx context.Context, key, value string) error {

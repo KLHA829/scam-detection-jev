@@ -18,7 +18,9 @@ from __future__ import annotations
 import ctypes
 import gc
 import hashlib
+import hmac
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -69,7 +71,7 @@ ENCODER_DOWNLOAD_NOTE = (
 DEVICE = os.environ.get("JEVLIKE_DEVICE", "cpu")
 HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
 PORT = env_int("JEVLIKE_PORT", DEFAULT_PORT)
-API_KEY = os.environ.get("JEVLIKE_API_KEY", "")
+API_KEY = env_str("JEVLIKE_API_KEY", "")
 MAX_BODY = env_int("JEVLIKE_MAX_BODY", 65536)
 
 _ENCODER = None
@@ -973,10 +975,16 @@ def mask_payload(messages: list) -> dict:
 
 
 def authorized(handler: BaseHTTPRequestHandler) -> bool:
-    if not API_KEY:
+    key = API_KEY.strip()
+    if not key:
         return True
-    header = handler.headers.get("Authorization", "")
-    return header == f"Bearer {API_KEY}"
+    header = handler.headers.get("Authorization") or ""
+    if not isinstance(header, str):
+        return False
+    return hmac.compare_digest(
+        header.encode("utf-8"),
+        f"Bearer {key}".encode("utf-8"),
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1062,22 +1070,42 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": "mask failed"})
 
 
-def warn_if_open_bind(host: str) -> None:
-    if host in ("127.0.0.1", "localhost", "::1"):
+def _normalize_bind_host(host: str) -> str:
+    h = str(host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    return h
+
+
+def is_loopback_host(host: str) -> bool:
+    h = _normalize_bind_host(host).lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_bind_auth(host: str, api_key: str | None = None) -> None:
+    key = API_KEY if api_key is None else api_key
+    if is_loopback_host(host):
         return
-    if API_KEY:
+    if str(key or "").strip():
         return
-    print(
-        f"[WARN] jevlike is listening on {host} without JEVLIKE_API_KEY. "
-        "Message text posted to /v1/mask is unauthenticated.",
-        file=sys.stderr,
-        flush=True,
+    raise ValueError(
+        f"jevlike refuses non-loopback bind {host!r} without JEVLIKE_API_KEY. "
+        "Set JEVLIKE_API_KEY or bind a loopback host (127.0.0.1, localhost, or ::1)."
     )
 
 
 def main() -> None:
+    try:
+        validate_bind_auth(HOST)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
     load_runtime()
-    warn_if_open_bind(HOST)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(
         f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",
