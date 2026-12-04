@@ -407,6 +407,18 @@ def _covered(text, spans):
 
 
 class MaskSpanTests(unittest.TestCase):
+    def test_span_helpers_stay_importable_from_jevlike_serve(self):
+        import mask_spans
+
+        # scam-detection-jev-lab imports these through `jevlike_serve`.
+        for name in (
+            "_NAME_TOKEN",
+            "_drop_order_reference_spans",
+            "find_mask_spans",
+            "merge_mask_spans",
+        ):
+            self.assertIs(getattr(serve, name), getattr(mask_spans, name), name)
+
     def test_masks_phone_name_and_otp_keeps_lure_words(self):
         text = "我係陳大文，電話 +852 6123 4567，驗證碼 123456"
         spans = serve.find_mask_spans(text)

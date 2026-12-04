@@ -3,7 +3,7 @@
 /**
  * Offline regex stand-in for stub-jevlike POST /v1/mask (tests only).
  * Live inbound must not require this module — use the jevlike PII head worker.
- * jevlike_serve.find_mask_spans is the training-label copy; keep the two in step.
+ * mask_spans.find_mask_spans (re-exported by jevlike_serve) is the training-label copy; keep the two in step.
  */
 
 const HK_SURNAME_CHARS =
