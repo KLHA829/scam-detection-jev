@@ -17,7 +17,6 @@
     "lib/handle-incoming.js",
     "lib/jevlike-client.js",
     "lib/json-store.js",
-    "lib/legacy-poll-state.js",
     "lib/lid.js",
     "lib/link-rules.js",
     "lib/llm-review-cooldown.js",
