@@ -71,7 +71,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      - run: npm test
+      - run: npm run test:coverage
       - run: node scripts/review-eval.js --llm dry --mode all
 
   python-torch:
