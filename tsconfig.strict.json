@@ -11,7 +11,10 @@
     "lib/link-rules.js",
     "lib/malicious-hosts.js",
     "lib/operator-commands.js",
+    "lib/operator-handlers.js",
     "lib/review-queue.js",
+    "lib/self-chat.js",
+    "lib/wa-actions.js",
     "stub-jevlike.js"
   ]
 }
