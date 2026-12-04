@@ -71,6 +71,11 @@ const TEST_FILES = [
   'whatsapp-bot.test.js',
 ];
 
+if (process.argv.includes('--list')) {
+  console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
+  process.exit(0);
+}
+
 const UNSET_ENV = [
   'BLOCK_ENABLED',
   'HEURISTIC_ENABLED',
