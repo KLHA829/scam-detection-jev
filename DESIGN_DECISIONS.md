@@ -1,6 +1,6 @@
 # Design decisions
 
-This document explains **why** the live bot behaves as it does. For setup steps, see [README.md](README.md). For decision rules, see [SCORING_RUBRIC.md](SCORING_RUBRIC.md). Agent invariants: [AGENTS.md](AGENTS.md).
+This document explains **why** the live bot behaves as it does. For setup steps, see [README.md](README.md). Decision rules: [Action matrix](#action-matrix-implemented). Agent invariants: [AGENTS.md](AGENTS.md).
 
 Live judgment (since 2026-10-16) is **mask, then OpenAI-compatible LLM**. Local jevlike serves **`POST /v1/mask`**. Legacy `/v1/score`, LightJev, and `SCORER=model_v2` are removed. There is no foreign-number hard archive.
 
