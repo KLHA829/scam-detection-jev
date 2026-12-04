@@ -38,7 +38,7 @@ def tiny_mask_runtime(torch):
                 step = size - stride if return_overflowing_tokens else len(chars) + 1
                 rows = [chars[start : start + size] for start in range(0, max(1, len(chars) - stride), step)]
             if add_special_tokens:
-                rows = [[(3, [0, 0])] + row[: max_length - 2] + [(3, [0, 0])] for row in rows]
+                rows = [[(3, [0, 0]), *row[: max_length - 2], (3, [0, 0])] for row in rows]
             width = max(map(len, rows))
             rows = [row + [(0, [0, 0])] * (width - len(row)) for row in rows]
             tokens = torch.tensor([[token for token, _ in row] for row in rows])
@@ -115,7 +115,7 @@ class MaskOptionCacheTests(unittest.TestCase):
             self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
             self.assertEqual(cached_batch, uncached_batch)
             self.assertEqual(len(logits), 2 * chunks_per_batch)
-            for before, after in zip(logits[:chunks_per_batch], logits[chunks_per_batch:]):
+            for before, after in zip(logits[:chunks_per_batch], logits[chunks_per_batch:], strict=True):
                 self.assertTrue(torch.equal(before, after))
             uncached = []
             for row in rows:
@@ -735,7 +735,7 @@ class _MockFastTokenizer(serve._FastTokenizerAdapter):
                 starts.append(final)
         rows = []
         for start in starts:
-            row = [(3, (0, 0))] + chars[start : start + size] + [(3, (0, 0))]
+            row = [(3, (0, 0)), *chars[start : start + size], (3, (0, 0))]
             rows.append(
                 SimpleNamespace(
                     ids=[token for token, _ in row],
@@ -1118,7 +1118,7 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
 
     def test_corrupt_onnx_head_cache_falls_back_to_torch_in_auto_mode(self):
         try:
-            import numpy as np  # noqa: F401
+            import numpy as np
             import onnx  # noqa: F401
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
@@ -1338,7 +1338,7 @@ def _install_jevlike_stub():
     if "jevlike" in sys.modules and hasattr(sys.modules["jevlike"], "model"):
         return
     try:
-        import jevlike.model  # noqa: F401
+        import jevlike.model
         return
     except ImportError:
         pass
