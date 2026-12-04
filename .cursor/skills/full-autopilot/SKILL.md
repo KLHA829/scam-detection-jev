@@ -36,14 +36,12 @@ Encode fixes via tests and verify drivers — see the Gardener checklist in veri
 | Mask before primary LLM | `maskMessages` runs before `reviewRedactedMessage` / context LLM chat API; no legacy score path on inbound. |
 | `createMaskClient` / `maskClient` | Live path uses mask client naming; no `scoreClient` in `handle-incoming` or `whatsapp-bot.js`. |
 | Verify smoke is mask-primary | Canonical skill primary drive is **`drive-mask-before-llm`**. |
-| Dual-skill alias | `.cursor/skills/verify-scam-detection-jev/` is redirect + `bin/` shims only — **no** second feature map or score-primary smoke docs. |
+| Single verify skill | The retired `verify-scam-detection-jev` alias stays deleted; `verify-scam-bot` is the only feature map. |
 
 ## Where to drive
 
 All doctor, launch, drive, evidence, and `features/` recipes:
 
 `.cursor/skills/verify-scam-bot/`
-
-Deprecated name alias (same commands): `.cursor/skills/verify-scam-detection-jev/`.
 
 Human manifesto: [AGENTS.md](../../../AGENTS.md) (invariants + gardener note).

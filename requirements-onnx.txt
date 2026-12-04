@@ -3,4 +3,4 @@
 # wheels; use requirements.txt with JEVLIKE_BACKEND=torch on macOS 13.
 -r requirements.txt
 onnxruntime>=1.24.0,<2
-onnx>=1.17.0,<2
+onnx>=1.23.2,<2
