@@ -163,7 +163,6 @@ npm start
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
 - **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
-- **[SCORING_RUBRIC.md](SCORING_RUBRIC.md)** — Offline/lab-only `jevlike` scoring thresholds (never used to drive live actions).
 - **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
 
 <details>

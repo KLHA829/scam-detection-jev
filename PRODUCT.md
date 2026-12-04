@@ -1,7 +1,7 @@
 # PRODUCT.md — scam-detection-jev
 
 Drafted for the autonomous software factory from repo-local evidence
-(`README.md`, `DESIGN_DECISIONS.md`, `SCORING_RUBRIC.md`, `AGENTS.md`).
+(`README.md`, `DESIGN_DECISIONS.md`, `AGENTS.md`).
 Items marked **OWNER TODO** / **Not yet specified** are gaps the repository
 does not answer; do not guess them.
 
@@ -125,7 +125,6 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 |---|---|
 | AGENTS.md | Invariants, file map, and commands for agents |
 | DESIGN_DECISIONS.md | Why the live path works this way + action matrix |
-| SCORING_RUBRIC.md | Decision rubric, confidence/cooldown, eval harness |
 | README.md | Setup and runtime configuration |
 | ARCHITECTURE.md | Components, data flow, evaluation boundaries |
 | factory-policy.yaml | Factory worker caps and protected files |

@@ -1,6 +1,6 @@
 # AGENTS.md — read this before changing anything
 
-Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends masked text to a required OpenAI-compatible LLM on every 1:1 DM, and auto-blocks **unsaved contacts only** on curated malicious-host URL matches after AI confirms scam. Human docs: [README.md](README.md), [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md), [SCORING_RUBRIC.md](SCORING_RUBRIC.md).
+Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends masked text to a required OpenAI-compatible LLM on every 1:1 DM, and auto-blocks **unsaved contacts only** on curated malicious-host URL matches after AI confirms scam. Human docs: [README.md](README.md), [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md).
 
 ## Pull requests
 
