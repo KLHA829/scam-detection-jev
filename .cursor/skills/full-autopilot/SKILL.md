@@ -40,7 +40,7 @@ Encode fixes via tests and verify drivers — see the Gardener checklist in veri
 
 ## Where to drive
 
-All doctor, launch, drive, evidence, and `features/` recipes:
+All doctor, launch, drive and evidence recipes:
 
 `.cursor/skills/verify-scam-bot/`
 

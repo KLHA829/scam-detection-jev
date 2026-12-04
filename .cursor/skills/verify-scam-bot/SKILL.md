@@ -5,7 +5,7 @@ description: "Drive the local WhatsApp scam-DM bot (scam-detection-jev) the way 
 
 # Verify scam-detection-jev
 
-This skill proves operator-facing behavior of the local WhatsApp scam-DM bot. **Live inbound DMs:** every DM — including curated URL or email-domain matches in `data/malicious-hosts.json`, lookalike hits, and short links — goes through **mask (`POST /v1/mask`) → OpenAI-compatible LLM** and gets an archive recommendation only when AI confirms scam. Curated malicious-host hits bypass per-chat cooldown and add a device-checked prompt note (without leaking the raw hostname) so the model distinguishes lures from anti-scam warnings. Saved contacts get a self-chat review card for any recommendation instead of an automatic archive or block. **Auto-block** applies only to unsaved contacts with a curated URL match confirmed by AI, never to email-domain matches or model verdicts alone.
+This skill proves operator-facing behavior of the local WhatsApp scam-DM bot. The invariants it proves are in [AGENTS.md](../../../AGENTS.md).
 
 Smoke verification does not open WhatsApp. It starts `stub-jevlike.js` (same as `npm run stub`) on `127.0.0.1:18766` and runs `node --test` cases that call `processIncomingMessage`. Live WhatsApp (`npm start`) needs a human QR scan and `wa-bridge.db`. Do not start it for smoke proof.
 
@@ -49,15 +49,13 @@ Also prints (non-fatal): `python3`, `node_modules`, gitignored `pii_mask` presen
 
 ## Drive
 
-Read `features/README.md`, then the feature file.
-
 **Primary smoke (mask → LLM era):**
 
 ```bash
 .cursor/skills/verify-scam-bot/bin/drive-mask-before-llm
 ```
 
-Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive and mask fail-closed behavior. See `features/mask-before-llm.md`.
+Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive and mask fail-closed behavior.
 
 **Offline invariant drives (no stub required):**
 
@@ -66,8 +64,6 @@ Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for m
 .cursor/skills/verify-scam-bot/bin/drive-malicious-host-block
 .cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown
 ```
-
-Other features use the `node --test` / `curl` commands in their feature files.
 
 Do not point smoke drives at live `jevlike_serve.py`. Doctor rejects health whose `model` is not `stub-jevlike`.
 
@@ -86,6 +82,15 @@ Use this only when proving a real PII-mask checkpoint end to end; it is not a re
 **CI:** `.github/workflows/test.yml` runs `node scripts/ci-static-gates.js`, then `scripts/ci-verify-smoke.sh` on Ubuntu and Windows (same drive sequence as above; uploads `evidence/` artifacts).
 
 Toggles and limits change through env — not hard-coded constants in code.
+
+## Gotchas
+
+- A stub `200` from `/v1/mask` does not mean a PII head is loaded: the stub uses the offline span helper. The live worker returns `503` without a head; check `"pii_mask": true` on `/health`.
+- A receipt in a test is only the string the bot would send, not proof WhatsApp accepted it. A live send requires `[OK] WhatsApp client ready`.
+- `npm test` sets `LLM_REVIEW_COOLDOWN_MS=0`; cooldown tests opt in through in-test `deps.env`.
+- `npm test` does not run the Go tests in `wa-bridge/` or `docker build`.
+- `go test -race ./...` needs CGO (`gcc`); on Windows without `gcc`, run `go test -v ./...` and `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`.
+- On Windows, `scripts/e2e-boot-qr.js` and loopback tests can hit a transient `WSAEADDRINUSE` port race on ephemeral sockets.
 
 ## Evidence
 
@@ -117,17 +122,18 @@ SIGTERM to `run/stub.pid` when cmdline contains `stub-jevlike.js`, then removes 
 | AGENTS.md invariants | `.cursor/skills/verify-scam-bot/bin/drive-agents-invariants` |
 | Malicious-host block | `.cursor/skills/verify-scam-bot/bin/drive-malicious-host-block` |
 | LLM per-chat cooldown | `.cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown` |
+| Guided block failure still archives | `node .cursor/skills/verify-scam-bot/bin/drive-guided-block-failure` |
 | Stop stub | `.cursor/skills/verify-scam-bot/bin/cleanup` |
 
 ## Maintenance
 
-When operator-facing behavior changes, update this skill and `features/` with `/maintain-verification-skill` — do not add a second harness.
+When operator-facing behavior changes, update this skill and the matching `bin/drive-*` — do not add a second harness.
 
 **Gardener checklist (encode fixes, not only prose):**
 
 1. **Reproduce** — `bin/doctor` (if stub HTTP) and the failing `bin/drive-*` or `npm test` case.
 2. **Fix** — product code or docs; keep AGENTS.md invariants.
-3. **Encode** — add or extend a `lib/*.test.js` lock, a feature map entry under `features/`, and the matching `bin/drive-*` test-name list when the smoke path changes.
+3. **Encode** — add or extend a `lib/*.test.js` lock and the matching `bin/drive-*` test-name list when the smoke path changes.
 4. **Prove** — re-run the drive; commit fresh `evidence/` only when a human explicitly wants a snapshot (gitignored or committed per team habit).
 
 Corrections belong in **tests, CI, skill drivers, or structure** — not only AGENTS.md paragraphs. See AGENTS.md gardener note.
