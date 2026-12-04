@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strictNullChecks": true
+  },
+  "include": [],
+  "files": [
+    "lib/action-notice.js",
+    "lib/context-llm.js",
+    "lib/jevlike-client.js",
+    "lib/link-rules.js",
+    "lib/malicious-hosts.js",
+    "lib/operator-commands.js",
+    "lib/review-queue.js",
+    "stub-jevlike.js"
+  ]
+}

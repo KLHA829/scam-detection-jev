@@ -19,7 +19,7 @@ function createStubJevlikeClient() {
 
 function startStubServer({ port = 8766 } = {}) {
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, model: 'stub-jevlike', pii_mask: true }));
