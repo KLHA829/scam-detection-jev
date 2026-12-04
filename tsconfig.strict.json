@@ -25,6 +25,7 @@
     "lib/malicious-hosts.js",
     "lib/mini-whatsapp-ui.js",
     "lib/operator-commands.js",
+    "lib/operator-handlers.js",
     "lib/operator-mode.js",
     "lib/pii-xxx.js",
     "lib/review-guide.js",
@@ -35,6 +36,7 @@
     "lib/test-llm.js",
     "lib/types.js",
     "lib/user-restored-chats.js",
+    "lib/wa-actions.js",
     "stub-jevlike.js"
   ]
 }

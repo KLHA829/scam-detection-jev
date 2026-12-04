@@ -14,13 +14,13 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `wa-bridge/`, `lib/wa-transport/` | pure-Go `whatsmeow` + SQLite loopback HTTP/SSE sidecar (no Chromium/CGO) and JS adapter |
 | `lib/handle-incoming.js` | inbound pipeline: structural link check → mask → LLM → block/operator policy |
 | `lib/operator-handlers.js` | self-chat operator setup/review/unblock polls, commands, and action notices |
-| `jevlike_serve.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required) and HTTP client (`createMaskClient`) |
-| `lib/link-rules.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
+| `jevlike_serve.py`, `mask_spans.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required), its offline regex span/UTF-16 helpers, and HTTP client (`createMaskClient`) |
+| `lib/link-rules.js`, `lib/url-extract.js`, `lib/lookalike.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes; `link-rules` is the public API over URL extraction and lookalike detection); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
 | `lib/context-llm.js`, `lib/llm-review.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**) and single-message fallback review |
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
 | `lib/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
 | `lib/operator-commands.js`, `lib/bot-contact-names.js`, `lib/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
-| `lib/mini-whatsapp.js`, `lib/mini-whatsapp-ui.js`, `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
+| `lib/mini-whatsapp.js` (+ `-bridge.js` routes, `-util.js` helpers), `lib/mini-whatsapp-ui.js`, `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
 
 ## Invariants — do not break
