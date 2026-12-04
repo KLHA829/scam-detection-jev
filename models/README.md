@@ -19,7 +19,7 @@ scripts/download_pii_mask_ckpt.sh
 
 預設寫入 `models/jevlike_hf_pii_mask.pt`；設咗 `JEVLIKE_MASK_CKPT` 就寫去嗰個路徑（相對路徑由 repo root 計）。腳本會核對 SHA-256。`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。
 
-`hn2` 喺 `fixtures/pii-mask-eval.json`（85 案）嘅固定評估：precision 0.9805、recall 1.0000、F1 0.9901；67/67 個 secret 全遮，36/36 條 hard-negative 冇誤遮。
+`hn2` 喺 scam-detection-jev-lab `fixtures/pii-mask-eval.json`（85 案）嘅固定評估：precision 0.9805、recall 1.0000、F1 0.9901；67/67 個 secret 全遮，36/36 條 hard-negative 冇誤遮。
 
 **不要** 把 `hfl/chinese-roberta-wwm-ext` 編碼器（約 400 MB）commit 進 repo。第一次跑 `python jevlike_serve.py` 會寫入 Hugging Face cache（通常 `~/.cache/huggingface/`），Raspberry Pi 上可能要數分鐘。
 
@@ -45,7 +45,8 @@ scripts/download_pii_mask_ckpt.sh
 或者自行訓練（CPU 得，會下載編碼器一次）：
 
 ```bash
-python scripts/train_pii_mask.py --output models/jevlike_hf_pii_mask.pt
+# 喺 https://github.com/KLHA829/scam-detection-jev-lab checkout 入面跑
+python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_hf_pii_mask.pt
 ```
 
 可用 `--init /path/to/existing_mask.pt` 從既有 `pii_mask` checkpoint 熱啟動微調。標註係合成句子：規則已識嘅電話／戶口，加上規則漏咗嘅「我叫」、中文數字電話、地址、出生日期、護照、到期日/CVV 同社交帳號。負例包括機構名、職銜、年份、淨係講「驗證碼」嘅句子、日常廣東話用字（例如屋企人、政府）、訂單/參考編號、日期、金額、禮貌句同英文 privacy warning。fixture 亦覆蓋 emoji、繁簡/中英混寫、line breaks、全半形、zero-width/Unicode digit 電話、長訊息 chunk boundary，以及地址大廈名同信用卡 CVV 邊界。
@@ -53,9 +54,10 @@ python scripts/train_pii_mask.py --output models/jevlike_hf_pii_mask.pt
 固定評估（需要已下載 encoder 同 mask checkpoint）：
 
 ```bash
+# 喺 scam-detection-jev-lab checkout 入面跑
 .venv/bin/python scripts/eval_pii_mask.py \
-  --checkpoint models/jevlike_hf_pii_mask.pt \
+  --checkpoint ../scam-detection-jev/models/jevlike_hf_pii_mask.pt \
   --output /tmp/pii-mask-eval.json
 ```
 
-評估 fixture 喺 `fixtures/pii-mask-eval.json`，覆蓋電話、姓名、OTP、證件、戶口、URL secret、地址、生日、護照、CVV、社交帳號、長訊息，同埋唔應該遮嘅日常句子。呢個唔係 366 則真實香港對話嘅數字。運行時唔再用規則補遮。模型標中「驗證碼」「小心」、FPS/PayMe/WhatsApp 呢類證據詞會被抹走，避免大模型睇唔到騙案字眼。權重檔已 gitignore，唔會進 repo。
+訓練、評估工具同評估 fixture（`fixtures/pii-mask-eval.json`）都喺 scam-detection-jev-lab，覆蓋電話、姓名、OTP、證件、戶口、URL secret、地址、生日、護照、CVV、社交帳號、長訊息，同埋唔應該遮嘅日常句子。呢個唔係 366 則真實香港對話嘅數字。運行時唔再用規則補遮。模型標中「驗證碼」「小心」、FPS/PayMe/WhatsApp 呢類證據詞會被抹走，避免大模型睇唔到騙案字眼。權重檔已 gitignore，唔會進 repo。

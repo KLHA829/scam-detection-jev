@@ -1,23 +1,82 @@
 # scam-detection-jev
 
-Personal **WhatsApp Web** bot: it masks PII on your machine, sends redacted text to an **OpenAI-compatible** chat API, archives suspicious 1:1 DMs, and blocks **unsaved** contacts only when a URL matches [`data/malicious-hosts.json`](data/malicious-hosts.json).
-Link-rule hits require AI confirmation before archive. Curated URL and email-domain matches also go through mask → LLM; only a curated URL match can auto-block an unsaved contact after AI confirms scam, and an email match never auto-blocks. Saved contacts get a review card instead of an automatic archive or block.
+Local-first WhatsApp Web scam-filter bot with fail-closed PII redaction, structural link heuristics, and AI-confirmed operator controls.
 
-Local [jevlike](https://github.com/vinnylarouge/jevlike) `AttentionHead` worker serves **`POST /v1/mask`**. Judgment uses **`LLM_REVIEW_*`**.
+Protects WhatsApp users—especially elderly users for whom false blocks carry extreme cost—from phishing and social-engineering scams without exposing personal data to external APIs. Every 1:1 inbound message is redacted locally via a fine-tuned RoBERTa PII AttentionHead (`POST /v1/mask`) before any text reaches an OpenAI-compatible LLM, and the pipeline **fails closed** (no LLM call, no archive, no block) if local masking fails or the checkpoint is missing. Curated URL and email-domain matches also go through mask → LLM before any action is taken.
 
-For why the live path works this way, see [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md). For decision rules and toggles, see [SCORING_RUBRIC.md](SCORING_RUBRIC.md).
+### Key Highlights
 
-## Before you start
+- **Multi-Service Local Architecture:** Chromium-free pure-Go `whatsmeow` + SQLite sidecar (`wa-bridge/`), Node.js 20+ policy/orchestration engine (`whatsapp-bot.js`), and Python 3.11+ local PII mask worker (`jevlike_serve.py`).
+- **Fail-Closed Zero-PII Guarantee:** Replaces names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action.
+- **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
+- **Low-RAM & ARM64 Optimized:** Multi-stage Docker image caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the Python worker defaults to exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=auto`) for Raspberry Pi 4+ / ARM64.
 
-You need **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 is preferred), **Go 1.26+** (for the pure-Go `whatsmeow` sidecar), a WhatsApp account you may link via WhatsApp Web, and an OpenAI-compatible API for `LLM_REVIEW_*`.
+---
 
-Copy [`.env.example`](.env.example) to `.env`. Product invariants live in [AGENTS.md](AGENTS.md).
+## System Architecture
 
-On Windows/macOS/Linux, the bot uses the Chromium-free pure-Go sidecar (`wa-bridge/`, requires **Go 1.26+**; run `npm run wa-bridge:build` before `npm start`).
+```mermaid
+flowchart LR
+    WA["WhatsApp Web"] -->|"SSE Events / Actions"| Bridge["Go Sidecar (wa-bridge)"]
+    Bridge -->|"1:1 Inbound DM"| Filters["Filters & Link Heuristics"]
+    Filters -->|"Curated Hosts / Lookalikes"| Mask["Local PII Masker (/v1/mask, fail-closed)"]
+    Mask -->|"Mask Error / Missing Head"| FailClosed["Fail Closed (No Action)"]
+    Mask -->|"Typed Placeholders (<PHONE_1>, <NAME_1>)"| LLM["OpenAI-Compatible LLM (Context Review)"]
+    LLM -->|"Scam Confirmed + Unsaved + Malicious Host"| Block["Auto-Block + Mute + Receipt"]
+    LLM -->|"Scam Confirmed (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
+    LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Self-Chat Review Card (Poll)"]
+```
 
-`npm test` uses `scripts/run-py-tests.js` to find Python 3 (Windows has no `python3` on PATH).
+- **Filters & Structural Link Rules ([`lib/filters.js`](lib/filters.js), [`lib/link-rules.js`](lib/link-rules.js)):** Drops `fromMe`, groups, channels, and official WhatsApp chats. Checks current-message URLs/emails against [`data/malicious-hosts.json`](data/malicious-hosts.json) and brand lookalikes without natural-language intent regexes.
+- **Local PII Masking ([`jevlike_serve.py`](jevlike_serve.py), [`lib/jevlike-client.js`](lib/jevlike-client.js)):** Runs `hfl/chinese-roberta-wwm-ext` + `models/jevlike_hf_pii_mask.pt` (`AttentionHead`) locally; only allowlisted `officialHosts` remain readable in prompts.
+- **Context LLM & Decision Engine ([`lib/context-llm.js`](lib/context-llm.js), [`lib/block-policy.js`](lib/block-policy.js)):** Reviews masked recent 1:1 transcripts (`CONTEXT_LLM_ENABLED` defaults on). On user-restored chats (`USER_RESTORED_CHATS_PATH`), ordinary model verdicts defer to the review card, while for unsaved senders a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation (guided mode still asks first).
+
+<!-- TODO: Add redacted WhatsApp Review Card screenshot & live LLM latency -->
+
+---
+
+## Evaluation, Benchmarks & CI Rigor
+
+All core tests, static gates, and false-positive checks run **100% offline** against local mocks (no live WhatsApp session, external LLM, or encoder download required in CI).
+
+| Dimension | Verified Metric / Gate | Scope & Source |
+|---|---|---|
+| **Legitimate Message FPR** | **0 / 322 (0.0%)** false blocks & **0 / 322 (0.0%)** false archives (both unsaved & saved; 644 total runs) | [`scripts/legit-fpr.js`](scripts/legit-fpr.js), [`fixtures/legit-fpr-baseline.json`](fixtures/legit-fpr-baseline.json) |
+| **Offline Test Suite** | **807** JS tests across **106** suites (806 pass, 1 platform-specific skip) + **72** Python `unittest` cases | `npm test` (CI `python-torch` job enforces 0 skipped Python tests) |
+| **Static Invariant Gates** | **7 / 7** gates passing (policy validation, fail-closed doc/code locks, no circular JS deps) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Normalized Corpus** | **6,044** train / **559** dev / **30** public holdout (`uci_sms`: 5,574; `vanila434_elder_safety`: 1,059 incl. 401 Cantonese) | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) (lab repo) |
+| **CI Pipeline** | Static gates, `eslint` + `ruff`, `tsc --noEmit`, HTTP & Mini-WA E2E, `go test -race` + 4-OS cross-build, Docker smoke, `npm audit` + `govulncheck` | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
+| **Container Memory Caps** | Node.js heap `--max-old-space-size=256`; Go `wa-bridge` `WA_BRIDGE_MEM_LIMIT=64MiB`; Python `JEVLIKE_THREADS=min(4, cpu_count)` | [`Dockerfile`](Dockerfile), [`wa-bridge/main.go`](wa-bridge/main.go), [`jevlike_serve.py`](jevlike_serve.py) |
+
+<details>
+<summary>Run local verification & offline evaluation scripts</summary>
+
+```bash
+node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
+npm test                          # Offline JS + Python unit/integration suite
+node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
+node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
+npm run lint                      # ESLint
+ruff check .                      # Python Ruff lint
+npm run typecheck                 # TypeScript checkJs (--noEmit)
+npm run test:e2e                  # Local HTTP mock E2E
+npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
+```
+
+`(cd wa-bridge && go vet ./... && go test ./...)` verifies the Go sidecar (`go test -race ./...` on Linux/macOS). For offline interactive UI testing without QR login, run `npm run mini-wa -- --with-bot --with-stub --isolated-env` and open `http://127.0.0.1:8787`.
+
+</details>
+
+---
+
+## Quick Start & Deployment
+
+**Prerequisites:** **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
 
 ## Run the worker and the bot
+
+<details>
+<summary>Local Setup (Windows / macOS / Linux)</summary>
 
 ```bash
 cp .env.example .env
@@ -27,13 +86,13 @@ python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
-npm run wa-bridge:build     # build default whatsmeow sidecar (Go 1.26+)
+npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
 
-# Terminal 1 — activate the venv; first start downloads the encoder once (~400 MB)
+# Terminal 1 — first start downloads the frozen HF encoder once (~400 MB)
 python jevlike_serve.py
 
-# Terminal 2 — verify before starting the bot
+# Terminal 2 — verify PII mask head is loaded before starting the bot
 curl -s localhost:8766/health
 # Must include "pii_mask": true ("ok": true alone is not enough)
 curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
@@ -41,86 +100,75 @@ curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{
 npm start
 ```
 
-Scan the QR code. Session keys stay in `wa-bridge.db` (gitignored). Keep that file across restarts. Deleting it forces a new login and often logs the session out.
+Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored); keep it across restarts to avoid re-scanning or logging out. `scripts/download_pii_mask_ckpt.sh` downloads `models/jevlike_hf_pii_mask.pt` and verifies its SHA-256 (see [models/README.md](models/README.md)); alternatively export `JEVLIKE_MASK_CKPT` in the worker shell (`jevlike_serve.py` does not read `.env`). Set `JEVLIKE_DEVICE=cuda` only with a compatible NVIDIA GPU.
 
-Set `JEVLIKE_DEVICE=cuda` only when you have a compatible NVIDIA GPU. CPU is the default on a Pi.
+</details>
 
-`scripts/download_pii_mask_ckpt.sh` downloads the published PII mask head (`models/jevlike_hf_pii_mask.pt`) and verifies its SHA-256 (see [models/README.md](models/README.md)). Alternatively, export `JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt` for an existing trained head in the worker shell (`jevlike_serve.py` does not read `.env`). Restart the worker after downloading, training, or changing the head. Without it, `jevlike_serve.py` fails to start and the bot skips the LLM.
+<details>
+<summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
+
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+
+```bash
+docker build -t scam-detection-jev .
+mkdir -p wa-data
+docker run --rm -it \
+  -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
+  -v "$(pwd)/wa-data:/data" \
+  scam-detection-jev
+```
+
+Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
+
+</details>
+
+<details>
+<summary>Raspberry Pi (正體中文部署指南 / ARM64)</summary>
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / aarch64）。
+需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
 
 ```bash
-git clone git@github.com:KLHA829/scam-detection-jev.git
-cd scam-detection-jev
+git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev
 cp .env.example .env
-
-python3.11 -m venv .venv
-source .venv/bin/activate
-
+python3.11 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements-onnx.txt
-npm install
-npm run wa-bridge:build
+npm install && npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
 
-python jevlike_serve.py   # terminal 1
+python jevlike_serve.py   # Terminal 1（首次啟動會下載約 400 MB 編碼器）
 
-# terminal 2：先確認脫敏頭已載入，再啟動 bot
+# Terminal 2：先確認脫敏頭已載入，再啟動 bot
 curl -s localhost:8766/health
 # 必須包含 "pii_mask": true；只有 "ok": true 並不足夠
 curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
-# 應回傳 spans，不能是 503 錯誤
-npm start                 # terminal 2
+npm start
 ```
 
-掃 QR。Session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)。不要把 `.pt`、`.db` 或 encoder 推進 git。詳見 [models/README.md](models/README.md)。
+掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
 
-Pi 建議 4 GB RAM 以上。`JEVLIKE_DEVICE=cpu` 為預設。
-
-`scripts/download_pii_mask_ckpt.sh` 會下載已發佈嘅 `models/jevlike_hf_pii_mask.pt` 並核對 SHA-256。首次啟動 worker 會下載約 400 MB 編碼器。亦可在其他機器訓練後複製頭檔，並在啟動 worker 的 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`（Worker 不會讀取 `.env`）。下載、訓練或換頭後須重新啟動，再檢查上述兩個端點。未載入脫敏頭時 worker 不會啟動，bot 亦會跳過 LLM。
+</details>
 
 ### Windows notes
 
-- `scripts/download_pii_mask_ckpt.sh` under git-bash uses a relative `--dir` so native `gh.exe` does not write to `C:\c\Users\...`.
+- Under Git Bash, `scripts/download_pii_mask_ckpt.sh` uses a relative `--dir` so native `gh.exe` writes cleanly without path mangling.
+- Cross-compile Linux binaries from Windows or macOS with `node scripts/build-wa-bridge.js --goos linux --goarch amd64`.
 
-### WhatsApp transport (`whatsmeow`)
+---
 
-The bot uses the Chromium-free pure-Go `whatsmeow` sidecar (`wa-bridge/`, Linux `amd64`/`arm64`, macOS, and Windows; requires **Go 1.26+** to build):
+## Deep-Dive Documentation & Configuration
 
-```bash
-# Build native sidecar binary into wa-bridge/wa-bridge (or wa-bridge.exe on Windows)
-npm run wa-bridge:build
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
+- **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
+- **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
 
-# Cross-compile for Linux from Windows or macOS (writes wa-bridge/wa-bridge-linux-amd64 without overwriting native binary; pass --out or WA_BRIDGE_BIN to customize)
-node scripts/build-wa-bridge.js --goos linux --goarch amd64
+<details>
+<summary>Runtime & Environment Settings Reference (verified against <code>.env.example</code>)</summary>
 
-# Start bot with auto-managed sidecar (WA_TRANSPORT=whatsmeow and auto-start are enabled by default when WA_BRIDGE_URL/WA_BRIDGE_TOKEN are unset)
-OPERATOR_MODE=guided npm start
-```
-
-Session keys and local message cache live in `WA_BRIDGE_DB_PATH` (default `./wa-bridge.db`, `0600` on POSIX) and `WA_BRIDGE_CURSOR_PATH` (default `./wa-bridge-cursor.json` for standalone sidecars; kept in memory under auto-start unless set). Keep `wa-bridge.db` across restarts to avoid re-scanning the QR code.
-
-## Point the bot at your API
-
-Set `LLM_REVIEW_API_URL`, `LLM_REVIEW_MODEL`, and `LLM_REVIEW_API_KEY` when your server needs auth. `LLM_REVIEW_ENABLED` defaults to **true**.
-
-Live inbound order (after filters): link heuristics on the current message, then mask and LLM. **`CONTEXT_LLM_ENABLED` defaults to on** (masked transcript of recent 1:1 messages, including your own marked `user:`). Allowlisted official brand domains stay readable and are named in the prompt; lookalike/unknown domains and PII stay masked as typed placeholders (`<PHONE_1>`, `<PII_1>` …). Set `CONTEXT_LLM_ENABLED=0` or `false` for single-message primary LLM only.
-
-On a first message from an unsaved number with no earlier turn, a model archive recommendation acts only on strong evidence (`strong: true` or a current-message curated malicious-host match), otherwise holding until the next message; unsolicited investment/trading/health pitches (`pitch: true`) only label an unsaved sender `（可疑推銷）` (and clear the bot-written label on a later confident `no_action` with `pitch: false`). Chats you restore from the archive (`USER_RESTORED_CHATS_PATH`) are routed to your self-chat review card on ordinary model verdicts like saved contacts; for an unsaved sender, a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation, while guided mode still asks first.
-
-If `POST /v1/mask` fails, the bot skips the LLM and does not archive or block (fail closed). This includes curated blocklist matches.
-
-Full flag list: [`.env.example`](.env.example) and [AGENTS.md](AGENTS.md). Behaviour matrix: [DESIGN_DECISIONS.md — Action matrix](DESIGN_DECISIONS.md#action-matrix-implemented). Lab-only jevlike thresholds: [SCORING_RUBRIC.md](SCORING_RUBRIC.md).
-
-### Runtime settings
-
-The bot loads `.env`. Export worker and download-helper settings in their starting
-shells: neither reads `.env`. Defaults below are code defaults when unset, not
-necessarily the example values in `.env.example`. Relative bot state paths are
-relative to the working directory; worker checkpoint defaults are repo-relative.
+The bot loads `.env`; export worker and download-helper settings in their starting shells. Defaults below reflect code defaults when unset.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -142,24 +190,24 @@ relative to the working directory; worker checkpoint defaults are repo-relative.
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
-| `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. Ordinary model verdicts there only send the self-chat review card, as for a saved contact; for unsaved senders, malicious-host matches remove that restored-chat deferral after AI confirmation, while guided mode still asks first. |
+| `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice or ask on first run. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
-| `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. Invalid or negative values use the default. |
+| `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
-| `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. Invalid values or values below 1 use the default. |
+| `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
-| `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. `LLM_REVIEW_ENABLED=false` disables both review paths. |
-| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. No implicit OpenAI endpoint; without a URL, review fails closed. Whitespace and one trailing slash are removed. A URL ending in `/chat/completions` is kept; one ending in `/v1` gets `/chat/completions` appended; all others get `/v1/chat/completions` appended (suffix checks are case-insensitive). For other API paths, supply the full URL ending in `/chat/completions`. |
+| `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
+| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. Without a URL, review fails closed. |
 | `LLM_REVIEW_API_KEY`, `OPENAI_API_KEY` | Empty | First nonempty key wins; empty omits the authorization header. |
 | `LLM_REVIEW_MODEL` | `gpt-4o-mini` | Chat model name. |
 | `LLM_REVIEW_TIMEOUT_MS` | `8000` | Chat request timeout in ms. |
 | `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
-| `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. Save failure keeps it in memory only. |
+| `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
-| `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically (`1`/`true` forces auto-start; `0`/`false` disables it for an external sidecar). |
+| `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically. |
 | `WA_BRIDGE_BIN` | `wa-bridge/wa-bridge` (`.exe` on Windows) | Path to the compiled `wa-bridge` binary for `WA_BRIDGE_AUTO_START=1`. |
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
 | `WA_BRIDGE_TOKEN` | Empty | Required bearer token when connecting to an external `wa-bridge`; auto-generated when `WA_BRIDGE_AUTO_START=1` leaves it unset. |
@@ -169,143 +217,21 @@ relative to the working directory; worker checkpoint defaults are repo-relative.
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
 
-### PII mask checkpoint download helper settings
-
-These are user-facing setup options for `scripts/download_pii_mask_ckpt.sh`.
+#### PII mask checkpoint download helper settings (`scripts/download_pii_mask_ckpt.sh`)
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_RELEASE_REPO` | `KLHA829/scam-detection-jev` | GitHub release repository. |
 | `JEVLIKE_DOWNLOAD_URL` | `https://github.com/{repo}/releases/download/jevlike-pii-mask-hn2/jevlike_hf_pii_mask_hn2.pt` | Direct download URL override. |
-| `JEVLIKE_MASK_CKPT` | Repo `models/jevlike_hf_pii_mask.pt` | Helper destination (relative paths resolve from repo root). Unless forced, an existing destination passing size/HTML checks exits without re-downloading; its SHA-256 is still verified, and a mismatch requires manual recovery. |
+| `JEVLIKE_MASK_CKPT` | Repo `models/jevlike_hf_pii_mask.pt` | Helper destination (relative paths resolve from repo root). |
 | `JEVLIKE_CKPT_MIN_BYTES` | `1000000` | Minimum size accepted as a checkpoint. |
 | `JEVLIKE_CKPT_FORCE` | `0` | Exactly `1` bypasses the existing-destination shortcut and downloads again. |
-| `GH_TOKEN`, `GITHUB_TOKEN` | Unset | Optional GitHub auth; first nonempty token wins in this order. Never commit tokens. |
+| `GH_TOKEN`, `GITHUB_TOKEN` | Unset | Optional GitHub auth; first nonempty token wins. Never commit tokens. |
 
-### Offline worker stub
+</details>
 
-For tests or when you skip the encoder:
-
-```bash
-npm run stub
-# JEVLIKE_BASE_URL=http://127.0.0.1:8766 npm start
-```
-
-The offline stub implements `/health` and regex-based `/v1/mask` without loading the encoder.
-
-## Choose operator mode
-
-On the first ready session the bot polls your own chat:
-
-- **自動封鎖同封存** — automatic archive and graded block for unsaved contacts only. After each archive or block you get a receipt with chat-list name, phone, and local reason. A Cantonese note uses masked text only after `POST /v1/mask`. Name and phone stay on this machine.
-- **逐條問我** — forwards suspicious DMs and waits for **封鎖並封存**, **只封存**, or **留低**. The explanation model cannot choose for you.
-
-Suspicious DMs from saved contacts always get a review card instead of an automatic archive or block, in either mode and before setup. Until you answer the first poll, only unsaved chats can archive automatically, and nobody is blocked automatically. `OPERATOR_MODE=auto` or `OPERATOR_MODE=guided` skips the question. Send `設定` in your own chat to choose again.
-
-WhatsApp writes (block, rename, mute, archive, receipts) run one chat at a time with `WA_ACTION_GAP_MS` between calls.
-
-## Run tests
-
-```bash
-node scripts/ci-static-gates.js
-npm test
-npm run lint
-python -m pip install ruff==0.17.6
-ruff check .
-npm run typecheck
-npm run test:e2e
-npm run test:e2e:mini-wa
-(cd wa-bridge && go vet ./... && go test ./...)   # Linux/macOS CI uses go test -race ./...
-bash scripts/ci-verify-smoke.sh
-```
-
-`npm test` is offline: in-process stub, no live WhatsApp, no encoder download. GitHub Actions runs it on pull requests and on `main`.
-
-The mocked HTTP E2E test (`test:e2e`) drives the real inbound modules against local mask and LLM servers, and `test:e2e:mini-wa` drives the Mini WhatsApp sandbox UI and bot end-to-end without QR login. The optional best-effort boot check (`npm run test:e2e:boot` / `npm run test:e2e:boot:whatsmeow`) builds `wa-bridge/` and verifies Chromium-free QR emission via `whatsmeow` (needs Go 1.26+; does not scan the QR). CI treats that network-dependent boot check as best-effort.
-
-Smoke check for mask and dry LLM transport:
-
-```bash
-node scripts/review-eval.js --llm dry --mode all
-```
-
-Default fixture: `fixtures/review-eval-smoke.json`. Full labelled HK run: `--from-run` plus your `jevlike-lab` export and `--split real_test`.
-
-False block / false archive rate on about 300 legitimate messages (family, banks, delivery, clinics, government, forwarded anti-scam warnings; Chinese, English and mixed). Each runs through the real inbound handler from an unsaved and a saved contact, with the model always answering not_scam, so every hit comes from the bot's own rules:
-
-```bash
-node scripts/legit-fpr.js
-```
-
-`npm test` fails when the list of false positives changes from `fixtures/legit-fpr-baseline.json`.
-
-## Optional Docker
-
-The container image uses a multi-stage Linux build (`golang:1.26-bookworm` → `node:22-bookworm-slim`) that compiles the pure-Go `wa-bridge` sidecar and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run jevlike beside it and set `JEVLIKE_BASE_URL`.
-
-```bash
-docker build -t scam-detection-jev .
-mkdir -p wa-data
-docker run --rm -it \
-  -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
-  -v "$(pwd)/wa-data:/data" \
-  scam-detection-jev
-```
-
-State files (`wa-bridge.db`, `wa-bridge-cursor.json`, `bot-contact-names.json`, `user-restored-chats.json`, `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`, `blocks.jsonl`) default to `/data/...` inside the container, so mounting `-v "$(pwd)/wa-data:/data"` preserves your WhatsApp session, restored-chat overrides, and label history across restarts without storing secrets in the image. `wa-data/` and `**/wa-bridge.db*` are excluded in `.dockerignore` and `.gitignore` so rebuilding the image never bakes your live database or keys into a new image. When upgrading from the retired Chromium adapter, copy `bot-contact-names.json` and `user-restored-chats.json` (plus any persisted `operator-mode.json`, `review-queue.json`, or `blocks.jsonl`) into `./wa-data/` before starting the new container. After linking, the bot replaces unanswered legacy self-chat polls with fresh whatsmeow polls when the original message is still in the bridge cache; votes cast on the retired adapter's polls cannot be decrypted by the new bridge. A clean upgrade has no cached copy of the original DM, so legacy review polls are closed fail-closed with a self-chat notice instead of reissuing a contextless vote (unblock polls do not need that source context and are still reissued). You still need a terminal or logs on first run to read the QR code. The image runs as user `node`; ensure host permissions on `./wa-data` allow `node` (uid `1000`) to write.
-
-## Mini WhatsApp Sandbox (no QR login)
-
-Run a local Chromium-free fake `wa-bridge` (`whatsmeow` HTTP + SSE protocol) with a WhatsApp-style Web UI so you can test inbound scam messages, edits, Self-Chat Poll cards, `@lid` resolution, contact states, and archive/block actions without scanning a QR code:
-
-```bash
-# Offline UI + bot + built-in stub mask & LLM (pass --isolated-env to keep state in a temp dir):
-npm run mini-wa -- --with-bot --with-stub --isolated-env
-
-# Automated Mini WhatsApp end-to-end smoke test:
-npm run test:e2e:mini-wa
-```
-
-Open `http://127.0.0.1:8787` in your browser. To test against your real `jevlike_serve.py` and real OpenAI-compatible LLM without overwriting your live bot state (`operator-mode.json`, `review-queue.json`, etc.), run `npm run mini-wa` and connect `npm start` using the `Bearer Token` printed in the terminal plus isolated state paths:
-
-```bash
-STATE_DIR=$(mktemp -d) && \
-WA_TRANSPORT=whatsmeow WA_BRIDGE_AUTO_START=0 WA_BRIDGE_URL=http://127.0.0.1:8767 WA_BRIDGE_TOKEN=<printed-token> \
-WA_BRIDGE_CURSOR_PATH="$STATE_DIR/cursor.json" OPERATOR_MODE_PATH="$STATE_DIR/operator-mode.json" \
-REVIEW_QUEUE_PATH="$STATE_DIR/review-queue.json" LLM_REVIEW_COOLDOWN_PATH="$STATE_DIR/cooldown.json" \
-BOT_CONTACT_NAMES_PATH="$STATE_DIR/bot-contact-names.json" USER_RESTORED_CHATS_PATH="$STATE_DIR/restored.json" \
-BLOCK_LOG_PATH="$STATE_DIR/blocks.jsonl" npm start
-```
-
-## Optional agent smoke (no QR)
-
-[`.cursor/skills/verify-scam-bot/`](.cursor/skills/verify-scam-bot/SKILL.md):
-
-```bash
-.cursor/skills/verify-scam-bot/bin/launch-stub
-.cursor/skills/verify-scam-bot/bin/doctor
-.cursor/skills/verify-scam-bot/bin/drive-mask-before-llm
-.cursor/skills/verify-scam-bot/bin/drive-agents-invariants
-```
-
-Live proof is mask then LLM.
-
-## Layout
-
-| Path | Role |
-|------|------|
-| `whatsapp-bot.js` | WhatsApp client orchestration, QR, archive, graded block |
-| `lib/wa-transport/` | `WaTransport` boundary (`whatsmeow` HTTP/SSE adapter) |
-| `wa-bridge/` | Pure-Go `whatsmeow` + `modernc.org/sqlite` sidecar (Linux/macOS/Windows, no Chromium/CGO) |
-| `scripts/mini-whatsapp.js`, `lib/mini-whatsapp*.js` | Local `wa-bridge` sandbox + Web UI for testing without QR login |
-| `lib/handle-incoming.js` | Heuristics, mask, LLM orchestration |
-| `lib/jevlike-client.js` | `createMaskClient`, `/v1/mask` |
-| `lib/llm-review.js` | Primary LLM after mask |
-| `lib/context-llm.js` | Context LLM when `CONTEXT_LLM_ENABLED` is on |
-| `lib/malicious-hosts.js`, `data/malicious-hosts.json` | Hosts that may auto-block unsaved contacts. `data/threat-feed-hosts.json` is a PhishTank verified-online snapshot from `scripts/update-threat-feeds.js`; it is a review-LLM signal only and never archives or blocks |
-| `jevlike_serve.py` | PII mask worker (`/v1/mask` required) |
-| `scripts/download_pii_mask_ckpt.sh` | Pulls and SHA-256 verifies PII mask head from GitHub Release |
+---
 
 ## Disclaimer
 
-Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before you trust a block label as a final name.
+Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.

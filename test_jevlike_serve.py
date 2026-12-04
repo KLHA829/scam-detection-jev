@@ -3,7 +3,6 @@
 
 import json
 import os
-import random
 import sys
 import tempfile
 import unittest
@@ -302,20 +301,6 @@ class BatchedMaskTests(unittest.TestCase):
         self.assertEqual(self.runtime["_ENCODER"].calls, 0)
 
 
-class PiiMaskDataSplitTests(unittest.TestCase):
-    def test_generate_split_spans_stay_inside_the_text(self):
-        import pii_mask_data as data
-
-        rows = data.generate_split("train", 4, 3)
-        self.assertGreaterEqual(len(rows), 4)
-        labelled = [row for row in rows if not row["hard_negative"]]
-        self.assertTrue(labelled)
-        for row in rows:
-            for span in row["spans"]:
-                self.assertGreater(span["end"], span["start"])
-                self.assertLessEqual(span["end"], len(row["text"]))
-
-
 class ResolveMaskCheckpointTests(unittest.TestCase):
     def setUp(self):
         self._saved_env = {
@@ -377,61 +362,11 @@ class EnvDefaultTests(unittest.TestCase):
 
 
 class PiiMaskLabelTests(unittest.TestCase):
-    def test_called_name_chinese_numeral_and_fullwidth_are_gold(self):
-        import pii_mask_data as data
-
-        called = data.gold_spans("我叫陳大文，方便打俾我嗎")
-        self.assertIn("陳大文", _covered("我叫陳大文，方便打俾我嗎", called))
-        numerals = "打去九一二三四五六七就可以"
-        covered = _covered(numerals, data.gold_spans(numerals))
-        self.assertIn("九一二三四五六七", covered)
-        wide = "備用號碼９１２３４５６７留低"
-        self.assertIn("９１２３４５６７", _covered(wide, data.gold_spans(wide)))
-
-    def test_hard_negatives_have_no_gold_span(self):
-        import pii_mask_data as data
-
-        for text in data._HARD_NEGATIVES:
-            self.assertEqual(data.gold_spans(text), [], text)
-
-    def test_generated_hard_negatives_include_digits_without_gold_spans(self):
-        import pii_mask_data as data
-
-        rng = random.Random(7)
-        saw_order = False
-        for frame in data._HARD_NEGATIVE_FRAMES:
-            for _ in range(4):
-                text = data._negative_fill(rng, frame)
-                saw_order = saw_order or "訂單編號" in text
-                self.assertEqual(data.gold_spans(text), [], text)
-        rows = data.generate_split("train", 30, 17)
-        negatives = [row for row in rows if row["hard_negative"]]
-        self.assertGreaterEqual(len(negatives), 15)
-        self.assertTrue(saw_order)
-        self.assertTrue(all(not row["spans"] for row in negatives))
-
     def test_order_reference_digits_are_not_training_otps(self):
         text = "訂單編號 20261127，三月十二日送到"
         self.assertEqual(serve.find_mask_spans(text), [])
         self.assertIn("20261127", _covered("電話 20261127", serve.find_mask_spans("電話 20261127")))
         self.assertIn("123456", _covered("驗證碼編號 123456 請收好", serve.find_mask_spans("驗證碼編號 123456 請收好")))
-
-    def test_address_birthdate_passport_card_and_social_are_gold(self):
-        import pii_mask_data as data
-
-        examples = {
-            "我住香港九龍旺角彌敦道123號8樓A室": "香港九龍旺角彌敦道123號8樓A室",
-            "我1990年1月23日出生": "1990年1月23日",
-            "護照號碼 E12345678": "E12345678",
-            "卡到期日 12/29，CVV 123": "12/29",
-            "加我 Telegram @chan_test123": "@chan_test123",
-            "住址 九龍灣測試道123號示範大廈8樓A室": "九龍灣測試道123號示範大廈8樓A室",
-            "生日 1975-04-23": "1975-04-23",
-            "信用卡CVV 000": "信用卡CVV 000",
-        }
-        for text, expected in examples.items():
-            self.assertIn(expected, _covered(text, data.gold_spans(text)))
-        self.assertIn("123", _covered("卡到期日 12/29，CVV 123", data.gold_spans("卡到期日 12/29，CVV 123")))
 
     def test_lure_words_are_cleared_from_model_flags(self):
         from pii_mask_head import clear_lure_chars, spans_from_flags
@@ -466,20 +401,6 @@ class PiiMaskLabelTests(unittest.TestCase):
         self.assertNotIn("whatsapp", covered)
         self.assertIn("ABC123", covered)
         self.assertIn("123456", covered)
-
-    def test_eval_fixture_is_well_formed(self):
-        fixture = Path(__file__).resolve().parent / "fixtures" / "pii-mask-eval.json"
-        cases = json.loads(fixture.read_text(encoding="utf-8"))["cases"]
-        ids = [case["id"] for case in cases]
-        self.assertEqual(len(ids), len(set(ids)))
-        self.assertGreaterEqual(len(cases), 50)
-        for case in cases:
-            self.assertIn(case["kind"], {"pii", "negative"})
-            self.assertIsInstance(case["text"], str)
-            self.assertIsInstance(case["expect"], list)
-            for secret in case["expect"]:
-                self.assertIn(secret, case["text"])
-
 
 def _covered(text, spans):
     return "".join(text[span["start"] : span["end"]] for span in spans)
@@ -557,20 +478,6 @@ class MaskSpanTests(unittest.TestCase):
 
 
 class LabelMetricTests(unittest.TestCase):
-    def test_char_set_skips_spaces_and_prf_is_one_on_empty(self):
-        import pii_mask_data as data
-
-        covered = data.char_set("ab cd", [{"start": 0, "end": 5}])
-        self.assertEqual(covered, {0, 1, 3, 4})
-        perfect = data.prf(set(), set())
-        self.assertEqual(perfect["f1"], 1.0)
-        self.assertEqual(perfect["precision"], 1.0)
-        self.assertEqual(perfect["recall"], 1.0)
-        scored = data.prf({0, 1}, {1, 2})
-        self.assertEqual(scored["tp"], 1)
-        self.assertEqual(scored["fp"], 1)
-        self.assertEqual(scored["fn"], 1)
-
     def test_authorized_requires_the_bearer_when_a_key_is_set(self):
         class Header:
             def __init__(self, value):
@@ -609,59 +516,6 @@ class HeadStateTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             head_state_from_checkpoint({"encoder.weight": 1})
-
-
-class ThresholdTests(unittest.TestCase):
-    def test_choose_threshold_keeps_a_hard_negative_clear(self):
-        from pii_mask_head import choose_threshold, predict_spans
-
-        text = "驗證碼 123456"
-        spans = predict_spans(text, [(0, 3), (4, 10)], [0.99, 0.99], 0.5)
-        covered = _covered(text, spans)
-        self.assertIn("123456", covered)
-        self.assertNotIn("驗證碼", covered)
-        cache = {
-            "rows": [
-                {
-                    "text": text,
-                    "spans": [{"start": 4, "end": 10, "label": "otp"}],
-                    "hard_negative": False,
-                },
-                {"text": "小心詐騙", "spans": [], "hard_negative": True},
-            ],
-            "offsets": [[(0, 3), (4, 10)], [(0, 4)]],
-        }
-        threshold, stats = choose_threshold(cache, [[0.2, 0.99], [0.01]])
-        self.assertEqual(stats["hard_negative_rows_flagged"], 0)
-        self.assertGreater(stats["f1"], 0)
-        self.assertGreaterEqual(threshold, 0.2)
-        self.assertLessEqual(threshold, 0.9)
-
-    def test_choose_threshold_falls_back_when_every_cut_flags_the_negative(self):
-        from pii_mask_head import choose_threshold
-
-        cache = {
-            "rows": [{"text": "普通一句", "spans": [], "hard_negative": True}],
-            "offsets": [[(0, 4)]],
-        }
-        threshold, stats = choose_threshold(cache, [[0.99]])
-        self.assertEqual(threshold, 0.9)
-        self.assertGreater(stats["hard_negative_rows_flagged"], 0)
-
-    def test_choose_threshold_does_not_trade_away_all_recall_for_clean_negatives(self):
-        from pii_mask_head import choose_threshold
-
-        cache = {
-            "rows": [
-                {"text": "aa", "spans": [{"start": 0, "end": 2, "label": "otp"}], "hard_negative": False},
-                {"text": "bb", "spans": [], "hard_negative": True},
-            ],
-            "offsets": [[(0, 2)], [(0, 2)]],
-        }
-        threshold, stats = choose_threshold(cache, [[0.45], [0.5]])
-        self.assertLessEqual(threshold, 0.45)
-        self.assertEqual(stats["recall"], 1.0)
-        self.assertEqual(stats["hard_negative_rows_flagged"], 1)
 
 
 class UnloadedWorkerTests(unittest.TestCase):
@@ -1510,9 +1364,7 @@ class TorchHelperTests(unittest.TestCase):
         self.torch = torch
         _install_jevlike_stub()
 
-    def test_pool_and_mask_logits_and_training_steps(self):
-        import importlib.util
-
+    def test_pool_and_mask_logits(self):
         from pii_mask_head import mask_option_logits, pool_token_hidden
 
         torch = self.torch
@@ -1539,62 +1391,6 @@ class TorchHelperTests(unittest.TestCase):
 
         logits = mask_option_logits(Head(), hidden, torch.ones(2, 4))
         self.assertEqual(tuple(logits.shape), (2, 3))
-
-        spec = importlib.util.spec_from_file_location(
-            "train_pii_mask_under_test",
-            Path(__file__).resolve().parent / "scripts" / "train_pii_mask.py",
-        )
-        train = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(train)
-
-        loss = train.loss_on(
-            torch.zeros(2),
-            torch.tensor([0.0, 1.0]),
-            torch.tensor([False, False]),
-            torch.tensor([True, True]),
-            torch.tensor(1.0),
-        )
-        self.assertEqual(loss.ndim, 0)
-        empty = train.loss_on(
-            torch.ones(2),
-            torch.ones(2),
-            torch.tensor([True, True]),
-            torch.tensor([True, True]),
-            torch.tensor(1.0),
-        )
-        self.assertEqual(float(empty), 0.0)
-
-        batched = train.batched_logits(Head(), hidden, torch.ones(2, 4), mask, 1)
-        self.assertEqual(tuple(batched.shape), (2, 3))
-
-        class Tokenizer:
-            def __call__(self, texts, **kwargs):
-                count = len(texts)
-                return {
-                    "input_ids": torch.ones(count, 3, dtype=torch.long),
-                    "attention_mask": torch.ones(count, 3, dtype=torch.long),
-                    "offset_mapping": torch.tensor([[[0, 0], [0, 1], [1, 2]]] * count),
-                }
-
-        class Encoder:
-            def eval(self):
-                return self
-
-            def __call__(self, input_ids, attention_mask):
-                batch, length = input_ids.shape
-                return type(
-                    "Out",
-                    (),
-                    {"last_hidden_state": torch.ones(batch, length, 4)},
-                )()
-
-        rows = [{"text": "ab", "spans": [{"start": 1, "end": 2}]}]
-        cached = train.cache_split(rows, Tokenizer(), Encoder(), torch.device("cpu"), 8)
-        self.assertEqual(tuple(cached["hidden"].shape), (1, 3, 4))
-        self.assertEqual(float(cached["labels"][0, 2]), 1.0)
-        self.assertTrue(bool(cached["special"][0, 0]))
-        options = train.encode_options(Tokenizer(), Encoder(), torch.device("cpu"))
-        self.assertEqual(tuple(options.shape), (2, 4))
 
     def test_truncated_mask_with_fakes(self):
         torch = self.torch
@@ -1701,41 +1497,6 @@ class TorchHelperTests(unittest.TestCase):
         serve._MASK_PATH = saved["path"]
         serve._MASK_THRESHOLD = saved["threshold"]
         serve._MASK_OPTION_CACHE = saved["cache"]
-
-
-class SyntheticLabelTests(unittest.TestCase):
-    def test_fullwidth_digits_stay_off_the_shared_stub_and_on_the_gold(self):
-        import pii_mask_data as data
-
-        text = "全形４５６７８９０１"
-        self.assertEqual(serve.find_mask_spans(text), [])
-        gold = data.gold_spans(text)
-        self.assertEqual(gold, [{"start": 2, "end": 10, "label": "phone"}])
-        spoken = "電話一二三四五六七八"
-        self.assertEqual(serve.find_mask_spans(spoken), [])
-        self.assertEqual(data.extra_gold_spans(spoken)[0]["label"], "phone")
-
-    def test_zero_width_and_unicode_digit_phones_are_gold(self):
-        import pii_mask_data as data
-
-        zero_width = "電話 6123\u200b4567 搵我"
-        self.assertIn("6123\u200b4567", _covered(zero_width, data.gold_spans(zero_width)))
-        unicode_digits = "號碼 𝟔𝟏𝟐𝟑𝟒𝟓𝟔𝟕 留低"
-        self.assertIn("𝟔𝟏𝟐𝟑𝟒𝟓𝟔𝟕", _covered(unicode_digits, data.gold_spans(unicode_digits)))
-
-    def test_generate_split_labels_positives_and_keeps_hard_negatives_clear(self):
-        import pii_mask_data as data
-
-        train = data.generate_split("train", 12, 3)
-        val = data.generate_split("val", 12, 3)
-        generated_negatives = max(10, 12 // 3)
-        self.assertEqual(len(train), 12 + 5 + generated_negatives)
-        self.assertEqual(len(val), 12 + (len(data._HARD_NEGATIVES) - 5) + generated_negatives)
-        for row in train + val:
-            if row["hard_negative"]:
-                self.assertEqual(row["spans"], [])
-            else:
-                self.assertTrue(row["spans"])
 
 
 class MaskHeadLoadTests(unittest.TestCase):
@@ -1889,69 +1650,6 @@ class MaskHeadLoadTests(unittest.TestCase):
 
 
 class RegressionFixTests(unittest.TestCase):
-    def test_eval_pii_mask_write_stdout_handles_cp1252_stream(self):
-        import importlib.util
-        import io
-
-        spec = importlib.util.spec_from_file_location(
-            "eval_pii_mask",
-            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
-        )
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        raw = io.BytesIO()
-        wrapper = io.TextIOWrapper(raw, encoding="cp1252")
-        with patch.dict(os.environ, {}, clear=True):
-            module.write_stdout('{"text": "今晚飲茶？"}', stream=wrapper)
-        self.assertEqual(raw.getvalue().decode("utf-8"), '{"text": "今晚飲茶？"}\n')
-
-    def test_eval_pii_mask_write_stdout_respects_pythonioencoding(self):
-        import importlib.util
-        import io
-
-        spec = importlib.util.spec_from_file_location(
-            "eval_pii_mask",
-            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
-        )
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        raw = io.BytesIO()
-        wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
-        with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
-            module.write_stdout('{"text": "今晚飲茶？"}', stream=wrapper)
-        wrapper.flush()
-        self.assertEqual(wrapper.encoding, "cp950")
-        self.assertEqual(raw.getvalue(), '{"text": "今晚飲茶？"}\n'.encode("cp950"))
-
-    def test_eval_pii_mask_write_stdout_escapes_unencodable_json(self):
-        import importlib.util
-        import io
-
-        spec = importlib.util.spec_from_file_location(
-            "eval_pii_mask",
-            Path(__file__).resolve().parent / "scripts" / "eval_pii_mask.py",
-        )
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        raw = io.BytesIO()
-        wrapper = io.TextIOWrapper(raw, encoding="cp950", newline="")
-        with patch.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
-            module.write_stdout('{"text": "你嘅驗證碼😀"}', stream=wrapper)
-        wrapper.flush()
-        self.assertEqual(wrapper.encoding, "cp950")
-        decoded = raw.getvalue().decode("cp950")
-        self.assertEqual(decoded, '{"text": "你\\u5605驗證碼\\ud83d\\ude00"}\n')
-        self.assertEqual(json.loads(decoded), {"text": "你嘅驗證碼😀"})
-
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:
             import pii_mask_head as mh
@@ -2021,15 +1719,6 @@ class RegressionFixTests(unittest.TestCase):
 
         spaced_fps = "轉數快 1234 5678"
         self.assertEqual(_covered(spaced_fps, serve.find_mask_spans(spaced_fps)), "1234 5678")
-
-    def test_pii_mask_data_includes_rare_surnames_and_urls(self):
-        import pii_mask_data as data
-
-        self.assertIn("歐", data._TRAIN_SURNAMES)
-        self.assertIn("司", data._TEST_SURNAMES)
-        samples = data.generate_split("train", 200, seed=7)
-        joined = "\n".join(row["text"] for row in samples)
-        self.assertIn("http", joined)
 
     def test_http_rejects_invalid_utf8_and_chunked_encoding(self):
         import http.client

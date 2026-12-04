@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	_ "modernc.org/sqlite"
 )
 
@@ -162,6 +163,7 @@ type WhatsmeowBridge struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	fetchContactsFn   func(ctx context.Context, fullSync bool) error
+	sendMessageFn     func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error)
 	contactFetchMu    sync.Mutex
 	contactWritesMu   sync.RWMutex
 	contactWrites     *contactWriteObserver
@@ -280,6 +282,10 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
 	bridge.fetchContactsFn = bridge.fetchContactAppState
+	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+		resp, err := cli.SendMessage(ctx, to, msg)
+		return string(resp.ID), err
+	}
 	cli.AddEventHandler(bridge.handleEvent)
 	return bridge, nil
 }
@@ -986,29 +992,110 @@ type extractedMessage struct {
 	isEdit         bool
 	editedTargetID string
 	isPollVote     bool
+	// content is the unwrapped message as received (for an edit, the edited
+	// content; view-once content stays wrapped), kept so the message can be forwarded.
+	content *waE2E.Message
 }
 
+// unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
+// message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	cur := msg
-	for cur != nil {
-		switch {
-		case cur.GetDeviceSentMessage().GetMessage() != nil:
-			cur = cur.GetDeviceSentMessage().GetMessage()
-		case cur.GetEphemeralMessage().GetMessage() != nil:
-			cur = cur.GetEphemeralMessage().GetMessage()
-		case cur.GetViewOnceMessage().GetMessage() != nil:
-			cur = cur.GetViewOnceMessage().GetMessage()
-		case cur.GetViewOnceMessageV2().GetMessage() != nil:
-			cur = cur.GetViewOnceMessageV2().GetMessage()
-		case cur.GetEditedMessage().GetMessage() != nil:
-			cur = cur.GetEditedMessage().GetMessage()
-		case cur.GetPollCreationMessageV4().GetMessage() != nil:
-			cur = cur.GetPollCreationMessageV4().GetMessage()
-		default:
-			return cur
+	content, _ := unwrapE2EEnvelopes(msg)
+	return content
+}
+
+// unwrapE2EEnvelopes returns the content inside every envelope and whether one
+// of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
+// envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
+// finds nothing is any other FutureProofMessage envelope (album children,
+// spoilers, polls V4, …) stripped by type, so every envelope UnwrapRaw exposes,
+// view-once included, still goes through UnwrapRaw.
+func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
+	viewOnce := false
+	for msg != nil {
+		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
+		viewOnce = viewOnce || evt.IsViewOnce
+		inner := evt.Message
+		if inner == msg {
+			inner = futureProofContent(msg)
+			if inner == nil {
+				return msg, viewOnce
+			}
 		}
+		msg = inner
 	}
-	return nil
+	return nil, viewOnce
+}
+
+var futureProofMessageName = (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+
+// futureProofContent returns the message inside a FutureProofMessage envelope set on msg, if any.
+func futureProofContent(msg *waE2E.Message) *waE2E.Message {
+	var inner *waE2E.Message
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil || fd.Message().FullName() != futureProofMessageName {
+			return true
+		}
+		inner = v.Message().Interface().(*waE2E.FutureProofMessage).GetMessage()
+		return inner == nil
+	})
+	return inner
+}
+
+var (
+	e2eMessageName = (&waE2E.Message{}).ProtoReflect().Descriptor().FullName()
+	mediaTypes     = map[protoreflect.FullName]string{
+		(&waE2E.ImageMessage{}).ProtoReflect().Descriptor().FullName():    "image",
+		(&waE2E.VideoMessage{}).ProtoReflect().Descriptor().FullName():    "video",
+		(&waE2E.DocumentMessage{}).ProtoReflect().Descriptor().FullName(): "document",
+	}
+)
+
+type captionedMedia interface {
+	GetCaption() string
+	GetContextInfo() *waE2E.ContextInfo
+}
+
+// mediaContent finds captioned media by its message type, so every field that
+// holds an image, video or document (instant media, video notes, …) is read.
+func mediaContent(msg *waE2E.Message) (extractedMessage, bool) {
+	var out extractedMessage
+	found := false
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil {
+			return true
+		}
+		msgType, ok := mediaTypes[fd.Message().FullName()]
+		if !ok {
+			return true
+		}
+		media := v.Message().Interface().(captionedMedia)
+		quotedID, isForwarded := extractContextMeta(media.GetContextInfo())
+		out = extractedMessage{msgType: msgType, body: media.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+		found = true
+		return false
+	})
+	return out, found
+}
+
+// nestedMessage returns a whole message carried inside msg's content, such as
+// the note of a payment request or the body of a comment.
+func nestedMessage(msg *waE2E.Message) *waE2E.Message {
+	var nested *waE2E.Message
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil || fd.IsList() || fd.IsMap() {
+			return true
+		}
+		v.Message().Range(func(inner protoreflect.FieldDescriptor, iv protoreflect.Value) bool {
+			if inner.Message() == nil || inner.Message().FullName() != e2eMessageName || inner.IsList() {
+				return true
+			}
+			nested = iv.Message().Interface().(*waE2E.Message)
+			return false
+		})
+		return nested == nil
+	})
+	return nested
 }
 
 func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded bool) {
@@ -1019,10 +1106,22 @@ func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded boo
 }
 
 func extractMessageContent(raw *waE2E.Message) extractedMessage {
-	msg := unwrapE2EMessage(raw)
+	msg, viewOnce := unwrapE2EEnvelopes(raw)
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
+	out := extractContent(msg)
+	switch {
+	case out.isEdit:
+	case viewOnce:
+		out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
+	default:
+		out.content = msg
+	}
+	return out
+}
+
+func extractContent(msg *waE2E.Message) extractedMessage {
 	if msg.GetPollUpdateMessage() != nil {
 		return extractedMessage{msgType: "poll_vote", isPollVote: true}
 	}
@@ -1036,6 +1135,7 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 				isForwarded:    inner.isForwarded,
 				isEdit:         true,
 				editedTargetID: pm.GetKey().GetID(),
+				content:        inner.content,
 			}
 		}
 		return extractedMessage{msgType: "protocol"}
@@ -1052,17 +1152,8 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 			isForwarded: isForwarded,
 		}
 	}
-	if img := msg.GetImageMessage(); img != nil {
-		quotedID, isForwarded := extractContextMeta(img.GetContextInfo())
-		return extractedMessage{msgType: "image", body: img.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
-	}
-	if vid := msg.GetVideoMessage(); vid != nil {
-		quotedID, isForwarded := extractContextMeta(vid.GetContextInfo())
-		return extractedMessage{msgType: "video", body: vid.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
-	}
-	if doc := msg.GetDocumentMessage(); doc != nil {
-		quotedID, isForwarded := extractContextMeta(doc.GetContextInfo())
-		return extractedMessage{msgType: "document", body: doc.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+	if media, ok := mediaContent(msg); ok {
+		return media
 	}
 	if msg.GetAudioMessage() != nil {
 		return extractedMessage{msgType: "audio"}
@@ -1072,6 +1163,9 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 	}
 	if structured, ok := extractStructuredMessage(msg); ok {
 		return structured
+	}
+	if nested := nestedMessage(msg); nested != nil {
+		return extractMessageContent(nested)
 	}
 	return extractedMessage{msgType: "unknown"}
 }
@@ -1096,9 +1190,12 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	senderID := canonicalJID(evt.Info.Sender)
 	isGroup := evt.Info.IsGroup
 	isChannel := evt.Info.Chat.Server == types.NewsletterServer
-	// Group and channel traffic is ignored by the bot; publishing it would only crowd DMs
-	// out of the SSE replay ring and journal.
-	publish := !isGroup && !isChannel
+	// The bot only acts on DMs. Storing or publishing group and channel traffic would only
+	// crowd DMs out of the message cache (archive ranges, forwards, edit lookups), the SSE
+	// replay ring and the journal.
+	if isGroup || isChannel {
+		return
+	}
 
 	if extracted.isEdit {
 		targetID := extracted.editedTargetID
@@ -1106,8 +1203,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			targetID = string(evt.Info.ID)
 		}
 		var prevBody any
+		var prevContent []byte
 		if prev, found, err := b.store.GetMessage(ctx, targetID); err == nil && found {
 			prevBody = prev.Body
+			prevContent = prev.Content
 		}
 		_ = b.store.SaveMessage(ctx, StoredMessage{
 			ID:        targetID,
@@ -1117,10 +1216,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			MsgType:   extracted.msgType,
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
+			Content:   marshalContent(editedContent(prevContent, extracted.content)),
 		})
-		if !publish {
-			return
-		}
 		b.hub.Publish(BridgeEvent{
 			Type: "message_edit",
 			Data: map[string]any{
@@ -1153,6 +1250,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		MsgType:   extracted.msgType,
 		Body:      extracted.body,
 		Timestamp: evt.Info.Timestamp,
+		Content:   marshalContent(storableContent(extracted.content)),
 	})
 
 	payload := map[string]any{
@@ -1169,9 +1267,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
-	}
-	if !publish {
-		return
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})
@@ -1398,13 +1493,13 @@ func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (st
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
 	}
-	resp, err := b.client.SendMessage(ctx, target, &waE2E.Message{
+	id, err := b.sendMessageFn(ctx, target, &waE2E.Message{
 		Conversation: proto.String(text),
 	})
 	if err != nil {
 		return "", fmt.Errorf("send text: %w", err)
 	}
-	return string(resp.ID), nil
+	return id, nil
 }
 
 func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error) {
@@ -1420,11 +1515,10 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		selectable = 0
 	}
 	msg := b.client.BuildPollCreation(name, options, selectable)
-	resp, err := b.client.SendMessage(ctx, target, msg)
+	pollID, err := b.sendMessageFn(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("send poll: %w", err)
 	}
-	pollID := string(resp.ID)
 	if err := b.store.SavePollOptions(ctx, pollID, canonicalJID(target), options); err != nil {
 		b.log.Warnf("failed to persist poll options for %s: %v", pollID, err)
 	}
@@ -1443,25 +1537,18 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 	if err != nil {
 		return "", err
 	}
-	if !found {
+	if !found || len(stored.Content) == 0 {
 		return "", fmt.Errorf("%w: message %s not cached", errNotFound, messageID)
 	}
-	if stored.MsgType != "" && stored.MsgType != "chat" {
-		return "", fmt.Errorf("%w: cannot forward %s attachment as text", errUnsupportedMedia, stored.MsgType)
+	msg, err := forwardedCopy(stored.Content)
+	if err != nil {
+		return "", err
 	}
-	resp, err := b.client.SendMessage(ctx, target, &waE2E.Message{
-		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String(stored.Body),
-			ContextInfo: &waE2E.ContextInfo{
-				IsForwarded:     proto.Bool(true),
-				ForwardingScore: proto.Uint32(1),
-			},
-		},
-	})
+	id, err := b.sendMessageFn(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("forward message: %w", err)
 	}
-	return string(resp.ID), nil
+	return id, nil
 }
 
 func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archived bool) error {

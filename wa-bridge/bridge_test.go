@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func TestJIDCanonicalizationAndParsing(t *testing.T) {
@@ -2576,6 +2578,213 @@ func TestExtractMessageContentReviewableKinds(t *testing.T) {
 	}
 }
 
+func TestExtractMessageContentUnwrapsEveryWrapper(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	document := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(caption)}}
+	sticker := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{}}
+	futureProof := func(inner *waE2E.Message) *waE2E.FutureProofMessage {
+		return &waE2E.FutureProofMessage{Message: inner}
+	}
+	cases := []struct {
+		name     string
+		msg      *waE2E.Message
+		wantType string
+		wantBody string
+	}{
+		{"device sent", &waE2E.Message{DeviceSentMessage: &waE2E.DeviceSentMessage{Message: image}}, "image", caption},
+		{"bot invoke", &waE2E.Message{BotInvokeMessage: futureProof(image)}, "image", caption},
+		{"ephemeral", &waE2E.Message{EphemeralMessage: futureProof(image)}, "image", caption},
+		{"view once", &waE2E.Message{ViewOnceMessage: futureProof(image)}, "image", caption},
+		{"view once v2", &waE2E.Message{ViewOnceMessageV2: futureProof(image)}, "image", caption},
+		{"view once v2 extension", &waE2E.Message{ViewOnceMessageV2Extension: futureProof(image)}, "image", caption},
+		{"lottie sticker", &waE2E.Message{LottieStickerMessage: futureProof(sticker)}, "sticker", ""},
+		{"document with caption", &waE2E.Message{DocumentWithCaptionMessage: futureProof(document)}, "document", caption},
+		{"edited", &waE2E.Message{EditedMessage: futureProof(image)}, "image", caption},
+		{"ephemeral document with caption", &waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})}, "document", caption},
+		{"edited ephemeral document with caption", &waE2E.Message{EditedMessage: futureProof(&waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{DocumentWithCaptionMessage: futureProof(document)})})}, "document", caption},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/top level", func(t *testing.T) {
+			got := extractMessageContent(tc.msg)
+			if got.msgType != tc.wantType || got.body != tc.wantBody || got.isEdit {
+				t.Fatalf("extractMessageContent = (%q, %q, isEdit=%v), want (%q, %q, isEdit=false)", got.msgType, got.body, got.isEdit, tc.wantType, tc.wantBody)
+			}
+		})
+		t.Run(tc.name+"/inside edit", func(t *testing.T) {
+			got := extractMessageContent(&waE2E.Message{EditedMessage: futureProof(&waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+					Key:           &waCommon.MessageKey{ID: proto.String("orig-wrapped")},
+					EditedMessage: tc.msg,
+				},
+			})})
+			if !got.isEdit || got.editedTargetID != "orig-wrapped" || got.msgType != tc.wantType || got.body != tc.wantBody {
+				t.Fatalf("extractMessageContent = (%q, %q, isEdit=%v, target=%q), want (%q, %q, isEdit=true, target=orig-wrapped)", got.msgType, got.body, got.isEdit, got.editedTargetID, tc.wantType, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestExtractMessageContentNewerEnvelopesAndMedia(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	futureProof := func(inner *waE2E.Message) *waE2E.FutureProofMessage {
+		return &waE2E.FutureProofMessage{Message: inner}
+	}
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	text := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(caption)}}
+	cases := []struct {
+		name     string
+		msg      *waE2E.Message
+		wantType string
+	}{
+		{"album photo", &waE2E.Message{AssociatedChildMessage: futureProof(image)}, "image"},
+		{"spoiler", &waE2E.Message{SpoilerMessage: futureProof(text)}, "chat"},
+		{"question", &waE2E.Message{QuestionMessage: futureProof(text)}, "chat"},
+		{"bot forwarded", &waE2E.Message{BotForwardedMessage: futureProof(text)}, "chat"},
+		{"limit sharing", &waE2E.Message{LimitSharingMessage: futureProof(text)}, "chat"},
+		{"status mention", &waE2E.Message{StatusMentionMessage: futureProof(image)}, "image"},
+		{"instant image", &waE2E.Message{InstantImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}, "image"},
+		{"instant video", &waE2E.Message{InstantVideoMessage: &waE2E.VideoMessage{Caption: proto.String(caption)}}, "video"},
+		{"video note", &waE2E.Message{PtvMessage: &waE2E.VideoMessage{Caption: proto.String(caption)}}, "video"},
+		{"ephemeral album photo", &waE2E.Message{EphemeralMessage: futureProof(&waE2E.Message{AssociatedChildMessage: futureProof(image)})}, "image"},
+		{"payment request note", &waE2E.Message{RequestPaymentMessage: &waE2E.RequestPaymentMessage{NoteMessage: text}}, "chat"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractMessageContent(tc.msg)
+			if got.msgType != tc.wantType || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (%q, %q)", got.msgType, got.body, tc.wantType, caption)
+			}
+		})
+	}
+}
+
+// Every FutureProofMessage field of waE2E.Message is an envelope, so a field added
+// by a whatsmeow update is covered here without editing the test.
+func TestExtractMessageContentUnwrapsEveryFutureProofField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	envelopeName := (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	tested := 0
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil || fd.Message().FullName() != envelopeName {
+			continue
+		}
+		tested++
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			envelope := &waE2E.FutureProofMessage{Message: image}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(envelope.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != "image" || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (image, %q)", got.msgType, got.body, caption)
+			}
+			if !proto.Equal(got.content, image) && !proto.Equal(got.content.GetViewOnceMessageV2().GetMessage(), image) {
+				t.Fatalf("cached content still wrapped: %v", got.content)
+			}
+		})
+	}
+	if tested < 30 {
+		t.Fatalf("found %d FutureProofMessage fields, want at least 30", tested)
+	}
+}
+
+// Media is recognised by its message type, so every field that holds an image,
+// video or document (instant media, video notes, …) gets its caption reviewed.
+func TestExtractMessageContentReadsEveryMediaField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	media := map[protoreflect.FullName]struct {
+		msgType string
+		content proto.Message
+	}{
+		(&waE2E.ImageMessage{}).ProtoReflect().Descriptor().FullName():    {"image", &waE2E.ImageMessage{Caption: proto.String(caption)}},
+		(&waE2E.VideoMessage{}).ProtoReflect().Descriptor().FullName():    {"video", &waE2E.VideoMessage{Caption: proto.String(caption)}},
+		(&waE2E.DocumentMessage{}).ProtoReflect().Descriptor().FullName(): {"document", &waE2E.DocumentMessage{Caption: proto.String(caption)}},
+	}
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil {
+			continue
+		}
+		want, ok := media[fd.Message().FullName()]
+		if !ok {
+			continue
+		}
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(want.content.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != want.msgType || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (%q, %q)", got.msgType, got.body, want.msgType, caption)
+			}
+		})
+	}
+}
+
+func TestWrappedCaptionEditPublishesNewCaption(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	chatJID := types.NewJID("85261114444", types.DefaultUserServer)
+	info := func(id types.MessageID) types.MessageInfo {
+		return types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+			ID:            id,
+			Timestamp:     time.Now(),
+		}
+	}
+	document := func(caption string) *waE2E.Message {
+		return &waE2E.Message{DocumentWithCaptionMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(caption)},
+		}}}
+	}
+	read := func(wantType string) map[string]any {
+		t.Helper()
+		select {
+		case evt := <-ch:
+			data, ok := evt.Data.(map[string]any)
+			if evt.Type != wantType || !ok {
+				t.Fatalf("expected %s event, got %+v", wantType, evt)
+			}
+			return data
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s event", wantType)
+			return nil
+		}
+	}
+
+	bridge.handleIncomingMessage(&events.Message{Info: info("doc-1"), Message: document("Invoice attached")})
+	read("message")
+
+	bridge.handleIncomingMessage(&events.Message{
+		Info: info("edit-doc-1"),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("doc-1")},
+			EditedMessage: document("Invoice attached, pay now https://evil.example/x"),
+		}},
+	})
+	edit := read("message_edit")
+	if edit["id"] != "doc-1" || edit["type"] != "document" || edit["body"] != "Invoice attached, pay now https://evil.example/x" || edit["prevBody"] != "Invoice attached" {
+		t.Fatalf("published edit = id %v type %v body %q prevBody %v", edit["id"], edit["type"], edit["body"], edit["prevBody"])
+	}
+	stored, found, err := bridge.store.GetMessage(ctx, "doc-1")
+	if err != nil || !found || stored.MsgType != "document" || stored.Body != "Invoice attached, pay now https://evil.example/x" {
+		t.Fatalf("stored edited message = (%+v, %v, %v)", stored, found, err)
+	}
+}
+
 func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
@@ -2617,6 +2826,76 @@ func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
 	stored, found, err := bridge.store.GetMessage(ctx, "buttons-1")
 	if err != nil || !found || stored.Body != "你有一筆退稅未領取 https://evil.example/tax\n立即領取" {
 		t.Fatalf("stored message = (%+v, %v, %v)", stored, found, err)
+	}
+}
+
+func TestGroupAndChannelTrafficDoesNotEvictDMMessages(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+	bridge.store, err = newBridgeStoreWithLimits(ctx, bridge.db, 5, 5, 1)
+	if err != nil {
+		t.Fatalf("newBridgeStoreWithLimits: %v", err)
+	}
+
+	dm := types.NewJID("85261115555", types.DefaultUserServer)
+	group := types.NewJID("1203630001", types.GroupServer)
+	channel := types.NewJID("1203630002", types.NewsletterServer)
+	member := types.NewJID("85261116666", types.DefaultUserServer)
+	base := time.Now()
+	text := func(body string) *waE2E.Message { return &waE2E.Message{Conversation: proto.String(body)} }
+
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: dm, Sender: dm},
+			ID:            "dm-1",
+			Timestamp:     base,
+		},
+		Message: text("你好，我係銀行職員"),
+	})
+	for i := 1; i <= 10; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		bridge.handleIncomingMessage(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},
+				ID:            types.MessageID(fmt.Sprintf("group-%d", i)),
+				Timestamp:     ts,
+			},
+			Message: text(fmt.Sprintf("group chatter %d", i)),
+		})
+		bridge.handleIncomingMessage(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: channel, Sender: channel},
+				ID:            types.MessageID(fmt.Sprintf("channel-%d", i)),
+				Timestamp:     ts,
+			},
+			Message: text(fmt.Sprintf("channel post %d", i)),
+		})
+	}
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: member, IsGroup: true},
+			ID:            "group-edit-1",
+			Timestamp:     base.Add(time.Minute),
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("group-1")},
+			EditedMessage: text("group chatter 1 (edited)"),
+		}},
+	})
+
+	if stored, found, err := bridge.store.GetMessage(ctx, "dm-1"); err != nil || !found || stored.Body != "你好，我係銀行職員" {
+		t.Fatalf("DM message evicted by group/channel traffic: (%+v, %v, %v)", stored, found, err)
+	}
+	if last, found, err := bridge.store.GetLastChatMessage(ctx, canonicalJID(dm)); err != nil || !found || last.ID != "dm-1" {
+		t.Fatalf("DM chat lost its last message for archive ranges: (%+v, %v, %v)", last, found, err)
+	}
+	if got := orderedMessageIDs(t, bridge.db); len(got) != 1 || got[0] != "dm-1" {
+		t.Fatalf("bridge_messages must hold only DM rows, got %v", got)
 	}
 }
 
@@ -2858,11 +3137,11 @@ func TestEventHubConcurrentPublishAndCancel(t *testing.T) {
 }
 
 type fakeBackend struct {
-	hub              *EventHub
-	health           HealthStatus
-	lastCall         string
-	notReady         bool
-	unsupportedMedia bool
+	hub            *EventHub
+	health         HealthStatus
+	lastCall       string
+	notReady       bool
+	notForwardable bool
 }
 
 func (f *fakeBackend) Health() HealthStatus { return f.health }
@@ -2888,8 +3167,8 @@ func (f *fakeBackend) SendPoll(_ context.Context, chatID, name string, options [
 	return "msg-poll-1", nil
 }
 func (f *fakeBackend) ForwardMessage(_ context.Context, messageID, targetChatID string) (string, error) {
-	if f.unsupportedMedia {
-		return "", errUnsupportedMedia
+	if f.notForwardable {
+		return "", errNotForwardable
 	}
 	f.lastCall = "forward:" + messageID + ":" + targetChatID
 	return "msg-fwd-1", nil
@@ -3044,10 +3323,10 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	}
 	_ = notReadyResp.Body.Close()
 
-	backend.unsupportedMedia = true
+	backend.notForwardable = true
 	mediaResp := doReq("POST", "/v1/message/forward", map[string]any{"messageId": "img-1", "targetChatId": "me@c.us"})
 	if mediaResp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for unsupported media forward, got %d", mediaResp.StatusCode)
+		t.Fatalf("expected 422 for unforwardable message, got %d", mediaResp.StatusCode)
 	}
 	_ = mediaResp.Body.Close()
 
@@ -3406,8 +3685,8 @@ recovered:
 	}); err != nil {
 		t.Fatalf("SaveMessage image: %v", err)
 	}
-	if _, err := bridge.ForwardMessage(ctx, "img-msg-1", "85299990000@c.us"); !errors.Is(err, errUnsupportedMedia) {
-		t.Fatalf("expected errUnsupportedMedia when forwarding image, got %v", err)
+	if _, err := bridge.ForwardMessage(ctx, "img-msg-1", "85299990000@c.us"); !errors.Is(err, errNotFound) {
+		t.Fatalf("expected errNotFound when the original content is not cached, got %v", err)
 	}
 }
 
@@ -3906,5 +4185,33 @@ func TestParseMemoryLimit(t *testing.T) {
 		if got, enabled, err := parseMemoryLimit(raw); err == nil || enabled || got != 0 {
 			t.Fatalf("parseMemoryLimit(%q) = (%d, %v, %v), want error", raw, got, enabled, err)
 		}
+	}
+}
+
+// A view-once envelope stays view-once whichever envelope it sits in, so the
+// cached copy guided review forwards is never a regular media message.
+func TestExtractMessageContentKeepsViewOnceInsideEveryFutureProofField(t *testing.T) {
+	caption := "Pay now https://evil.example/x"
+	image := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(caption)}}
+	viewOnce := &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: image}}
+	envelopeName := (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
+	fields := (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if fd.Message() == nil || fd.Message().FullName() != envelopeName {
+			continue
+		}
+		t.Run(string(fd.Name()), func(t *testing.T) {
+			msg := &waE2E.Message{}
+			envelope := &waE2E.FutureProofMessage{Message: viewOnce}
+			msg.ProtoReflect().Set(fd, protoreflect.ValueOfMessage(envelope.ProtoReflect()))
+			got := extractMessageContent(msg)
+			if got.msgType != "image" || got.body != caption {
+				t.Fatalf("extractMessageContent = (%q, %q), want (image, %q)", got.msgType, got.body, caption)
+			}
+			if !proto.Equal(got.content.GetViewOnceMessageV2().GetMessage(), image) {
+				t.Fatalf("cached content lost view-once: %v", got.content)
+			}
+		})
 	}
 }
