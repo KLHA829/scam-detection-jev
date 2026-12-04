@@ -2,5 +2,5 @@
 # Reduces worker RAM without accuracy loss. Apple Silicon macOS 13 lacks compatible onnxruntime
 # wheels; use requirements.txt with JEVLIKE_BACKEND=torch on macOS 13.
 -r requirements.txt
-onnxruntime>=1.24.0,<2
+onnxruntime>=1.32.0,<2
 onnx>=1.23.2,<2
