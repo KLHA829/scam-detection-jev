@@ -361,6 +361,32 @@ class EnvDefaultTests(unittest.TestCase):
         self.assertEqual(serve.env_int("JEVLIKE_PORT_UNSET_FOR_TEST", 8766), 8766)
 
 
+class UnloadedEnvFileTests(unittest.TestCase):
+    def test_lists_jevlike_keys_set_in_env_file_but_not_exported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "# JEVLIKE_COMMENTED=1\n"
+                "JEVLIKE_MASK_CKPT=./models/x.pt\n"
+                "export JEVLIKE_DEVICE=cuda\n"
+                "JEVLIKE_EMPTY=\n"
+                "JEVLIKE_PORT=9001\n"
+                "LLM_REVIEW_API_KEY=secret\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"JEVLIKE_PORT": "9001"}):
+                os.environ.pop("JEVLIKE_MASK_CKPT", None)
+                os.environ.pop("JEVLIKE_DEVICE", None)
+                self.assertEqual(
+                    serve.unloaded_env_file_keys(env_file),
+                    ["JEVLIKE_MASK_CKPT", "JEVLIKE_DEVICE"],
+                )
+
+    def test_missing_env_file_needs_no_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(serve.unloaded_env_file_keys(Path(tmp) / ".env"), [])
+
+
 class PiiMaskLabelTests(unittest.TestCase):
     def test_order_reference_digits_are_not_training_otps(self):
         text = "訂單編號 20261127，三月十二日送到"
