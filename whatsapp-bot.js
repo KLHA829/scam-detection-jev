@@ -383,6 +383,7 @@ function attachHandlers(transport, deps) {
   transport.on('qr', (qr) => {
     if (activeAccountId !== null) {
       deps.recentContext?.clear?.();
+      deps.operator?.clearSetupPoll?.();
       activeAccountId = null;
     }
     log.info('scan QR to link WhatsApp Web');
@@ -402,6 +403,7 @@ function attachHandlers(transport, deps) {
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       deps.recentContext?.clear?.();
+      deps.operator?.clearSetupPoll?.();
     }
     if (currentAccountId) activeAccountId = currentAccountId;
     log.ok('WhatsApp client ready');

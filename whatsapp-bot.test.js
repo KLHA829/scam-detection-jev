@@ -544,4 +544,25 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     recentContext.push('85260009999@c.us', 'first msg to account B');
     assert.equal(recentContext.firstContact('85260009999@c.us'), true);
   });
+
+  it('clears a stranded unanswered setup poll when re-pairing so ready can re-send setup', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-setup-poll-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    const operator = createOperatorState({
+      env: {},
+      filePath: path.join(dir, 'mode.json'),
+    });
+    operator.rememberSetupPoll('old-poll-id');
+    assert.equal(operator.needsSetup(), false);
+
+    attachHandlers(transport, { operator });
+    transport.emit('ready');
+    assert.equal(operator.setupPollId(), 'old-poll-id');
+
+    transport.emit('qr', 'new-qr-code');
+    assert.equal(operator.setupPollId(), null);
+    assert.equal(operator.needsSetup(), true);
+  });
 });
