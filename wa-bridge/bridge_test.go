@@ -4285,3 +4285,265 @@ func TestExtractMessageContentKeepsViewOnceInsideEveryFutureProofField(t *testin
 		})
 	}
 }
+
+func waitForBridgeEvent(t *testing.T, ch <-chan BridgeEvent, wantType string, timeout time.Duration) BridgeEvent {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case evt, ok := <-ch:
+			if !ok {
+				t.Fatalf("event channel closed before receiving %q", wantType)
+			}
+			if evt.Type == wantType {
+				return evt
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %q event", wantType)
+		}
+	}
+}
+
+func TestStartRestartsPairingAfterQRTimeout(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+	bridge.pairingRetryDelay = 10 * time.Millisecond
+
+	var attemptsMu sync.Mutex
+	attempts := 0
+	bridge.startPairingAttemptFn = func(attemptCtx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+		attemptsMu.Lock()
+		attempts++
+		n := attempts
+		attemptsMu.Unlock()
+
+		switch n {
+		case 1:
+			ch := make(chan whatsmeow.QRChannelItem, 2)
+			ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-round-1"}
+			ch <- whatsmeow.QRChannelTimeout
+			close(ch)
+			return ch, nil
+		case 2:
+			return nil, errors.New("temporary dial failure")
+		case 3:
+			ch := make(chan whatsmeow.QRChannelItem, 2)
+			ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-round-2"}
+			ch <- whatsmeow.QRChannelSuccess
+			close(ch)
+			return ch, nil
+		default:
+			t.Errorf("unexpected extra pairing attempt %d after success", n)
+			ch := make(chan whatsmeow.QRChannelItem)
+			close(ch)
+			return ch, nil
+		}
+	}
+
+	subCh, unsub := bridge.Events().Subscribe(32)
+	defer unsub()
+
+	if err := bridge.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	firstQR := waitForBridgeEvent(t, subCh, "qr", 2*time.Second)
+	if got := firstQR.Data.(map[string]any)["qr"]; got != "qr-round-1" {
+		t.Fatalf("first qr = %v, want qr-round-1", got)
+	}
+	authFail := waitForBridgeEvent(t, subCh, "auth_failure", 2*time.Second)
+	if got := authFail.Data.(map[string]any)["reason"]; got != "timeout" {
+		t.Fatalf("auth_failure reason = %v, want timeout", got)
+	}
+	secondQR := waitForBridgeEvent(t, subCh, "qr", 2*time.Second)
+	if got := secondQR.Data.(map[string]any)["qr"]; got != "qr-round-2" {
+		t.Fatalf("second qr = %v, want qr-round-2", got)
+	}
+	waitForBridgeEvent(t, subCh, "authenticated", 2*time.Second)
+
+	bridge.pairingWG.Wait()
+	attemptsMu.Lock()
+	gotAttempts := attempts
+	attemptsMu.Unlock()
+	if gotAttempts != 3 {
+		t.Fatalf("pairing attempts = %d, want 3", gotAttempts)
+	}
+}
+
+func TestLoggedOutResetsDeviceAndRestartsPairing(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		preDeleteStore bool
+	}{
+		{name: "before_store_delete_finishes", preDeleteStore: false},
+		{name: "after_store_already_deleted", preDeleteStore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+			if err != nil {
+				t.Fatalf("NewWhatsmeowBridge: %v", err)
+			}
+			defer func() { _ = bridge.Close() }()
+			bridge.pairingRetryDelay = 10 * time.Millisecond
+			bridge.fetchContactsFn = func(context.Context, bool) error { return nil }
+
+			selfJID := types.NewJID("85291234567", types.DefaultUserServer)
+			bridge.client.Store.ID = &selfJID
+			bridge.client.Store.Account = &waAdv.ADVSignedDeviceIdentity{
+				Details:             []byte("details"),
+				AccountSignatureKey: make([]byte, 32),
+				AccountSignature:    make([]byte, 64),
+				DeviceSignature:     make([]byte, 64),
+			}
+			if err := bridge.client.Store.Save(ctx); err != nil {
+				t.Fatalf("save paired device: %v", err)
+			}
+			oldClient := bridge.currentClient()
+			bridge.handleEvent(&events.Connected{})
+
+			if tc.preDeleteStore {
+				if err := oldClient.Store.Delete(ctx); err != nil {
+					t.Fatalf("pre-delete store: %v", err)
+				}
+			}
+
+			var checkedNewClient sync.Mutex
+			var replacedClient bool
+			bridge.startPairingAttemptFn = func(attemptCtx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+				cur := bridge.currentClient()
+				if cur == nil || cur == oldClient {
+					return nil, errors.New("expected fresh whatsmeow client after logout")
+				}
+				if cur.Store == nil || cur.Store.ID != nil || cur.Store.Deleted {
+					return nil, fmt.Errorf("expected fresh unpaired store, got id=%v deleted=%v", cur.Store.ID, cur.Store.Deleted)
+				}
+				devs, err := bridge.container.GetAllDevices(attemptCtx)
+				if err != nil {
+					return nil, err
+				}
+				if len(devs) != 0 {
+					return nil, fmt.Errorf("expected stale logged-out devices deleted, found %d", len(devs))
+				}
+				checkedNewClient.Lock()
+				replacedClient = true
+				checkedNewClient.Unlock()
+
+				ch := make(chan whatsmeow.QRChannelItem, 2)
+				ch <- whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "qr-after-logout"}
+				ch <- whatsmeow.QRChannelSuccess
+				close(ch)
+				return ch, nil
+			}
+
+			subCh, unsub := bridge.Events().Subscribe(32)
+			defer unsub()
+
+			bridge.handleEvent(&events.LoggedOut{
+				OnConnect: false,
+				Reason:    events.ConnectFailureLoggedOut,
+			})
+
+			disc := waitForBridgeEvent(t, subCh, "disconnected", 2*time.Second)
+			if got := disc.Data.(map[string]any)["reason"]; got != events.ConnectFailureLoggedOut.String() {
+				t.Fatalf("disconnected reason = %v, want %q", got, events.ConnectFailureLoggedOut.String())
+			}
+			qrEvt := waitForBridgeEvent(t, subCh, "qr", 2*time.Second)
+			if got := qrEvt.Data.(map[string]any)["qr"]; got != "qr-after-logout" {
+				t.Fatalf("qr after logout = %v, want qr-after-logout", got)
+			}
+			waitForBridgeEvent(t, subCh, "authenticated", 2*time.Second)
+			bridge.pairingWG.Wait()
+
+			checkedNewClient.Lock()
+			ok := replacedClient
+			checkedNewClient.Unlock()
+			if !ok {
+				t.Fatal("startPairingAttemptFn did not observe replaced client")
+			}
+			if health := bridge.Health(); health.LoggedIn || health.Connected {
+				t.Fatalf("expected unpaired health after logout, got %+v", health)
+			}
+		})
+	}
+}
+
+func TestPairingStopsOnClientOutdatedAndShutdown(t *testing.T) {
+	t.Run("client_outdated_does_not_retry", func(t *testing.T) {
+		ctx := context.Background()
+		bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+		if err != nil {
+			t.Fatalf("NewWhatsmeowBridge: %v", err)
+		}
+		defer func() { _ = bridge.Close() }()
+		bridge.pairingRetryDelay = 10 * time.Millisecond
+
+		var mu sync.Mutex
+		attempts := 0
+		bridge.startPairingAttemptFn = func(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+			mu.Lock()
+			attempts++
+			mu.Unlock()
+			ch := make(chan whatsmeow.QRChannelItem, 1)
+			ch <- whatsmeow.QRChannelClientOutdated
+			close(ch)
+			return ch, nil
+		}
+
+		subCh, unsub := bridge.Events().Subscribe(32)
+		defer unsub()
+
+		if err := bridge.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		evt := waitForBridgeEvent(t, subCh, "auth_failure", 2*time.Second)
+		if got := evt.Data.(map[string]any)["reason"]; got != "err-client-outdated" {
+			t.Fatalf("auth_failure reason = %v, want err-client-outdated", got)
+		}
+		bridge.pairingWG.Wait()
+		mu.Lock()
+		gotAttempts := attempts
+		mu.Unlock()
+		if gotAttempts != 1 {
+			t.Fatalf("attempts = %d, want 1", gotAttempts)
+		}
+	})
+
+	t.Run("close_stops_active_pairing_loop", func(t *testing.T) {
+		ctx := context.Background()
+		bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+		if err != nil {
+			t.Fatalf("NewWhatsmeowBridge: %v", err)
+		}
+		bridge.pairingRetryDelay = time.Hour
+
+		started := make(chan struct{})
+		bridge.startPairingAttemptFn = func(context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+			ch := make(chan whatsmeow.QRChannelItem, 1)
+			ch <- whatsmeow.QRChannelTimeout
+			close(ch)
+			close(started)
+			return ch, nil
+		}
+
+		if err := bridge.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		<-started
+		done := make(chan error, 1)
+		go func() { done <- bridge.Close() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked on pairing loop")
+		}
+	})
+}
