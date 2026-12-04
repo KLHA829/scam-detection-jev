@@ -160,6 +160,18 @@ conditional:
   ]);
 });
 
+test('parsePolicyYaml keeps the strict scalar types of the original subset', () => {
+  assert.deepEqual(parsePolicyYaml('a: 0x10\nb: True\nc: 1e3\nd: -x\ne: "1"\nf:\n'), {
+    a: '0x10',
+    b: 'True',
+    c: '1e3',
+    d: '-x',
+    e: '1',
+    f: null,
+  });
+  assert.throws(() => parsePolicyYaml('a: 99999999999999999999\n'), /Line 1: integer is outside the safe numeric range/);
+});
+
 test('parsePolicyYaml handles CRLF and blank lines', () => {
   const parsed = parsePolicyYaml('version: 1\r\n\r\nlimits:\r\n  concurrency: 2\r\n');
   assert.deepEqual(parsed, { version: 1, limits: { concurrency: 2 } });
@@ -198,6 +210,10 @@ test('parsePolicyYaml rejects malformed YAML with line numbers', () => {
     ['bare dash without space', 'items:\n  -foo\n'],
     ['mapping line missing colon', 'version 1\n'],
     ['empty document', '# only a comment\n\n'],
+    ['multi-line plain scalar', 'version: 1\n  more\n'],
+    ['multi-line quoted scalar', 'version: "a\n  b"\n'],
+    ['scalar value on the next line', 'version:\n  1\n'],
+    ['empty sequence item', 'items:\n  -\n'],
   ];
   for (const [label, source] of cases) {
     assert.throws(() => parsePolicyYaml(source), /Line \d+:/, label);
