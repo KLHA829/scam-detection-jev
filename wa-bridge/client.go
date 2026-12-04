@@ -169,7 +169,7 @@ type WhatsmeowBridge struct {
 	fetchContactsFn       func(ctx context.Context, fullSync bool) error
 	sendMessageFn         func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error)
 	startPairingAttemptFn func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
-	resetClientFn         func(ctx context.Context) error
+	resetClientFn         func(ctx context.Context, resetAccountState bool) error
 	contactFetchMu        sync.Mutex
 	contactWritesMu       sync.RWMutex
 	contactWrites         *contactWriteObserver
@@ -409,7 +409,7 @@ func (b *WhatsmeowBridge) pairingBaseDelay() time.Duration {
 	return defaultPairingRetryDelay
 }
 
-func (b *WhatsmeowBridge) hasStoredSession() bool {
+func (b *WhatsmeowBridge) hasStoredSession(ctx context.Context) bool {
 	b.mu.RLock()
 	cli := b.client
 	loggedIn := b.loggedIn
@@ -417,7 +417,14 @@ func (b *WhatsmeowBridge) hasStoredSession() bool {
 	if loggedIn {
 		return true
 	}
-	return cli != nil && cli.Store != nil && !cli.Store.Deleted && cli.Store.ID != nil
+	if cli == nil || cli.Store == nil || cli.Store.Deleted || cli.Store.ID == nil {
+		return false
+	}
+	if b.container != nil {
+		dev, err := b.container.GetDevice(ctx, *cli.Store.ID)
+		return err == nil && dev != nil
+	}
+	return true
 }
 
 func (b *WhatsmeowBridge) isClientDeleted() bool {
@@ -488,11 +495,27 @@ func (b *WhatsmeowBridge) startPairingAttempt(ctx context.Context) (<-chan whats
 	return qrChan, nil
 }
 
-func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context) error {
+func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context, resetAccountState bool) error {
 	oldCli := b.currentClient()
 	if oldCli != nil {
 		oldCli.RemoveEventHandlers()
 		oldCli.Disconnect()
+	}
+	if resetAccountState {
+		if b.store != nil {
+			newStoreID, err := b.store.ResetAccountState(ctx)
+			if err != nil {
+				return fmt.Errorf("reset bridge account state: %w", err)
+			}
+			b.mu.Lock()
+			b.storeID = newStoreID
+			b.mu.Unlock()
+		}
+		if b.hub != nil {
+			if err := b.hub.ResetForNewSession(ctx); err != nil {
+				return fmt.Errorf("reset event hub for new session: %w", err)
+			}
+		}
 	}
 	if b.container == nil {
 		return nil
@@ -525,6 +548,10 @@ func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context) error {
 	b.contactWritesMu.Unlock()
 	b.archiveMu.Lock()
 	b.rawChatSettings = nil
+	if resetAccountState {
+		b.putArchiveQueue = make(map[string][]putArchiveTransition)
+		b.archiveSyncPending = make(map[string]bool)
+	}
 	b.archiveMu.Unlock()
 	b.ensureContactWritesWrapped()
 	b.ensureChatSettingsWrapped()
@@ -540,7 +567,7 @@ func (b *WhatsmeowBridge) restartPairingAfterLogout() {
 		return
 	}
 	b.pairingWG.Add(1)
-	go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, nil, true)
+	go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, nil, true, true)
 }
 
 func (b *WhatsmeowBridge) sleepPairingBackoff(ctx context.Context, d time.Duration) bool {
@@ -564,6 +591,7 @@ func (b *WhatsmeowBridge) runPairingLoop(
 	gen uint64,
 	qrChan <-chan whatsmeow.QRChannelItem,
 	resetFirst bool,
+	resetAccountState bool,
 ) {
 	defer b.pairingWG.Done()
 	defer b.finishPairingLoop(gen, loopCancel, stopAfter)
@@ -584,13 +612,14 @@ func (b *WhatsmeowBridge) runPairingLoop(
 			}
 			var err error
 			if resetFirst && b.resetClientFn != nil {
-				err = b.resetClientFn(loopCtx)
+				err = b.resetClientFn(loopCtx, resetAccountState)
 				if err == nil {
 					resetFirst = false
+					resetAccountState = false
 				}
 			}
 			if err == nil {
-				if b.hasStoredSession() {
+				if b.hasStoredSession(loopCtx) {
 					b.pairingOpMu.Unlock()
 					return
 				}
@@ -600,7 +629,10 @@ func (b *WhatsmeowBridge) runPairingLoop(
 
 			if err != nil {
 				if errors.Is(err, whatsmeow.ErrQRStoreContainsID) {
-					return
+					if b.hasStoredSession(loopCtx) {
+						return
+					}
+					resetFirst = true
 				}
 				if errors.Is(err, store.ErrDeviceDeleted) {
 					resetFirst = true
@@ -655,6 +687,9 @@ func (b *WhatsmeowBridge) runPairingLoop(
 						Data: map[string]any{"reason": item.Event},
 					})
 				case whatsmeow.QRChannelEventError:
+					// Pairing errors (e.g. failed Store.Save) can leave cli.Store.ID set
+					// in memory without a persisted device; reset to a clean device before retrying.
+					resetFirst = true
 					reason := item.Event
 					if item.Error != nil {
 						reason = item.Error.Error()
@@ -664,7 +699,7 @@ func (b *WhatsmeowBridge) runPairingLoop(
 						Data: map[string]any{"reason": reason},
 					})
 				case whatsmeow.QRChannelErrUnexpectedEvent.Event:
-					if b.hasStoredSession() {
+					if b.hasStoredSession(loopCtx) {
 						shouldStop = true
 					} else if b.isClientDeleted() {
 						resetFirst = true
@@ -679,7 +714,7 @@ func (b *WhatsmeowBridge) runPairingLoop(
 		}
 
 		qrChan = nil
-		if loopCtx.Err() != nil || shouldStop || b.hasStoredSession() {
+		if loopCtx.Err() != nil || shouldStop || (!resetFirst && b.hasStoredSession(loopCtx)) {
 			return
 		}
 		if sawCode {
@@ -718,7 +753,7 @@ func (b *WhatsmeowBridge) Start(ctx context.Context) error {
 			return err
 		}
 		b.pairingWG.Add(1)
-		go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, qrChan, false)
+		go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, qrChan, false, false)
 		return nil
 	}
 	connectCtx := b.ctx
@@ -872,6 +907,7 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 	connected := b.connected
 	loggedIn := b.loggedIn
 	contactsSynced := b.contactsSynced
+	storeID := b.storeID
 	b.mu.RUnlock()
 
 	selfWid, selfLid := b.selfJIDs()
@@ -889,7 +925,7 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 		ContactsSynced: contactsSynced,
 		SelfWid:        selfWid,
 		SelfLid:        selfLid,
-		StoreID:        b.storeID,
+		StoreID:        storeID,
 	}
 }
 
