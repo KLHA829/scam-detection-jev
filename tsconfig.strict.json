@@ -8,6 +8,7 @@
     "lib/action-notice.js",
     "lib/context-llm.js",
     "lib/jevlike-client.js",
+    "lib/json-body.js",
     "lib/link-rules.js",
     "lib/malicious-hosts.js",
     "lib/operator-commands.js",
@@ -15,6 +16,7 @@
     "lib/review-queue.js",
     "lib/self-chat.js",
     "lib/wa-actions.js",
+    "lib/wa-transport/whatsmeow.js",
     "stub-jevlike.js"
   ]
 }
