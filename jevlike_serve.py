@@ -983,7 +983,7 @@ def authorized(handler: BaseHTTPRequestHandler) -> bool:
         return False
     return hmac.compare_digest(
         header.encode("utf-8"),
-        f"Bearer {key}".encode("utf-8"),
+        f"Bearer {key}".encode(),
     )
 
 
