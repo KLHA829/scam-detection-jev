@@ -35,3 +35,4 @@ models/*.onnx
 data/corpus/raw/
 
 graphify-out/
+coverage/
