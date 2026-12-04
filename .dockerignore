@@ -6,7 +6,6 @@ node_modules
 .venv
 .cursor
 models
-data/corpus
 test
 *.test.js
 blocks.jsonl

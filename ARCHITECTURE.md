@@ -136,12 +136,9 @@ rejects and requires owner approval (see `factory-policy.yaml`):
   fails when the FP set changes.
 - `fixtures/review-eval-smoke.json` — mask→LLM transport smoke run in CI
   (`node scripts/review-eval.js --llm dry --mode all`).
-- `fixtures/pii-mask-eval.json` and `scripts/eval_pii_mask.py` — lab-only PII
-  mask eval; not in offline CI.
-- `data/corpus/normalized/*.jsonl` — committed train/dev/holdout corpus
-  (UCI SMS, vanila434 elder-safety; schema and split policy in
-  `data/corpus/README.md`). Kept separate from the formal 366-row WhatsApp
-  eval corpus referenced there.
+- PII mask training, `fixtures/pii-mask-eval.json`, `scripts/eval_pii_mask.py`,
+  and the train/dev/holdout corpus (`data/corpus/`) live in
+  [scam-detection-jev-lab](https://github.com/KLHA829/scam-detection-jev-lab); none of it runs on the live bot.
 - `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`,
   `scripts/ci-static-gates.js` — lock the AGENTS.md invariants in CI.
 - `data/malicious-hosts.json`, `data/threat-feed-hosts.json` — curated
