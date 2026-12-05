@@ -674,3 +674,54 @@ func (s *BridgeStore) DeleteMeta(ctx context.Context, key string) error {
 	}
 	return nil
 }
+
+// ResetAccountState clears all account-scoped state (cached messages, polls,
+// archive state, bot contact labels, unreconciled markers, event journal, and
+// non-store_id metadata) and rotates store_id so SSE clients discard any
+// cursor from the logged-out account.
+func (s *BridgeStore) ResetAccountState(ctx context.Context) (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate store id: %w", err)
+	}
+	newID := hex.EncodeToString(buf[:])
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin account reset tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	statements := []string{
+		`DELETE FROM bridge_event_journal`,
+		`DELETE FROM bridge_messages`,
+		`DELETE FROM bridge_polls`,
+		`DELETE FROM bridge_archive_state`,
+		`DELETE FROM bridge_bot_contact_labels`,
+		`DELETE FROM bridge_unreconciled_contacts`,
+		`DELETE FROM bridge_meta WHERE key != ?`,
+	}
+	for i, stmt := range statements {
+		var execErr error
+		if i == len(statements)-1 {
+			_, execErr = tx.ExecContext(ctx, stmt, metaKeyStoreID)
+		} else {
+			_, execErr = tx.ExecContext(ctx, stmt)
+		}
+		if execErr != nil {
+			return "", fmt.Errorf("reset account state (%d): %w", i, execErr)
+		}
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO bridge_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		metaKeyStoreID, newID,
+	); err != nil {
+		return "", fmt.Errorf("rotate store id: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit account reset tx: %w", err)
+	}
+	return newID, nil
+}
