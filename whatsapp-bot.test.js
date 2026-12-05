@@ -489,3 +489,120 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     assert.match(String(sent[0]), /模型講解/);
   });
 });
+
+describe('attachHandlers cross-account re-pair isolation', () => {
+  function makeEmitterTransport(initialWid) {
+    const handlers = new Map();
+    let wid = initialWid;
+    return {
+      on(event, fn) {
+        const list = handlers.get(event) || [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of handlers.get(event) || []) fn(...args);
+      },
+      setSelfWid(next) {
+        wid = next;
+      },
+      getSelfWid() {
+        return wid;
+      },
+    };
+  }
+
+  it('clears recentContext when returning to qr after an active account', () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    const recentContext = createRecentContext({ limit: 6 });
+    attachHandlers(transport, { recentContext });
+
+    transport.emit('ready');
+    recentContext.push('85260009999@c.us', 'first msg to account A');
+    recentContext.push('85260009999@c.us', 'second msg to account A');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), false);
+
+    transport.emit('qr', 'new-qr-code');
+    recentContext.push('85260009999@c.us', 'first msg to account B');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), true);
+  });
+
+  it('clears recentContext when ready fires for a different account without qr', () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    const recentContext = createRecentContext({ limit: 6 });
+    attachHandlers(transport, { recentContext });
+
+    transport.emit('ready');
+    recentContext.push('85260009999@c.us', 'first msg to account A');
+    recentContext.push('85260009999@c.us', 'second msg to account A');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), false);
+
+    transport.setSelfWid('85222222222@c.us');
+    transport.emit('ready');
+    recentContext.push('85260009999@c.us', 'first msg to account B');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), true);
+  });
+
+  it('clears a stranded unanswered setup poll when re-pairing so ready can re-send setup', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-setup-poll-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    const operator = createOperatorState({
+      env: {},
+      filePath: path.join(dir, 'mode.json'),
+    });
+    operator.rememberSetupPoll('old-poll-id');
+    assert.equal(operator.needsSetup(), false);
+
+    attachHandlers(transport, { operator });
+    transport.emit('ready');
+    assert.equal(operator.setupPollId(), 'old-poll-id');
+
+    transport.emit('qr', 'new-qr-code');
+    assert.equal(operator.setupPollId(), null);
+    assert.equal(operator.needsSetup(), true);
+  });
+
+  it('keeps an already-chosen mode poll on re-pair and does not block QR when clearSetupPoll throws', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-chosen-mode-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+
+    const transport1 = makeEmitterTransport('85211111111@c.us');
+    const operator = createOperatorState({
+      env: {},
+      filePath: path.join(dir, 'mode.json'),
+    });
+    operator.rememberSetupPoll('chosen-poll-id');
+    operator.choose('auto');
+    attachHandlers(transport1, { operator });
+    transport1.emit('ready');
+    transport1.emit('qr', 'relink-qr');
+    assert.equal(operator.setupPollId(), 'chosen-poll-id');
+    assert.equal(operator.needsSetup(), false);
+
+    const transport2 = makeEmitterTransport('85211111111@c.us');
+    const recentContext = createRecentContext({ limit: 6 });
+    attachHandlers(transport2, {
+      recentContext,
+      operator: {
+        pinned: () => false,
+        choose: () => null,
+        rememberSetupPoll: () => null,
+        rememberReconfigurePoll: () => null,
+        clearSetupPoll: () => {
+          throw new Error('EACCES: read-only');
+        },
+      },
+    });
+    transport2.emit('ready');
+    recentContext.push('85260009999@c.us', 'msg 1');
+    recentContext.push('85260009999@c.us', 'msg 2');
+    assert.doesNotThrow(() => transport2.emit('qr', 'new-qr-code'));
+    recentContext.push('85260009999@c.us', 'fresh msg');
+    assert.equal(recentContext.firstContact('85260009999@c.us'), true);
+  });
+});
