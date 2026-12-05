@@ -69,6 +69,8 @@ Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for m
 
 Other features use the `node --test` / `curl` commands in their feature files.
 
+`node bin/drive-<name> --list` prints the test files and exact test names a drive proves; a drive fails if any listed test is missing or failing.
+
 Do not point smoke drives at live `jevlike_serve.py`. Doctor rejects health whose `model` is not `stub-jevlike`.
 
 ## Mini-WhatsApp real-mask validation

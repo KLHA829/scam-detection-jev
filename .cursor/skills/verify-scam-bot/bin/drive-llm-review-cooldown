@@ -37,6 +37,11 @@ const TEST_NAMES = [
 
 const TEST_FILES = ['lib/llm-review-cooldown.test.js', 'lib/wa-handlers.test.js', 'lib/wa-transport/whatsmeow.test.js'];
 
+if (process.argv.includes('--list')) {
+  console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
+  return;
+}
+
 const UNSET_ENV = [
   'BLOCK_ENABLED',
   'HEURISTIC_ENABLED',
