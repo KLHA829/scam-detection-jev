@@ -83,7 +83,7 @@ const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
-  process.exit(0);
+  return;
 }
 
 const UNSET_ENV = [

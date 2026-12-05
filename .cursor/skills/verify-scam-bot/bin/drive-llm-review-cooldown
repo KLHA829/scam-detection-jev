@@ -39,7 +39,7 @@ const TEST_FILES = ['lib/llm-review-cooldown.test.js', 'lib/wa-handlers.test.js'
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
-  process.exit(0);
+  return;
 }
 
 const UNSET_ENV = [
