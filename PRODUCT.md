@@ -88,7 +88,7 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   closed); on the default context-LLM path, however, an unsaved sender with
   `pitch: true` can still receive a non-archiving `（可疑推銷）` label
   without meeting the archive confidence threshold (`lib/context-llm.js`).
-- Measured today by `node scripts/legit-fpr.js`: ~300 legitimate messages
+- Measured today by `node scripts/legit-fpr.js`: the legitimate messages in `fixtures/legit-messages.json`
   (family, banks, delivery, clinics, government, forwarded anti-scam
   warnings; Chinese, English, and mixed) run through the real inbound
   handler with the model forced to `not_scam`, so every hit comes from the
@@ -123,8 +123,10 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 
 | Doc | Role |
 |---|---|
-| AGENTS.md | Invariants, file map, and commands for agents |
-| DESIGN_DECISIONS.md | Why the live path works this way + action matrix |
-| README.md | Setup and runtime configuration |
-| ARCHITECTURE.md | Components, data flow, evaluation boundaries |
+| AGENTS.md | Invariants and commands for agents |
+| DESIGN_DECISIONS.md | Why the live path works this way |
+| README.md | Setup |
+| ARCHITECTURE.md | What leaves the machine |
+| .env.example | Runtime configuration |
+| `lib/action-matrix.test.js` | Exact archive/block/label outcomes |
 | factory-policy.yaml | Factory worker caps and protected files |

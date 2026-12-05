@@ -51,14 +51,8 @@ Never cut: validation at trust boundaries, error handling that prevents data los
 | **full** | The rules above. Default. |
 | **ultra** | Also question the request: before building, push back on any part the need does not justify. |
 
-## scam-detection-jev (do not simplify away)
+## scam-detection-jev
 
-When this skill applies to this repo, read [AGENTS.md](../../../AGENTS.md) first. Ponytail does not override its invariants. In particular:
-
-- No rule-only direct archive; curated malicious host/email hits also go through mask → LLM (with a device-checked prompt note, no raw host leak). Auto-block is **unsaved + malicious-host list + AI confirmation only**. Primary path: mask → LLM; no live jevlike score.
-- Mask or LLM failure → **no archive** (fail closed).
-- **Every** outbound LLM call goes through live `POST /v1/mask` first; mask failure skips the LLM, not the operator receipt where applicable.
-- Saved contacts are never auto-blocked. Toggles and thresholds stay configurable via env, not hard-coded workarounds in code.
-- Offline proof stays `npm test` and [verify-scam-bot](../verify-scam-bot/SKILL.md); do not add a parallel harness.
+Read [AGENTS.md](../../../AGENTS.md) first; ponytail never overrides its invariants. Offline proof stays `npm test` and [verify-scam-bot](../verify-scam-bot/SKILL.md).
 
 Upstream: [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) (MIT). Sync the ladder section from `skills/ponytail/SKILL.md` there when updating this copy.

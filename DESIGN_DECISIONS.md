@@ -1,6 +1,6 @@
 # Design decisions
 
-This document explains **why** the live bot behaves as it does. For setup steps, see [README.md](README.md). Decision rules: [Action matrix](#action-matrix-implemented). Agent invariants: [AGENTS.md](AGENTS.md).
+This document explains **why** the live bot behaves as it does. For setup steps, see [README.md](README.md). Agent invariants: [AGENTS.md](AGENTS.md). The exact action matrix is locked in `lib/action-matrix.test.js`.
 
 Live judgment (since 2026-10-16) is **mask, then OpenAI-compatible LLM**. Local jevlike serves **`POST /v1/mask`**. Legacy `/v1/score`, LightJev, and `SCORER=model_v2` are removed. There is no foreign-number hard archive.
 
@@ -38,7 +38,7 @@ The local jevlike model serves **`POST /v1/mask`** only. Legacy `/v1/score` scam
 | **Link rules + malicious-host list** | Curated URL and email-domain matches are structural evidence for masked AI review, not direct archive reasons. Other rule hits also go to masked AI review. Bare host counts. Allowlisted brands (`sf-express.com`, `whatsapp.com`, `hsbc.com`, …) and hosts like `github.io` are not lookalikes. |
 | Filters: `fromMe`, groups, notification types, official WhatsApp names, `isMe` | Avoids loops on your own chats and system accounts. |
 | Session in **`wa-bridge.db`** via `whatsmeow` | Chromium-free SQLite session storage in the pure-Go sidecar (`WA_BRIDGE_DB_PATH`). |
-| Pure-Go `whatsmeow` Docker packaging | Chromium-free `node:22-bookworm-slim` runtime with static `wa-bridge` binary. |
+| Pure-Go `whatsmeow` Docker packaging | Chromium-free runtime with a static `wa-bridge` binary; low RAM for Raspberry Pi. |
 | Log prefixes and archive or block reasons | Operator can see why an action ran. No live jevlike score breakdown on inbound. |
 | **Fail closed** on timeout, 5xx, or invalid JSON | `unknown` alone does not archive. |
 
@@ -77,25 +77,7 @@ The local jevlike model serves **`POST /v1/mask`** only. Legacy `/v1/score` scam
 | CAPTCHA solving or scraping third-party sites | Out of scope unless explicitly requested. |
 | Committing API keys or weight files | `.env` and `.pt` stay out of git. |
 
-## Action matrix (implemented)
+## Cloud environment notes
 
-Live DM, after filters:
-
-Steps 1–3 compute archive recommendations; step 4 may upgrade one to block. The operator policy in step 5 determines whether anything runs automatically.
-
-1. Structural link check on the **current** message detects curated malicious hosts (`malicious_host`, `malicious_email_host`) and brand lookalikes (`lookalike_domain`). No link rule archives directly without AI, and there are no natural-language warning/intent regexes. Allowlisted hosts such as `sf-express.com` are not lookalikes. Curated malicious-host hits bypass per-chat LLM cooldown, satisfy the context review's first-message strong-evidence gate, skip the user-restored deferral for unsaved contacts, and attach a device-checked system prompt note (without leaking the raw hostname) so the LLM distinguishes real lures from anti-scam warnings.
-2. If `CONTEXT_LLM_ENABLED` (default **on**): mask → context LLM on latest inbound bodies plus the user's own 1:1 messages (marked `user:`); on a first message from an unsaved number the archive also needs the model's `strong: true` (or a current-message curated malicious-host match) → archive `context_llm` when the model answers `archive` or `block` with confidence ≥ `LLM_REVIEW_MIN_CONFIDENCE`. When the review does not archive but answers `pitch: true` (unsolicited investment, trading or health-product pitch), an **unsaved** sender is renamed `（可疑推銷）` without archiving, blocking or muting; saved contacts keep their name. The bot records each number it names (`BOT_CONTACT_NAMES_PATH`), and only that recorded name does not make the sender a saved contact, so a later scam from it still archives; a contact the user saved under the same text keeps full saved-contact protection. An edit during rename pacing cancels the label. `no_action`, low confidence, mask failure, disabled review, or bad reply → **ignore** (fail closed). Model `block` is archive only unless step 4 applies.
-3. If `CONTEXT_LLM_ENABLED` is off: mask → primary LLM (`LLM_REVIEW_*`, default on). Label `scam` with confidence at or above `LLM_REVIEW_MIN_CONFIDENCE` (default 0.7) → archive `llm_review_scam`. `should_archive` alone cannot trigger archive. `not_scam` → ignore. Mask failure, LLM off or unavailable, error, or `unknown` → **ignore**.
-4. If step 2 or 3 recommends archive, the contact is unsaved, and the current message matched a **malicious-host URL** in step 1 → **block** (`封鎖·惡意域名`), mute, archive, append `blocks.jsonl`. Email-domain and non-listed LLM archives do not auto-block.
-5. Saved contacts always defer recommendations to the operator's self-chat card instead of auto-archiving or auto-blocking, including before setup. Saved status comes from the phone-number contact, also for a `@lid` sender; a sender whose saved status cannot be read is treated the same way. Ordinary model verdicts in a user-restored chat also defer; for an unsaved sender, a current-message curated malicious-host match removes that restored-chat deferral, while guided mode still waits for operator approval. Primary and context LLMs never auto-block.
-
-`OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion but waits for **封鎖並封存**, **只封存**, or **留低** before WhatsApp writes. The explanation call is separate and cannot release the card.
-
-Automatic mode runs the steps and sends one receipt to your own chat when a write completes. Choosing **留低** does not archive or block.
-
-## Cursor Cloud environment notes
-
-- Node 22 and Python 3.12 are on the default image. `python3-venv` is not, so a venv needs that package first. Worker dependencies live in `.venv` (gitignored). Start the worker with `.venv/bin/python jevlike_serve.py`. `npm test` uses system `python3` and does not import torch.
-- The PII-mask head is not in git. `scripts/download_pii_mask_ckpt.sh` writes and hash-verifies `models/jevlike_hf_pii_mask.pt`. The public release URL can 404 on this private repo; the script falls back to `gh`. The frozen encoder `hfl/chinese-roberta-wwm-ext` caches under `~/.cache/huggingface`.
-- `npm test` is the offline check (no WhatsApp, no encoder download). CI also runs `node scripts/review-eval.js --llm dry --mode all` on `fixtures/review-eval-smoke.json`. Live mask: `POST /v1/mask` with `{"messages":["..."]}`. The worker does not read `.env`.
-- Do not launch `npm start` for routine verification. WhatsApp Web needs an interactive QR login and can log the session out.
+- `python3-venv` may be missing from the base image; install it before creating `.venv`. `npm test` uses system `python3` and does not import torch.
+- The public release URL can 404 on this private repo; `scripts/download_pii_mask_ckpt.sh` then falls back to `gh`.
