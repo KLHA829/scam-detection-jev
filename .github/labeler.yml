@@ -1,0 +1,15 @@
+risk:llm-prompts:
+  - changed-files:
+      - any-glob-to-any-file: [lib/context-llm.js, lib/llm-review.js]
+risk:block-policy:
+  - changed-files:
+      - any-glob-to-any-file: [lib/block-policy.js, lib/apply-review-choice.js, lib/bot-contact-names.js]
+risk:legit-fpr-baseline:
+  - changed-files:
+      - any-glob-to-any-file: [fixtures/legit-fpr-baseline.json]
+risk:live-handlers:
+  - changed-files:
+      - any-glob-to-any-file: [whatsapp-bot.js, lib/wa-actions.js]
+risk:malicious-hosts:
+  - changed-files:
+      - any-glob-to-any-file: [data/malicious-hosts.json]
