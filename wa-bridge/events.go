@@ -89,6 +89,32 @@ func (h *EventHub) SetJournal(ctx context.Context, journal EventJournal) error {
 	return nil
 }
 
+// ResetForNewSession clears in-memory replay history, rotates the event epoch,
+// and drops any subscriber waiting to replay a pre-logout cursor so no events
+// from a logged-out account can be replayed to a newly paired session.
+func (h *EventHub) ResetForNewSession(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.epoch = newHubEpoch()
+	h.nextSeq = 0
+	h.history = nil
+	h.evictedThrough = 0
+	h.lastQR = ""
+	h.ready = nil
+	h.seenReady = false
+	for ch, sub := range h.subs {
+		if sub.heldCursor != "" {
+			h.drop(ch)
+		}
+	}
+	if h.journal != nil {
+		if err := h.journal.StartJournalEpoch(ctx, h.epoch); err != nil {
+			return fmt.Errorf("start new event journal epoch: %w", err)
+		}
+	}
+	return nil
+}
+
 func formatEventCursor(epoch string, seq uint64) string {
 	return fmt.Sprintf("%s:%d", epoch, seq)
 }

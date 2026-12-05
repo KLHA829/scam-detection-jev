@@ -183,6 +183,59 @@ function resolveRequireTarget(fromFile, specifier) {
   return null;
 }
 
+function gateChatApiChokepoint() {
+  const owner = path.normalize(path.join(ROOT, 'lib/llm-review.js'));
+  const files = [
+    path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
+    ...walkProductionJs(path.join(ROOT, 'lib')),
+  ];
+  const banned = /\bpostChat(?:Completions|Json)\b|chat\/completions/;
+  let bad = 0;
+  for (const file of files) {
+    if (file === owner) continue;
+    if (banned.test(fs.readFileSync(file, 'utf8'))) {
+      fail(`${path.relative(ROOT, file)} must reach the chat API only through requestMaskedChat (lib/llm-review.js)`);
+      bad += 1;
+    }
+  }
+  if (!bad) pass('chat API is reached only through requestMaskedChat');
+}
+
+const NETWORK_MODULES = /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns|undici|axios|node-fetch|ws)['"]\s*\)/;
+const NETWORK_CALLS = /\bfetch(?:Impl)?\s*\(|\bnew\s+(?:EventSource|WebSocket|XMLHttpRequest)\b/;
+const EGRESS = {
+  modules: ['lib/mini-whatsapp.js', 'lib/mini-whatsapp-util.js', 'lib/wa-transport/whatsmeow.js'],
+  calls: ['lib/jevlike-client.js', 'lib/llm-review.js', 'lib/wa-transport/whatsmeow.js', 'lib/mini-whatsapp-ui.js'],
+};
+const PY_NETWORK = /^\s*(?:import|from)\s+(?:requests|httpx|aiohttp|socket|urllib\.request|http\.client)\b/m;
+
+function gateEgress() {
+  let bad = 0;
+  const files = [
+    path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
+    ...walkProductionJs(path.join(ROOT, 'lib')),
+  ];
+  for (const file of files) {
+    const rel = path.relative(ROOT, file).split(path.sep).join('/');
+    const text = fs.readFileSync(file, 'utf8');
+    if (NETWORK_MODULES.test(text) && !EGRESS.modules.includes(rel)) {
+      fail(`${rel} must not require network modules (offline-only; allowed: ${EGRESS.modules.join(', ')})`);
+      bad += 1;
+    }
+    if (NETWORK_CALLS.test(text) && !EGRESS.calls.includes(rel)) {
+      fail(`${rel} must not make network calls (only the mask worker, LLM and wa-bridge clients may: ${EGRESS.calls.join(', ')})`);
+      bad += 1;
+    }
+  }
+  for (const rel of ['jevlike_serve.py', 'mask_spans.py']) {
+    if (PY_NETWORK.test(readRepo(rel))) {
+      fail(`${rel} must not import network client modules`);
+      bad += 1;
+    }
+  }
+  if (!bad) pass('live code reaches the network only via mask worker, LLM and wa-bridge clients');
+}
+
 function gateNoCircularRequires() {
   const files = [
     path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
@@ -236,6 +289,8 @@ gateContextLlmDefault();
 gateVerifyAliasRedirect();
 gateAgentsMdPaths();
 gateNoCircularRequires();
+gateChatApiChokepoint();
+gateEgress();
 
 if (failures > 0) {
   console.error(`ci-static-gates: ${failures} gate(s) failed`);

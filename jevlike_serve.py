@@ -62,6 +62,19 @@ def env_int(name: str, default: int) -> int:
     return int(str(raw).strip())
 
 
+def unloaded_env_file_keys(env_file: Path = ROOT / ".env") -> list[str]:
+    """JEVLIKE_* keys set in .env but absent from the environment (this worker never reads .env)."""
+    if not env_file.is_file():
+        return []
+    keys = []
+    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        name = name.strip()
+        if sep and name.startswith("JEVLIKE_") and value.strip() and name not in os.environ:
+            keys.append(name)
+    return keys
+
+
 ENCODER_DOWNLOAD_NOTE = (
     "[WARN] First run downloads the frozen HF encoder "
     f"{DEFAULT_ENCODER} (~400 MB) into the Hugging Face cache. "
@@ -1105,6 +1118,13 @@ def main() -> None:
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1) from exc
+    unloaded = unloaded_env_file_keys()
+    if unloaded:
+        print(
+            f"[WARN] .env is not read by this worker; export {', '.join(unloaded)} in this shell",
+            file=sys.stderr,
+            flush=True,
+        )
     load_runtime()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(
