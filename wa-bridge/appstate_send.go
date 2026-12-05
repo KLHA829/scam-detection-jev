@@ -64,10 +64,11 @@ func (b *WhatsmeowBridge) sendAppStateWithOperation(
 	allowRetry bool,
 	validateAttempt appStateMutationValidator,
 ) error {
-	if b.client == nil {
+	cli := b.currentClient()
+	if cli == nil {
 		return errNotReady
 	}
-	return b.sendAppStateWithOperationAndInternals(ctx, patch, operation, allowRetry, validateAttempt, b.client.DangerousInternals())
+	return b.sendAppStateWithOperationAndInternals(ctx, patch, operation, allowRetry, validateAttempt, cli.DangerousInternals())
 }
 
 func patchHasActiveMutationWithKey(
@@ -105,7 +106,7 @@ func patchHasActiveMutationWithKey(
 }
 
 func (b *WhatsmeowBridge) listAppStateSyncKeyIDs(ctx context.Context) ([][]byte, error) {
-	cli := b.client
+	cli := b.currentClient()
 	if cli == nil || cli.Store == nil {
 		return nil, errNotReady
 	}
@@ -149,7 +150,7 @@ func (b *WhatsmeowBridge) resolveAppStateKeyIDsForRemove(
 	ctx context.Context,
 	patch appstate.PatchInfo,
 ) ([][]byte, error) {
-	cli := b.client
+	cli := b.currentClient()
 	if cli == nil || cli.Store == nil || cli.Store.AppStateKeys == nil || cli.Store.AppState == nil {
 		return nil, errNotReady
 	}
@@ -193,7 +194,7 @@ func (b *WhatsmeowBridge) resolveAppStateKeyIDsForRemove(
 }
 
 func (b *WhatsmeowBridge) hasAnyActiveMutationForPatch(ctx context.Context, patch appstate.PatchInfo) (bool, error) {
-	cli := b.client
+	cli := b.currentClient()
 	if cli == nil || cli.Store == nil || cli.Store.AppStateKeys == nil || cli.Store.AppState == nil {
 		return false, errNotReady
 	}
@@ -237,7 +238,7 @@ func (b *WhatsmeowBridge) sendAppStateWithOperationAndInternals(
 	validateAttempt appStateMutationValidator,
 	internals appStateInternals,
 ) error {
-	cli := b.client
+	cli := b.currentClient()
 	if cli == nil || cli.Store == nil {
 		return errNotReady
 	}
@@ -306,7 +307,7 @@ func (b *WhatsmeowBridge) sendAppStatePatchWithKeyLoop(
 	validateAttempt appStateMutationValidator,
 	internals appStateInternals,
 ) (appStateCommittedMutation, error) {
-	cli := b.client
+	cli := b.currentClient()
 	for {
 		version, hash, err := cli.Store.AppState.GetAppStateVersion(ctx, string(patch.Type))
 		if err != nil {
