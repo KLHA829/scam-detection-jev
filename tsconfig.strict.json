@@ -24,6 +24,7 @@
     "lib/llm-review.js",
     "lib/log.js",
     "lib/malicious-hosts.js",
+    "lib/mini-whatsapp.js",
     "lib/mini-whatsapp-ui.js",
     "lib/operator-commands.js",
     "lib/operator-handlers.js",
