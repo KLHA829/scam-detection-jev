@@ -81,7 +81,7 @@ const {
  * @property {NodeJS.ProcessEnv} [env]
  * @property {import('./lib/operator-handlers').ActionPacer} pacer
  * @property {any} [recentContext]
- * @property {import('./lib/operator-handlers').OperatorState} operator
+ * @property {ReturnType<typeof createOperatorState>} operator
  * @property {BotReviewQueue} reviewQueue
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
@@ -378,6 +378,7 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  /** @type {string|null} */
   let activeAccountId = null;
 
   function clearPendingSetupPoll() {
