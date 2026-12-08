@@ -41,6 +41,7 @@
     "lib/wa-actions.js",
     "lib/wa-transport/whatsmeow.js",
     "scripts/mini-wa-smoke.js",
+    "scripts/mini-whatsapp.js",
     "stub-jevlike.js",
     "whatsapp-bot.js"
   ]
