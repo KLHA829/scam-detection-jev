@@ -22,6 +22,19 @@ async function waitUntil(fn, label, options = {}) {
   throw new Error(`Timed out waiting for ${label}${extra}`);
 }
 
+/**
+ * Node's `spawn` typings only narrow three-entry stdio tuples, so a `'pipe'`
+ * stream next to the `'ipc'` channel is typed nullable.
+ * @template T
+ * @param {T | null} stream
+ * @param {string} name
+ * @returns {T}
+ */
+function pipedStream(stream, name) {
+  if (!stream) throw new Error(`mini-wa child has no piped ${name}`);
+  return stream;
+}
+
 async function main() {
   const cliPath = path.join(__dirname, 'mini-whatsapp.js');
   const proc = spawn(
@@ -34,10 +47,10 @@ async function main() {
   );
 
   let logs = '';
-  proc.stdout.on('data', (chunk) => {
+  pipedStream(proc.stdout, 'stdout').on('data', (chunk) => {
     logs += chunk.toString();
   });
-  proc.stderr.on('data', (chunk) => {
+  pipedStream(proc.stderr, 'stderr').on('data', (chunk) => {
     logs += chunk.toString();
   });
 
