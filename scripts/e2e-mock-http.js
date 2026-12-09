@@ -281,6 +281,7 @@ async function executeScenario({
   });
 
   const recentContext = contextOn ? createRecentContext() : null;
+  /** @type {Awaited<ReturnType<typeof processIncomingMessage>>} */
   let result = null;
   for (const [index, messageBody] of messageBodies.entries()) {
     fake.msg.body = messageBody;
@@ -373,7 +374,9 @@ async function main() {
   );
   const requests = [];
   let currentScenario = null;
+  /** @type {http.Server | null} */
   let maskServer = null;
+  /** @type {http.Server | null} */
   let mockServer = null;
 
   try {
