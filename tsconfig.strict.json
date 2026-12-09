@@ -40,7 +40,11 @@
     "lib/user-restored-chats.js",
     "lib/wa-actions.js",
     "lib/wa-transport/whatsmeow.js",
+    "scripts/e2e-boot-qr.js",
+    "scripts/e2e-mock-http.js",
     "scripts/mini-wa-smoke.js",
+    "scripts/mini-whatsapp.js",
+    "scripts/review-eval.js",
     "stub-jevlike.js",
     "whatsapp-bot.js"
   ]

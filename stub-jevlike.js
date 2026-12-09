@@ -17,6 +17,10 @@ function createStubJevlikeClient() {
   };
 }
 
+/**
+ * @param {{ port?: number }} [options]
+ * @returns {Promise<http.Server>}
+ */
 function startStubServer({ port = 8766 } = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
