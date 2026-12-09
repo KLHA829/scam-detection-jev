@@ -60,6 +60,7 @@ function readJson(req) {
   });
 }
 
+/** @returns {Promise<{ server: http.Server, url: string }>} */
 function startMockLlmServer() {
   const srv = http.createServer(async (req, res) => {
     if (req.method !== 'POST' || !String(req.url || '').endsWith('/chat/completions')) {
@@ -239,8 +240,11 @@ async function runCli(argv = process.argv.slice(2)) {
   const sandbox = createMiniWhatsApp({ port: args.bridgePort, token: args.token });
   await sandbox.start();
 
+  /** @type {http.Server | null} */
   let stubServer = null;
+  /** @type {{ server: http.Server, url: string } | null} */
   let mockLlm = null;
+  /** @type {import('node:child_process').ChildProcessByStdio<null, import('node:stream').Readable, import('node:stream').Readable> | null} */
   let botProc = null;
   let tempStateDir = '';
   let botStatus = 'external';
@@ -268,12 +272,13 @@ async function runCli(argv = process.argv.slice(2)) {
     notifyUiClients();
   }
 
+  /** @type {http.Server | null} */
   let uiServer = null;
   let uiUrl = '';
   let boundUiPort = args.uiPort;
   if (!args.noUi) {
     const html = renderMiniWhatsAppHtml();
-    uiServer = http.createServer(async (req, res) => {
+    const server = http.createServer(async (req, res) => {
       if (!isAllowedLoopbackHost(req.headers.host, boundUiPort)) {
         res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'forbidden host' }));
@@ -340,10 +345,11 @@ async function runCli(argv = process.argv.slice(2)) {
         res.end(JSON.stringify({ error: err && err.message ? err.message : String(err) }));
       }
     });
+    uiServer = server;
     await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
-      uiServer.once('error', reject);
-      uiServer.listen(args.uiPort, '127.0.0.1', () => {
-        const addr = uiServer.address();
+      server.once('error', reject);
+      server.listen(args.uiPort, '127.0.0.1', () => {
+        const addr = server.address();
         const port = addr && typeof addr === 'object' ? addr.port : args.uiPort;
         boundUiPort = port;
         uiUrl = `http://127.0.0.1:${port}`;
