@@ -44,6 +44,7 @@
     "scripts/e2e-mock-http.js",
     "scripts/mini-wa-smoke.js",
     "scripts/mini-whatsapp.js",
+    "scripts/review-eval.js",
     "stub-jevlike.js",
     "whatsapp-bot.js"
   ]
