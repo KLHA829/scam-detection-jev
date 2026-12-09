@@ -40,6 +40,7 @@
     "lib/user-restored-chats.js",
     "lib/wa-actions.js",
     "lib/wa-transport/whatsmeow.js",
+    "scripts/e2e-mock-http.js",
     "scripts/mini-wa-smoke.js",
     "scripts/mini-whatsapp.js",
     "stub-jevlike.js",
