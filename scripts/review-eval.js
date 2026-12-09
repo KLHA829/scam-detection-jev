@@ -90,6 +90,12 @@ async function main() {
     redacted_rows: 0,
     trigger_reasons: {},
   };
+  /**
+   * @type {{
+   *   fp: { why: string | null | undefined, text: string }[],
+   *   redacted: { before: string, after: string, kept_local: number }[],
+   * }}
+   */
   const samples = { fp: [], redacted: [] };
 
   for (const r of rows) {
@@ -113,6 +119,7 @@ async function main() {
       }
     }
 
+    /** @type {import('../lib/types').LlmReviewResult | null} */
     let llmReview = null;
     if (trig.trigger && LLM !== 'off') {
       const maskResult = await createStubJevlikeClient().maskMessages([text]);
