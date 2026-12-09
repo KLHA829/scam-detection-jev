@@ -197,8 +197,11 @@ async function main() {
   const runtimeDir = fs.mkdtempSync(
     path.join(os.tmpdir(), 'scam-detection-boot-qr-'),
   );
+  /** @type {http.Server | null} */
   let maskServer = null;
+  /** @type {http.Server | null} */
   let mockServer = null;
+  /** @type {import('node:child_process').ChildProcessByStdio<null, import('node:stream').Readable, import('node:stream').Readable> | null} */
   let bot = null;
 
   try {
