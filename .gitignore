@@ -9,6 +9,7 @@ review-queue.json
 llm-review-cooldown.json
 bot-contact-names.json
 user-restored-chats.json
+recent-context.json
 wa-data/
 wa-bridge.db
 wa-bridge.db-shm
