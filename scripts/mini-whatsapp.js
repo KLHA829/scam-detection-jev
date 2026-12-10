@@ -144,6 +144,7 @@ function buildBotEnv({
     LLM_REVIEW_COOLDOWN_PATH: path.join(stateDir, 'llm-review-cooldown.json'),
     BOT_CONTACT_NAMES_PATH: path.join(stateDir, 'bot-contact-names.json'),
     USER_RESTORED_CHATS_PATH: path.join(stateDir, 'user-restored-chats.json'),
+    RECENT_CONTEXT_PATH: path.join(stateDir, 'recent-context.json'),
     BLOCK_LOG_PATH: path.join(stateDir, 'blocks.jsonl'),
     WA_ACTION_GAP_MS: baseEnv.WA_ACTION_GAP_MS || '150',
   };

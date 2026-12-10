@@ -605,4 +605,59 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     recentContext.push('85260009999@c.us', 'fresh msg');
     assert.equal(recentContext.firstContact('85260009999@c.us'), true);
   });
+
+  it('persists recentContext across same-account restart and clears it on cross-restart logout or account switch', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'persist-ctx-restart-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const filePath = path.join(dir, 'recent-context.json');
+    const { attachHandlers } = require('./whatsapp-bot');
+
+    // Run 1: account A receives two turns, then experiences an ordinary disconnect (must NOT clear).
+    const t1 = makeEmitterTransport('85211111111@c.us');
+    const ctx1 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t1, { recentContext: ctx1 });
+    t1.emit('ready');
+    ctx1.push('85260009999@c.us', 'turn 1', { messageId: 'm1' });
+    ctx1.push('85260009999@c.us', 'turn 2', { messageId: 'm2' });
+    t1.emit('disconnected', 'disconnected');
+    t1.emit('disconnected', 'bridge_error');
+    assert.equal(ctx1.firstContact('85260009999@c.us'), false);
+
+    // Run 2: restart with SAME account A -> context survives.
+    const t2 = makeEmitterTransport('85211111111@c.us');
+    const ctx2 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t2, { recentContext: ctx2 });
+    t2.emit('ready');
+    assert.equal(ctx2.firstContact('85260009999@c.us'), false);
+    assert.deepEqual(ctx2.recent('85260009999@c.us').map((x) => x.body), ['turn 1', 'turn 2']);
+
+    // Run 3: restart and account B connects -> persisted context is cleared on memory and disk.
+    const t3 = makeEmitterTransport('85222222222@c.us');
+    const ctx3 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t3, { recentContext: ctx3 });
+    t3.emit('ready');
+    assert.equal(ctx3.recent('85260009999@c.us').length, 0);
+    assert.equal(ctx3.accountId(), '85222222222@c.us');
+    ctx3.push('85260007777@c.us', 'account B turn 1', { messageId: 'b1' });
+    ctx3.push('85260007777@c.us', 'account B turn 2', { messageId: 'b2' });
+
+    // Run 4: restart and QR fires (logged out while stopped) -> persisted context is cleared.
+    const t4 = makeEmitterTransport('85222222222@c.us');
+    const ctx4 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t4, { recentContext: ctx4 });
+    t4.emit('qr', 're-pair-qr');
+    assert.equal(ctx4.hasChats(), false);
+    assert.equal(ctx4.accountId(), null);
+    assert.equal(createRecentContext({ limit: 6, filePath }).hasChats(), false);
+
+    // Run 5: logged_out disconnect while running clears persisted context immediately.
+    const t5 = makeEmitterTransport('85233333333@c.us');
+    const ctx5 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t5, { recentContext: ctx5 });
+    t5.emit('ready');
+    ctx5.push('85260005555@c.us', 'account C turn 1');
+    t5.emit('disconnected', 'logged_out');
+    assert.equal(ctx5.hasChats(), false);
+    assert.equal(createRecentContext({ limit: 6, filePath }).hasChats(), false);
+  });
 });
