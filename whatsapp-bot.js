@@ -16,6 +16,7 @@ const { createLlmReviewConfig } = require('./lib/llm-review');
 const {
   contextLlmEnabled,
   contextLlmMessageLimit,
+  defaultRecentContextPath,
   createRecentContext,
 } = require('./lib/context-llm');
 const { blockAndRename, clearUnsavedContactLabel, labelUnsavedContact } = require('./lib/wa-actions');
@@ -379,7 +380,14 @@ function attachHandlers(transport, deps) {
   }
 
   /** @type {string|null} */
-  let activeAccountId = null;
+  let activeAccountId =
+    typeof deps.recentContext?.accountId === 'function'
+      ? deps.recentContext.accountId()
+      : null;
+
+  function isLogoutDisconnectReason(reason) {
+    return /logged[_ -]?out|logout|device[_ -]?removed/i.test(String(reason || ''));
+  }
 
   function clearPendingSetupPoll() {
     try {
@@ -391,12 +399,18 @@ function attachHandlers(transport, deps) {
     }
   }
 
-  transport.on('qr', (qr) => {
+  function clearSessionContextOnLogout() {
     if (activeAccountId !== null) {
       activeAccountId = null;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
+    } else if (deps.recentContext?.hasChats?.()) {
+      deps.recentContext.clear();
     }
+  }
+
+  transport.on('qr', (qr) => {
+    clearSessionContextOnLogout();
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
   });
@@ -416,7 +430,10 @@ function attachHandlers(transport, deps) {
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
     }
-    if (currentAccountId) activeAccountId = currentAccountId;
+    if (currentAccountId) {
+      activeAccountId = currentAccountId;
+      deps.recentContext?.setAccount?.(currentAccountId);
+    }
     log.ok('WhatsApp client ready');
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
@@ -528,6 +545,9 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('disconnected', (reason) => {
+    if (isLogoutDisconnectReason(reason)) {
+      clearSessionContextOnLogout();
+    }
     log.warn('disconnected', { reason });
   });
 }
@@ -544,6 +564,7 @@ async function main() {
   const recentContext = createRecentContext({
     limit: contextMessages,
     receiptLimit: receiptContextTurnsFromEnv(),
+    filePath: defaultRecentContextPath(process.env),
   });
   const operator = createOperatorState();
   const reviewQueue = createReviewQueue();
