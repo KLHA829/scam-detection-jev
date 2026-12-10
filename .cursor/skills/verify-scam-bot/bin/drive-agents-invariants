@@ -32,6 +32,7 @@ const TEST_NAMES = [
   'unblock log failures remain best effort after a successful action',
   'handles operator text commands only in self chat',
   'reads full-width self-chat replies and commands like their ASCII form',
+  'ignores forwarded self-chat messages even when they match operator commands or poll replies',
   'never publishes a saved-contact poll from a model verdict superseded by an edit',
   'voids the guided poll when an uncached caption edit becomes empty',
   'checks self-chat identity: own LID',
