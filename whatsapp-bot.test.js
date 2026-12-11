@@ -660,4 +660,47 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(ctx5.hasChats(), false);
     assert.equal(createRecentContext({ limit: 6, filePath }).hasChats(), false);
   });
+
+  it('does not send a duplicate setup poll or wipe guided mode on ready after a transient startup read failure', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'transient-operator-ready-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const filePath = path.join(dir, 'operator-mode.json');
+    fs.writeFileSync(filePath, JSON.stringify({ mode: 'guided', setupPollId: 'saved-poll-1' }));
+
+    let failCount = 1;
+    const origReadFileSync = fs.readFileSync;
+    t.after(() => {
+      fs.readFileSync = origReadFileSync;
+    });
+    fs.readFileSync = function patchedRead(target, ...rest) {
+      if (failCount > 0 && target === filePath) {
+        failCount -= 1;
+        const err = new Error('EBUSY: resource busy or locked');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origReadFileSync.call(this, target, ...rest);
+    };
+
+    const pollsSent = [];
+    const transport = makeEmitterTransport('85211111111@c.us');
+    transport.sendText = async () => ({ id: 'txt-1' });
+    transport.sendPoll = async (_wid, poll) => {
+      pollsSent.push(poll);
+      return { id: 'dup-poll-999' };
+    };
+
+    const operator = createOperatorState({ env: {}, filePath });
+    attachHandlers(transport, { operator });
+    transport.emit('ready');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(pollsSent.length, 0);
+    assert.equal(operator.mode(), 'guided');
+    assert.equal(operator.setupPollId(), 'saved-poll-1');
+    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8'));
+    assert.equal(onDisk.mode, 'guided');
+    assert.equal(onDisk.setupPollId, 'saved-poll-1');
+  });
 });
