@@ -38,6 +38,7 @@ const {
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
+  sendReviewRemindersIfDue,
   confirmOperatorMode,
   confirmReviewChoice,
   confirmUnblockChoice,
@@ -422,6 +423,7 @@ function attachHandlers(transport, deps) {
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
+      if (deps.reviewQueue && deps.pacer) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -431,7 +433,7 @@ function attachHandlers(transport, deps) {
       });
   }
 
-  // A long-running bot gets no second `ready`, so an unanswered first-run poll is re-checked hourly.
+  // A long-running bot gets no second `ready`, so unanswered first-run and review polls are re-checked hourly.
   const setupReminderTimer = setInterval(() => {
     if (connected) runOperatorSetup();
   }, SETUP_REMINDER_CHECK_MS);
