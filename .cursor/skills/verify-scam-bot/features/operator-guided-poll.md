@@ -53,6 +53,8 @@ node --test --test-reporter tap \
 
 Exit code `0`. `封鎖並封存` is `block`, `2` is `archive`, `3 留低` is `leave`, `逐條問我` (earlier label for 每次問我先) is `guided`.
 
+- **First-run replies.** Run `node --test --test-name-pattern='first-run setup replies' lib/wa-handlers.test.js`. While the first poll is unanswered, an unquoted `1`/`2` in the operator's own chat picks the mode, a short unreadable reply gets a hint, and a reminder is sent every `SETUP_REMINDER_MS` up to `SETUP_REMINDER_MAX` times. After a mode is chosen an unquoted `1` is ignored again.
+
 - **Current setup poll only.** Run `node --test --test-name-pattern='ignores superseded setup polls' lib/wa-handlers.test.js`. The actual client vote handler ignores old polls and accepts the current poll across restarts.
 
 - **Defer the action.** Run:
