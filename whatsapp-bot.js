@@ -75,7 +75,8 @@ const {
 /**
  * @typedef {import('./lib/operator-handlers').ReviewQueue & {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
- *   voidOpenReviews?: (reason: string) => number,
+ *   holdOpenReviews?: (accountId: string|null, before?: number) => number,
+ *   releaseHeldReviews?: (accountId: string) => number,
  * }} BotReviewQueue
  */
 
@@ -406,29 +407,52 @@ function attachHandlers(transport, deps) {
     }
   }
 
-  // Set when the linked account changes; review reminders stay off until the old cards are closed.
-  let staleReviewCards = false;
+  /** @type {{accountId: string|null, at: number}|null} a hold on the review cards that is not saved yet */
+  let pendingReviewHold = null;
 
-  function voidStaleReviewCards() {
-    if (!staleReviewCards) return true;
+  /** @param {string} step @param {unknown} err */
+  function warnReviewCards(step, err) {
+    log.warn(`failed to ${step} review cards on re-pair`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  function settleReviewHold() {
+    if (!pendingReviewHold) return true;
     try {
-      deps.reviewQueue?.voidOpenReviews?.('account_changed');
-      staleReviewCards = false;
+      deps.reviewQueue?.holdOpenReviews?.(pendingReviewHold.accountId, pendingReviewHold.at);
+      pendingReviewHold = null;
     } catch (err) {
-      log.warn('failed to close review cards on re-pair', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      warnReviewCards('hold', err);
     }
-    return !staleReviewCards;
+    return !pendingReviewHold;
+  }
+
+  /** Logout or account switch: set the open review cards aside until `ready` names the account. */
+  function holdReviewCards(accountId) {
+    if (!pendingReviewHold) pendingReviewHold = { accountId, at: Date.now() };
+    settleReviewHold();
+  }
+
+  /** @returns {boolean} false while cards of another account may still be open */
+  function releaseReviewCards() {
+    const accountId = typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    if (!settleReviewHold() || !accountId) return false;
+    try {
+      deps.reviewQueue?.releaseHeldReviews?.(accountId);
+      return true;
+    } catch (err) {
+      warnReviewCards('release', err);
+      return false;
+    }
   }
 
   function clearSessionContextOnLogout() {
+    holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
       activeAccountId = null;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
-      staleReviewCards = true;
-      voidStaleReviewCards();
     } else if (deps.recentContext?.hasChats?.()) {
       deps.recentContext.clear();
     }
@@ -442,7 +466,7 @@ function attachHandlers(transport, deps) {
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer && voidStaleReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -479,8 +503,7 @@ function attachHandlers(transport, deps) {
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
-      staleReviewCards = true;
-      voidStaleReviewCards();
+      holdReviewCards(activeAccountId);
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;

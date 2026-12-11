@@ -587,6 +587,45 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     await settle();
     assert.equal(relinked.reviewQueue.get('c').voidReason, 'account_changed');
     assert.deepEqual(sent3, []);
+
+    // Logged out to QR and the same account linked again: the card is open and reminded again.
+    const back = deps('back');
+    const t4 = makeEmitterTransport('85211111111@c.us');
+    const sent4 = withSends(t4);
+    attachHandlers(t4, back);
+    t4.emit('ready');
+    await settle();
+    back.reviewQueue.add(card('d'));
+    t4.emit('qr', 'new-qr-code');
+    t4.emit('qr', 'refreshed-qr-code');
+    assert.equal(back.reviewQueue.get('d').heldFor, '85211111111@c.us');
+    assert.deepEqual(back.reviewQueue.findOpenReview(), []);
+    t4.emit('ready');
+    await settle();
+    assert.equal(back.reviewQueue.get('d').heldFor, undefined);
+    assert.equal(back.reviewQueue.get('d').resolved, undefined);
+    assert.equal(sent4.some((body) => /陳生/.test(String(body))), true);
+
+    // The hold survives a restart while logged out, so another account still never sees the card.
+    const restarted = deps('back');
+    const t5 = makeEmitterTransport('85222222222@c.us');
+    const sent5 = withSends(t5);
+    restarted.reviewQueue.add(card('e'));
+    restarted.reviewQueue.holdOpenReviews('85211111111@c.us');
+    attachHandlers(t5, restarted);
+    t5.emit('ready');
+    await settle();
+    assert.equal(restarted.reviewQueue.get('e').voidReason, 'account_changed');
+    assert.deepEqual(sent5, []);
+
+    // A hold that could not be saved is retried with its cut-off: cards created later stay open.
+    const late = createReviewQueue({ filePath: path.join(dir, 'late-queue.json') });
+    late.add(card('old'));
+    late.add({ ...card('new'), createdAt: new Date().toISOString() });
+    late.holdOpenReviews('85211111111@c.us', Date.now() - 60 * 1000);
+    assert.equal(late.releaseHeldReviews('85222222222@c.us'), 1);
+    assert.equal(late.get('old').voidReason, 'account_changed');
+    assert.equal(late.get('new').resolved, undefined);
   });
 
   it('clears recentContext when ready fires for a different account without qr', () => {
