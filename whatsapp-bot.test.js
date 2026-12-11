@@ -595,7 +595,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     attachHandlers(t4, back);
     t4.emit('ready');
     await settle();
-    back.reviewQueue.add(card('d'));
+    back.reviewQueue.add({ ...card('d'), reminders: 99, remindedAt: new Date().toISOString() });
     t4.emit('qr', 'new-qr-code');
     t4.emit('qr', 'refreshed-qr-code');
     assert.equal(back.reviewQueue.get('d').heldFor, '85211111111@c.us');
@@ -604,7 +604,13 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     await settle();
     assert.equal(back.reviewQueue.get('d').heldFor, undefined);
     assert.equal(back.reviewQueue.get('d').resolved, undefined);
-    assert.equal(sent4.some((body) => /陳生/.test(String(body))), true);
+    // The poll sent before the logout is dead in the bridge, so it is re-sent despite the cap and interval.
+    assert.equal(back.reviewQueue.get('d').repoll, undefined);
+    assert.deepEqual(sent4.slice(-2).map((body) => (body === 'poll' ? body : /陳生/.test(String(body)))), [true, 'poll']);
+
+    // A reminder already queued when another account links is dropped.
+    back.reviewQueue.holdOpenReviews('85299999999@c.us');
+    assert.equal(back.reviewQueue.noteReviewReminder('d'), null);
 
     // The hold survives a restart while logged out, so another account still never sees the card.
     const restarted = deps('back');
