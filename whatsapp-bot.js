@@ -75,6 +75,7 @@ const {
 /**
  * @typedef {import('./lib/operator-handlers').ReviewQueue & {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
+ *   voidOpenReviews?: (reason: string) => number,
  * }} BotReviewQueue
  */
 
@@ -405,11 +406,29 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  // Set when the linked account changes; review reminders stay off until the old cards are closed.
+  let staleReviewCards = false;
+
+  function voidStaleReviewCards() {
+    if (!staleReviewCards) return true;
+    try {
+      deps.reviewQueue?.voidOpenReviews?.('account_changed');
+      staleReviewCards = false;
+    } catch (err) {
+      log.warn('failed to close review cards on re-pair', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return !staleReviewCards;
+  }
+
   function clearSessionContextOnLogout() {
     if (activeAccountId !== null) {
       activeAccountId = null;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
+      staleReviewCards = true;
+      voidStaleReviewCards();
     } else if (deps.recentContext?.hasChats?.()) {
       deps.recentContext.clear();
     }
@@ -423,7 +442,7 @@ function attachHandlers(transport, deps) {
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      if (deps.reviewQueue && deps.pacer && voidStaleReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -460,6 +479,8 @@ function attachHandlers(transport, deps) {
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
+      staleReviewCards = true;
+      voidStaleReviewCards();
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
