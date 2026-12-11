@@ -96,7 +96,7 @@ async function main() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         pollId: initial.poll.id,
-        selectedOptions: ['自動封鎖同封存'],
+        selectedOptions: ['幫我自動處理（建議）'],
       }),
     });
     if (!voteRes.ok) {
