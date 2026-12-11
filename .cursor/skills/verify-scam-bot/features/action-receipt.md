@@ -1,24 +1,24 @@
 # Action receipt
 
-After every completed archive or block, the bot messages the operator's own chat. The message names the chat-list contact, the phone, the local reason (link 句式, archive reason, LLM 覆核信心 when present). It has no score line: live inbound uses mask→LLM, so neither the receipt nor the guided card shows `分數` or `封存線`. Choosing 留低 does not send that receipt.
+After every completed archive or block, the bot messages the operator's own chat. The message names the chat-list contact, the phone, the local reason (link reason, archive reason, LLM 覆核信心 when present). It has no score line: live inbound uses mask→LLM, so neither the receipt nor the guided card shows `分數` or `封存線`. Choosing 冇問題，唔使理 does not send that receipt.
 
 ## Sub-features
 
-- `receipt-archive` starts with `已封存，未封鎖` and includes `左邊：` and `電話：`.
+- `receipt-archive` starts with `已封存，未封鎖` and includes `邊個：` and `電話：`.
 - `receipt-block` starts with `已封鎖並封存` when the block finished, or `封鎖未完成，對話已嘗試封存` when the block did not.
 - `receipt-archive-failed` starts with `封存未完成`, or `已封鎖，封存未完成` when the block finished and the archive did not. The receipt still goes out.
-- `receipt-phone-missing` writes `電話未解析到` when the number was not resolved, and still names the chat.
-- `receipt-guide` adds `模型講解：` only when a guide was requested. A failed mask or a missing model yields `解釋暫時出唔到` and the receipt still goes out.
+- `receipt-phone-missing` writes `電話：搵唔到號碼` when the number was not resolved, and still names the chat.
+- `receipt-guide` adds `AI 點睇：` only when a guide was requested. A failed mask or a missing model yields `AI 暫時解釋唔到` and the receipt still goes out.
 - `edit-context` removes an edited message's original body before building the receipt or guided explanation, without consuming another slot in either bounded recent-context window. Run `node --test lib/context-llm.test.js`.
 - The raw-text recent-context store defaults to 1000 chats (`maxChats` constructor option, minimum 1). Each chat keeps an independent mixed inbound/user model window and inbound-only receipt window. Pushing refreshes recency; exceeding the cap preferentially drops a chat whose windows are both empty, otherwise the least-recently-pushed chat, never the current one. Reads do not refresh recency. Removing a thread's final bodies releases those body slots while bounded first-contact metadata remains until evicted.
 - `receipt-queue-isolation` prepares automatic explanations outside the WhatsApp write queue. Another chat's link-rule archive does not wait for that mask call; each receipt follows its archive attempt, and a block receipt and its unblock poll stay together in the write queue.
 - `ignore-skips-queue` keeps a message that ends in ignore out of the WhatsApp write queue, so it does not wait for another chat's paced block or archive.
-- `receipt-leave` answers 留低 with `已留低，冇封存亦冇封鎖。` and does not include the chat-list name.
+- `receipt-leave` answers 冇問題，唔使理 with `好，唔使理。我冇封鎖，亦冇收埋對話。` and does not include the chat-list name.
 
 ## How to get to it (user POV)
 
 - Live session: after the bot archives or blocks a DM, open your own WhatsApp chat. The new message is the receipt. The chat-list name is the address-book name for a saved contact, otherwise the push name from before a block renames the contact to `封鎖·…`.
-- Guided mode sends the same kind of confirmation after you pick 封鎖並封存 or 只封存. It does not call the model a second time. 留低 sends the one-line leave text.
+- Guided mode sends the same kind of confirmation after you pick 封鎖佢 or 收埋先，唔封鎖. It does not call the model a second time. 冇問題，唔使理 sends the one-line leave text.
 - Smoke path: `node --test` on `lib/action-notice.test.js`. The tests build the same receipt strings the self-chat sender uses. They do not open WhatsApp.
 
 ## Driving it with verify-scam-bot
@@ -37,7 +37,7 @@ node --test --test-reporter tap \
   lib/action-notice.test.js
 ```
 
-Exit code `0`. The block receipt matches `已封鎖並封存`, `左邊：阿明`, and `電話：85290000000`, with no `分數` line. The unresolved-phone receipt matches `已封存，未封鎖` and `電話未解析到`.
+Exit code `0`. The block receipt matches `已封鎖並封存`, `邊個：阿明`, and `電話：85290000000`, with no `分數` line. The unresolved-phone receipt matches `已封存，未封鎖` and `電話：搵唔到號碼`.
 
 - **Queue isolation.** Run `node --test lib/receipt-latency.test.js`. A second chat archives within 150 ms while the first receipt's 250 ms mask call is pending. Success, failed mask, and failed archive cases retain their receipts and archive-before-receipt order.
 
@@ -61,13 +61,13 @@ node --test --test-reporter tap \
   lib/action-notice.test.js
 ```
 
-Exit code `0`. The 只封存 text matches `已封存，未封鎖` and `左邊：阿明`. The 留低 text is exactly `已留低，冇封存亦冇封鎖。`
+Exit code `0`. The 收埋先，唔封鎖 text matches `已封存，未封鎖` and `邊個：阿明`. The 冇問題，唔使理 text is exactly `好，唔使理。我冇封鎖，亦冇收埋對話。`
 
-- **Proof.** Save TAP to `evidence/<UTC-stamp>-action-receipt/node-test.txt`. The archive/block cases show the headline and the `左邊：` line. The leave case shows the one-line text.
+- **Proof.** Save TAP to `evidence/<UTC-stamp>-action-receipt/node-test.txt`. The archive/block cases show the headline and the `邊個：` line. The leave case shows the one-line text.
 
 ## Gotchas
 
-- The optional Cantonese paragraph uses the masked transcript only. The name and the phone are appended on this machine. A failed mask still sends the receipt, with `解釋暫時出唔到`.
+- The optional Cantonese paragraph uses the masked transcript only. The name and the phone are appended on this machine. A failed mask still sends the receipt, with `AI 暫時解釋唔到`.
 - The model section is absent on a guided confirmation. That confirmation repeats the name, phone, and local reason and does not call the model again.
 - A receipt is not proof that WhatsApp accepted the message. The offline tests assert the string `buildActionNotice` and `applyReviewChoice` produce. A live send requires `[OK] WhatsApp client ready`.
-- Choosing 留低 does not archive, block, or include the chat-list name.
+- Choosing 冇問題，唔使理 does not archive, block, or include the chat-list name.
