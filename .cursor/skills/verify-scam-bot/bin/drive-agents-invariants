@@ -26,6 +26,7 @@ const TEST_NAMES = [
   'resolves explicit unblock numbers beyond the latest 20 active blocks',
   'retries guided delivery after a failed queue save and keeps the retry after restart',
   'accepts an unblock poll vote after a failed registration save and storage recovery',
+  'keeps scanning edited messages and blocking stale votes when review queue void save fails',
   'successful unblock removes history targets and a reblock restores them',
   'unblocks are applied before history limits without hiding other contacts',
   'failed and kept unblocks do not clear block history',
