@@ -606,6 +606,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(back.reviewQueue.get('d').resolved, undefined);
     // The poll sent before the logout is dead in the bridge, so it is re-sent despite the cap and interval.
     assert.equal(back.reviewQueue.get('d').repoll, undefined);
+    assert.equal(back.reviewQueue.get('d').reminders, 99);
     assert.deepEqual(sent4.slice(-2).map((body) => (body === 'poll' ? body : /陳生/.test(String(body)))), [true, 'poll']);
 
     // A reminder already queued when another account links is dropped.
