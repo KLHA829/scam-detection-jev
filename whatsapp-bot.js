@@ -42,6 +42,8 @@ const {
   confirmReviewChoice,
   confirmUnblockChoice,
   handleSelfMessage,
+  handleMenuChoice,
+  confirmUnblockPick,
   isSelfChatId,
 } = require('./lib/operator-handlers');
 const {
@@ -532,6 +534,10 @@ function attachHandlers(transport, deps) {
       });
       if (route.kind === 'setup') {
         await confirmOperatorMode(transport, deps.operator, route.mode);
+      } else if (route.kind === 'menu' && route.choice) {
+        await handleMenuChoice(route.choice, { transport, ...deps });
+      } else if (route.kind === 'unblock_pick') {
+        await confirmUnblockPick(route.label, route.pollId, { transport, ...deps });
       } else if (route.kind === 'already') {
         const wid = selfWid(transport);
         if (wid) await transport.sendText(wid, '已經處理咗。');
