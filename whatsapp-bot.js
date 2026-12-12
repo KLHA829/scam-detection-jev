@@ -37,10 +37,13 @@ const {
   selfWid,
   sendActionNotice,
   sendSetupPoll,
+  sendSetupReminderIfDue,
   confirmOperatorMode,
   confirmReviewChoice,
   confirmUnblockChoice,
   handleSelfMessage,
+  handleMenuChoice,
+  confirmUnblockPick,
   isSelfChatId,
 } = require('./lib/operator-handlers');
 const {
@@ -354,6 +357,8 @@ async function handleWaMessage(msg, {
   return result;
 }
 
+const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
+
 /**
  * @param {BotTransport} transport
  * @param {BotDeps} deps
@@ -409,7 +414,31 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  let connected = false;
+
+  function runOperatorSetup() {
+    if (setupInFlight || !deps.operator) return;
+    setupInFlight = true;
+    (async () => {
+      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
+      else await sendSetupReminderIfDue(transport, deps.operator);
+    })()
+      .catch((err) => {
+        log.error('operator setup failed', { error: err.message });
+      })
+      .finally(() => {
+        setupInFlight = false;
+      });
+  }
+
+  // A long-running bot gets no second `ready`, so an unanswered first-run poll is re-checked hourly.
+  const setupReminderTimer = setInterval(() => {
+    if (connected) runOperatorSetup();
+  }, SETUP_REMINDER_CHECK_MS);
+  if (typeof setupReminderTimer.unref === 'function') setupReminderTimer.unref();
+
   transport.on('qr', (qr) => {
+    connected = false;
     clearSessionContextOnLogout();
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
@@ -435,17 +464,8 @@ function attachHandlers(transport, deps) {
       deps.recentContext?.setAccount?.(currentAccountId);
     }
     log.ok('WhatsApp client ready');
-    if (setupInFlight || !deps.operator) return;
-    setupInFlight = true;
-    (async () => {
-      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
-    })()
-      .catch((err) => {
-        log.error('operator setup failed', { error: err.message });
-      })
-      .finally(() => {
-        setupInFlight = false;
-      });
+    connected = true;
+    runOperatorSetup();
   });
 
   transport.on('message', async (msg) => {
@@ -514,6 +534,10 @@ function attachHandlers(transport, deps) {
       });
       if (route.kind === 'setup') {
         await confirmOperatorMode(transport, deps.operator, route.mode);
+      } else if (route.kind === 'menu' && route.choice) {
+        await handleMenuChoice(route.choice, { transport, ...deps });
+      } else if (route.kind === 'unblock_pick') {
+        await confirmUnblockPick(route.label, route.pollId, { transport, ...deps });
       } else if (route.kind === 'already') {
         const wid = selfWid(transport);
         if (wid) await transport.sendText(wid, '已經處理咗。');
@@ -548,6 +572,7 @@ function attachHandlers(transport, deps) {
     if (isLogoutDisconnectReason(reason)) {
       clearSessionContextOnLogout();
     }
+    connected = false;
     log.warn('disconnected', { reason });
   });
 }
