@@ -86,5 +86,5 @@ Exit code `0`. Saved-contact recommendations are deferred and make no automatic 
 - `https://www.sf-express.com/hk` is allowlisted. `https://sf-express-hk.com/pay` is a lookalike.
 - `HEURISTIC_ENABLED=0` or `false` turns the link rule off.
 - While the first-run setup poll is unanswered, auto-blocks are suppressed, but unsaved chats can still auto-archive.
-- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **只封存** or **封鎖並封存**.
+- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **收埋先，唔封鎖** or **封鎖佢**.
 - Auto-block is only for URLs on `data/malicious-hosts.json`, not for lookalike heuristics.
