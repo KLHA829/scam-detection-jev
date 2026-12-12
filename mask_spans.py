@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 
 _SURNAME = (
     "陳李黃張劉周吳鄭王何梁馬羅蔡楊許謝郭洪曾邱廖賴徐朱葉沈韓馮鄧曹彭鍾蔣蕭潘譚汪陸蘇盧唐孫魏方石余姚戴宋范杜丁傅江夏高林胡袁于董程呂阮莊簡連康雷畢翁游伍古屈甄聶湯岑霍龍莫嚴龔區丘韋麥尹駱黎尤"
@@ -243,29 +244,25 @@ def find_mask_spans(text: str) -> list[dict]:
     return merge_mask_spans(_drop_order_reference_spans(body, spans))
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_NON_BMP = re.compile(r"[\U00010000-\U0010ffff]")
+
+
 def _sanitize_surrogates(text: str) -> str:
     if not text:
         return ""
     # Replace lone UTF-16 surrogates 1:1 with U+FFFD so code-unit length stays identical.
-    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
-
-
-def _utf16_units(text: str) -> int:
-    return len(_sanitize_surrogates(text).encode("utf-16-le")) // 2
+    return _SURROGATE.sub("\ufffd", text)
 
 
 def _to_utf16_spans(text: str, spans: list[dict]) -> list[dict]:
     """Python indexes are code points. The bot slices UTF-16 code units."""
     if not spans:
         return []
-    safe_text = _sanitize_surrogates(text)
-    prefixes = [0]
-    total = 0
-    for ch in safe_text:
-        total += _utf16_units(ch)
-        prefixes.append(total)
+    # Only non-BMP code points add an extra unit. Lone surrogates still count as one.
+    extra_units = [match.start() for match in _NON_BMP.finditer(text)]
     converted = []
-    limit = len(prefixes) - 1
+    limit = len(text)
     for span in spans:
         start = span.get("start")
         end = span.get("end")
@@ -274,7 +271,7 @@ def _to_utf16_spans(text: str, spans: list[dict]) -> list[dict]:
         if start < 0 or end > limit or end <= start:
             continue
         item = dict(span)
-        item["start"] = prefixes[start]
-        item["end"] = prefixes[end]
+        item["start"] = start + bisect_left(extra_units, start)
+        item["end"] = end + bisect_left(extra_units, end)
         converted.append(item)
     return converted
