@@ -86,7 +86,7 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
    unknown saved status (unresolved `@lid`, failed contact sync),
    user-restored chats (`USER_RESTORED_CHATS_PATH`), and guided mode all
-   defer to the self-chat review card (封鎖並封存 / 只封存 / 留低). The
+   defer to the self-chat review card (封鎖佢 / 收埋先，唔封鎖 / 冇問題，唔使理). The
    restored-chat deferral covers ordinary verdicts only: for an unsaved
    sender, a current-message curated malicious-host match clears it after
    AI confirmation, while guided mode still asks first.
