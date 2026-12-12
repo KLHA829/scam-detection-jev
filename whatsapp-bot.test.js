@@ -486,7 +486,7 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     assert.deepEqual(events, ['forward']);
     assertBodiesMaskedOnce(batches, prompts, prior, current);
     assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /模型講解/);
+    assert.match(String(sent[0]), /AI 點睇/);
   });
 });
 

@@ -89,9 +89,9 @@ Steps 1–3 compute archive recommendations; step 4 may upgrade one to block. Th
 4. If step 2 or 3 recommends archive, the contact is unsaved, and the current message matched a **malicious-host URL** in step 1 → **block** (`封鎖·惡意域名`), mute, archive, append `blocks.jsonl`. Email-domain and non-listed LLM archives do not auto-block.
 5. Saved contacts always defer recommendations to the operator's self-chat card instead of auto-archiving or auto-blocking, including before setup. Saved status comes from the phone-number contact, also for a `@lid` sender; a sender whose saved status cannot be read is treated the same way. Ordinary model verdicts in a user-restored chat also defer; for an unsaved sender, a current-message curated malicious-host match removes that restored-chat deferral, while guided mode still waits for operator approval. Primary and context LLMs never auto-block.
 
-`OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion but waits for **封鎖並封存**, **只封存**, or **留低** before WhatsApp writes. The explanation call is separate and cannot release the card.
+`OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion but waits for **封鎖佢**, **收埋先，唔封鎖**, or **冇問題，唔使理** before WhatsApp writes. The explanation call is separate and cannot release the card.
 
-Automatic mode runs the steps and sends one receipt to your own chat when a write completes. Choosing **留低** does not archive or block.
+Automatic mode runs the steps and sends one receipt to your own chat when a write completes. Choosing **冇問題，唔使理** does not archive or block.
 
 ## Cursor Cloud environment notes
 
