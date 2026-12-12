@@ -236,7 +236,10 @@ class _OnnxMaskHeadAdapter:
         mean = x.mean(axis=-1, keepdims=True)
         centered = x - mean
         variance = np.mean(centered * centered, axis=-1, keepdims=True)
-        return centered / np.sqrt(variance + self.eps) * weight + bias
+        centered /= np.sqrt(variance + self.eps)
+        centered *= weight
+        centered += bias
+        return centered
 
     def mask_option_logits_np(self, context_hidden, option_hidden, mask_index: int = 0):
         import numpy as np
@@ -413,7 +416,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         )
     try:
         with np.load(head_npz, allow_pickle=False) as loaded:
-            arrays = {name: loaded[name].astype("float32", copy=True) for name in loaded.files}
+            arrays = {name: loaded[name].astype("float32", copy=False) for name in loaded.files}
     except Exception as exc:
         raise RuntimeError(f"corrupt ONNX head cache {head_npz}: {exc}") from exc
     head = _OnnxMaskHeadAdapter(
@@ -429,7 +432,8 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     )
 
     sess_opts = ort.SessionOptions()
-    sess_opts.enable_cpu_mem_arena = False
+    # Reuse activation buffers across layers and requests. Keep weights file-backed.
+    sess_opts.enable_cpu_mem_arena = True
     sess_opts.enable_mem_pattern = True
     sess_opts.intra_op_num_threads = threads
     sess_opts.inter_op_num_threads = 1
@@ -729,8 +733,8 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
         n_windows = len(encoded_windows)
         if n_windows > _MAX_MASK_WINDOWS:
             raise ValueError("message too long")
-        window_offsets = [list(encoded.offsets) for encoded in encoded_windows]
-        flat_offsets = [span for window in window_offsets for span in window]
+        window_offsets = [encoded.offsets for encoded in encoded_windows]
+        flat_offsets = (span for window in window_offsets for span in window)
         if mask_coverage_truncated(safe_text, flat_offsets, tokenizer):
             raise MaskTruncated("mask truncated")
 
@@ -743,16 +747,13 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
             if width <= 0:
                 width = int(row_ids.shape[0])
             offsets = window_offsets[row]
-            if padding_side == "left":
-                row_ids = row_ids[-width:].copy()
-                row_mask = row_mask[-width:].copy()
-                row_offsets = offsets[-width:]
-            else:
-                row_ids = row_ids[:width].copy()
-                row_mask = row_mask[:width].copy()
-                row_offsets = offsets[:width]
+            if width < len(row_ids):
+                active = slice(-width, None) if padding_side == "left" else slice(width)
+                row_ids = row_ids[active]
+                row_mask = row_mask[active]
+                offsets = offsets[active]
             windows.append({"input_ids": row_ids, "attention_mask": row_mask, "width": width})
-            trimmed_window_offsets.append(row_offsets)
+            trimmed_window_offsets.append(offsets)
         prepared.append(
             {
                 "safe_text": safe_text,
@@ -787,6 +788,7 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
                     batch_mask[row, : item["width"]] = item["attention_mask"]
             context_hidden = _ENCODER(batch_ids, batch_mask)
             logits = _MASK_HEAD.mask_option_logits_np(context_hidden, pooled)
+            del context_hidden
             probabilities = _MASK_HEAD.sigmoid(logits)
             for row, win_idx in enumerate(chunk_indices):
                 item = windows[win_idx]
@@ -865,7 +867,7 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
         if n_windows > _MAX_MASK_WINDOWS:
             raise ValueError("message too long")
         window_offsets = encoded["offset_mapping"].detach().cpu().tolist()
-        flat_offsets = [span for window in window_offsets for span in window]
+        flat_offsets = (span for window in window_offsets for span in window)
         if mask_coverage_truncated(safe_text, flat_offsets, tokenizer):
             raise MaskTruncated("mask truncated")
 
