@@ -40,5 +40,5 @@ Each feature file: H1 + paragraph, then `Sub-features`, `How to get to it (user 
 - [LLM review cooldown](./llm-review-cooldown.md) — per-chat skip of mask+LLM after a successful review (link rules still fire).
 - Malformed LLM confidence — malformed confidence is rejected and does not archive; [primary review tests](../../../../lib/llm-review-confidence.test.js) and [context review tests](../../../../lib/context-llm-confidence.test.js) cover invalid types and ranges, missing confidence, and valid confidence boundaries.
 - [Action receipt](./action-receipt.md) — operator self-chat receipt after archive/block.
-- [Guided poll](./operator-guided-poll.md) — guided mode waits for 封鎖並封存 / 只封存 / 留低.
+- [Guided poll](./operator-guided-poll.md) — guided mode waits for 封鎖佢 / 收埋先，唔封鎖 / 冇問題，唔使理.
 - [WhatsApp transport (whatsmeow / Docker)](./wa-transport.md) — Chromium-free `WaTransport` adapter (`WA_TRANSPORT=whatsmeow`) and pure-Go `wa-bridge/` sidecar (`/data` state paths in `Dockerfile`); offline tests (`lib/wa-transport/*.test.js`, `wa-bridge/bridge_test.go`) and best-effort `npm run test:e2e:boot:whatsmeow`.
