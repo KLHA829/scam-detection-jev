@@ -26,6 +26,7 @@ const TEST_NAMES = [
   'resolves explicit unblock numbers beyond the latest 20 active blocks',
   'retries guided delivery after a failed queue save and keeps the retry after restart',
   'accepts an unblock poll vote after a failed registration save and storage recovery',
+  'keeps scanning edited messages and blocking stale votes when review queue void save fails',
   'successful unblock removes history targets and a reblock restores them',
   'unblocks are applied before history limits without hiding other contacts',
   'failed and kept unblocks do not clear block history',
@@ -79,9 +80,11 @@ const TEST_NAMES = [
   'invariant: saved contact on malicious_host is deferred without archiving or blocking',
   'invariant: context-model block archives only and never auto-blocks',
   'invariant: unsaved lookalike does not archive or block when AI is disabled',
+  'keeps guided fallback and recovers saved operator mode after a transient startup read failure',
+  'defers unsaved malicious-host scam to guided review while operator mode is unknown due to transient read error',
 ];
 
-const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js'];
+const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
