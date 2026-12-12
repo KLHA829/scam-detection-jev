@@ -16,7 +16,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   const transport = {
     getSelfWid: () => 'self@c.us',
     async sendText(_wid, text) {
-      const name = text.includes('左邊：Local A') ? 'A' : 'B';
+      const name = text.includes('邊個：Local A') ? 'A' : 'B';
       events.push(`${name}:receipt`);
       notices.push(text);
       return { id: `out-${notices.length}` };

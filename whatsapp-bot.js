@@ -494,11 +494,20 @@ function attachHandlers(transport, deps) {
       const invalidated = deps.reviewQueue
         ? invalidatePendingGuidedReview(deps.reviewQueue, id)
         : 0;
-      const voided = deps.reviewQueue
-        ? deps.reviewQueue.voidByMessageId(id, 'edited')
-        : [];
+      let hadVoid = false;
+      if (deps.reviewQueue) {
+        try {
+          hadVoid = deps.reviewQueue.voidByMessageId(id, 'edited').length > 0;
+        } catch (err) {
+          hadVoid = true;
+          log.warn('review queue void save failed; continuing edit scan', {
+            messageId: id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       await handleCurrent(msg, {
-        bypassLlmCooldown: voided.length + invalidated > 0 || inFlight.has(id),
+        bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id),
         editedFrom: typeof prevBody === 'string' ? prevBody : null,
       });
     } catch (err) {
