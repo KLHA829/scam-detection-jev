@@ -33,6 +33,8 @@ const TEST_NAMES = [
   'does not cooldown-block a different chat',
   'still archives on heuristic hard-hit inside the cooldown window',
   'forwards SSE chat_archived un-archive events into userRestoredChats so false-positive AI verdicts only alert',
+  'recovers and merges saved cooldowns after a transient startup read failure',
+  'recovers SSE cursor and handledSelfIds after a transient startup read failure without overwriting disk',
 ];
 
 const TEST_FILES = ['lib/llm-review-cooldown.test.js', 'lib/wa-handlers.test.js', 'lib/wa-transport/whatsmeow.test.js'];
