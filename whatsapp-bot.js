@@ -38,6 +38,7 @@ const {
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
+  sendReviewRemindersIfDue,
   confirmOperatorMode,
   confirmReviewChoice,
   confirmUnblockChoice,
@@ -74,6 +75,8 @@ const {
 /**
  * @typedef {import('./lib/operator-handlers').ReviewQueue & {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
+ *   holdOpenReviews?: (accountId: string|null, before?: number) => number,
+ *   releaseHeldReviews?: (accountId: string) => number,
  * }} BotReviewQueue
  */
 
@@ -404,7 +407,48 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  /** @type {{accountId: string|null, at: number}|null} a hold on the review cards that is not saved yet */
+  let pendingReviewHold = null;
+
+  /** @param {string} step @param {unknown} err */
+  function warnReviewCards(step, err) {
+    log.warn(`failed to ${step} review cards on re-pair`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  function settleReviewHold() {
+    if (!pendingReviewHold) return true;
+    try {
+      deps.reviewQueue?.holdOpenReviews?.(pendingReviewHold.accountId, pendingReviewHold.at);
+      pendingReviewHold = null;
+    } catch (err) {
+      warnReviewCards('hold', err);
+    }
+    return !pendingReviewHold;
+  }
+
+  /** Logout or account switch: set the open review cards aside until `ready` names the account. */
+  function holdReviewCards(accountId) {
+    if (!pendingReviewHold) pendingReviewHold = { accountId, at: Date.now() };
+    settleReviewHold();
+  }
+
+  /** @returns {boolean} false while cards of another account may still be open */
+  function releaseReviewCards() {
+    const accountId = typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    if (!settleReviewHold() || !accountId) return false;
+    try {
+      deps.reviewQueue?.releaseHeldReviews?.(accountId);
+      return true;
+    } catch (err) {
+      warnReviewCards('release', err);
+      return false;
+    }
+  }
+
   function clearSessionContextOnLogout() {
+    holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
       activeAccountId = null;
       deps.recentContext?.clear?.();
@@ -422,6 +466,7 @@ function attachHandlers(transport, deps) {
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
+      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -431,7 +476,7 @@ function attachHandlers(transport, deps) {
       });
   }
 
-  // A long-running bot gets no second `ready`, so an unanswered first-run poll is re-checked hourly.
+  // A long-running bot gets no second `ready`, so unanswered first-run and review polls are re-checked hourly.
   const setupReminderTimer = setInterval(() => {
     if (connected) runOperatorSetup();
   }, SETUP_REMINDER_CHECK_MS);
@@ -458,6 +503,7 @@ function attachHandlers(transport, deps) {
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
+      holdReviewCards(activeAccountId);
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
