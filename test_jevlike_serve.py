@@ -514,6 +514,15 @@ class MaskSpanTests(unittest.TestCase):
         self.assertEqual(text[1:9], "91234567")
         self.assertEqual(spans, [{"start": 2, "end": 10, "label": "phone"}])
 
+    def test_utf16_boundaries_inside_and_around_non_bmp_text(self):
+        text = "甲😀\ud800𠀀乙"
+        self.assertEqual(serve._sanitize_surrogates(text), "甲😀\ufffd𠀀乙")
+        spans = [{"start": 3, "end": 5}, {"start": 1, "end": 4}, {"start": 0, "end": 1}]
+        self.assertEqual(
+            serve._to_utf16_spans(text, spans),
+            [{"start": 4, "end": 7}, {"start": 1, "end": 6}, {"start": 0, "end": 1}],
+        )
+
 
 class LabelMetricTests(unittest.TestCase):
     def test_authorized_requires_the_bearer_when_a_key_is_set(self):
@@ -989,6 +998,27 @@ class OnnxBatchPathTests(unittest.TestCase):
             self.assertTrue((ids[mask == 0] == 0).all())
             self.assertTrue((mask[ids != 0] == 1).all())
 
+    def test_onnx_trims_padding_before_batching(self):
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                runtime = self._runtime()
+                tokenizer = runtime["_TOKENIZER"]
+                tokenizer.padding_side = side
+                window, = tokenizer.encode_windows("電話", 96, 48)
+                expected = window.ids.copy()
+                index = 0 if side == "left" else len(expected)
+                window.ids.insert(index, 0)
+                window.attention_mask.insert(index, 0)
+                window.offsets.insert(index, (0, 0))
+                with (
+                    patch.object(tokenizer, "encode_windows", return_value=[window]),
+                    patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}),
+                ):
+                    serve.model_mask_spans("電話")
+                ids, mask = runtime["session"].seen_inputs[-1]
+                self.assertEqual(ids.tolist(), [expected])
+                self.assertTrue((mask == 1).all())
+
     def test_onnx_option_cache_invalidates_on_option_change(self):
         runtime = self._runtime()
         with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
@@ -1401,11 +1431,11 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
 class OnnxEndToEndParityTests(unittest.TestCase):
     def test_exported_onnx_runtime_matches_torch_spans_across_mixed_and_windowed_batches(self):
         try:
-            import numpy  # noqa: F401
-            import onnx  # noqa: F401
+            import numpy as np
+            import onnx
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
-            import torch  # noqa: F401
+            import torch
             import transformers  # noqa: F401
             import jevlike.model  # noqa: F401
         except ImportError as exc:
@@ -1446,6 +1476,10 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     serve.load_runtime()
                     self.assertEqual(serve._BACKEND, "torch")
                     torch_spans = serve.model_mask_spans_batch(rows)
+                    ids = torch.tensor([[2, 4, 5, 3], [2, 6, 3, 1]])
+                    mask = (ids != 1).long()
+                    with torch.inference_mode():
+                        hidden = serve._ENCODER(input_ids=ids, attention_mask=mask).last_hidden_state.numpy()
 
                 with patch.dict(
                     os.environ,
@@ -1464,7 +1498,17 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
                     onnx_spans = serve.model_mask_spans_batch(rows)
                     onnx_single = [serve.model_mask_spans(row) for row in rows]
+                    np.testing.assert_allclose(
+                        serve._ENCODER(ids.numpy(), mask.numpy()), hidden, rtol=1e-5, atol=1e-5
+                    )
 
+                path = serve._encoder_cache_dir(cache, str(enc_dir)) / "encoder.onnx"
+                onnx.checker.check_model(str(path))
+                graph = onnx.load(str(path), load_external_data=False).graph
+                self.assertEqual([item.name for item in graph.input], ["input_ids", "attention_mask"])
+                weights = {tensor.name for tensor in graph.initializer if tensor.data_location == onnx.TensorProto.EXTERNAL}
+                self.assertTrue(weights)
+                self.assertFalse(any(node.op_type == "Transpose" and node.input[0] in weights for node in graph.node))
                 self.assertEqual(onnx_spans, torch_spans)
                 self.assertEqual(onnx_single, torch_spans)
                 self.assertEqual(onnx_spans[1], [])
