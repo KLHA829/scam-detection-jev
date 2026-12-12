@@ -176,3 +176,7 @@ A failed queue write leaves the old poll unresolved in the queue but rejects sta
 - Until the setup poll is answered, only unsaved chats may auto-archive, and none auto-block. Guided mode waits for a choice for every suspicious chat.
 - `幫我自動處理（建議）` is today's automatic path: malicious-host list may block unsaved contacts after masked AI confirmation; lookalike hits and short links go through masked AI review (archive only), and scores do not drive live actions. The receipt feature then messages your own chat.
 - Replying `今日食飯` does not select a choice.
+
+## Unanswered review cards
+
+`sendReviewRemindersIfDue` (hourly check in `whatsapp-bot.js`) nudges the owner in self-chat when a review card has sat unanswered for `REVIEW_REMINDER_MS` (default 24h; `0` disables), at most `REVIEW_REMINDER_MAX` (default 3) times per card, and re-sends the poll. A reminder never archives or blocks. Answering any of a card's polls closes the others; an edited source message voids them all. On logout or account switch the open cards are held (`heldFor`) and not reminded about; when the same account links again they reopen, otherwise they are closed (`voidReason: account_changed`) so another account never sees the previous account's contacts. Covered by `lib/audit-review-queue.test.js` and the re-pair test in `whatsapp-bot.test.js`.

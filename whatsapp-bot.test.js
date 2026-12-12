@@ -528,6 +528,113 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(recentContext.firstContact('85260009999@c.us'), true);
   });
 
+  it('closes the previous account\'s review cards on re-pair so reminders never show them to the new account', async (t) => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-review-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const card = (pollId) => ({ pollId, messageId: `dm-${pollId}`, chatId: 'x@c.us', listName: '陳生', digits: '+852 9123 4567', createdAt: old });
+    const deps = (name) => ({
+      operator: createOperatorState({ env: { OPERATOR_MODE: 'guided' }, filePath: path.join(dir, `${name}-mode.json`) }),
+      reviewQueue: createReviewQueue({ filePath: path.join(dir, `${name}-queue.json`) }),
+      pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
+      recentContext: createRecentContext({ limit: 6 }),
+    });
+    const withSends = (transport) => {
+      const sent = [];
+      transport.sendText = async (_wid, body) => { sent.push(body); };
+      transport.sendPoll = async () => { sent.push('poll'); return `p-${sent.length}`; };
+      return sent;
+    };
+
+    // Same account: the overdue card is reminded.
+    const same = deps('same');
+    same.reviewQueue.add(card('a'));
+    const t1 = makeEmitterTransport('85211111111@c.us');
+    const sent1 = withSends(t1);
+    attachHandlers(t1, same);
+    t1.emit('ready');
+    await settle();
+    assert.equal(sent1.some((body) => /陳生/.test(String(body))), true);
+
+    // Another account linked without a QR in between: closed, nothing sent.
+    const switched = deps('switched');
+    const t2 = makeEmitterTransport('85211111111@c.us');
+    const sent2 = withSends(t2);
+    attachHandlers(t2, switched);
+    t2.emit('ready');
+    await settle();
+    switched.reviewQueue.add(card('b'));
+    t2.setSelfWid('85222222222@c.us');
+    t2.emit('ready');
+    await settle();
+    assert.equal(switched.reviewQueue.get('b').voidReason, 'account_changed');
+    assert.equal(switched.reviewQueue.consume('b'), null);
+    assert.deepEqual(sent2, []);
+
+    // Logged out to QR, then re-paired.
+    const relinked = deps('relinked');
+    const t3 = makeEmitterTransport('85211111111@c.us');
+    const sent3 = withSends(t3);
+    attachHandlers(t3, relinked);
+    t3.emit('ready');
+    await settle();
+    relinked.reviewQueue.add(card('c'));
+    t3.emit('qr', 'new-qr-code');
+    t3.setSelfWid('85222222222@c.us');
+    t3.emit('ready');
+    await settle();
+    assert.equal(relinked.reviewQueue.get('c').voidReason, 'account_changed');
+    assert.deepEqual(sent3, []);
+
+    // Logged out to QR and the same account linked again: the card is open and reminded again.
+    const back = deps('back');
+    const t4 = makeEmitterTransport('85211111111@c.us');
+    const sent4 = withSends(t4);
+    attachHandlers(t4, back);
+    t4.emit('ready');
+    await settle();
+    back.reviewQueue.add({ ...card('d'), reminders: 99, remindedAt: new Date().toISOString() });
+    t4.emit('qr', 'new-qr-code');
+    t4.emit('qr', 'refreshed-qr-code');
+    assert.equal(back.reviewQueue.get('d').heldFor, '85211111111@c.us');
+    assert.deepEqual(back.reviewQueue.findOpenReview(), []);
+    t4.emit('ready');
+    await settle();
+    assert.equal(back.reviewQueue.get('d').heldFor, undefined);
+    assert.equal(back.reviewQueue.get('d').resolved, undefined);
+    // The poll sent before the logout is dead in the bridge, so it is re-sent despite the cap and interval.
+    assert.equal(back.reviewQueue.get('d').repoll, undefined);
+    assert.equal(back.reviewQueue.get('d').reminders, 99);
+    assert.deepEqual(sent4.slice(-2).map((body) => (body === 'poll' ? body : /陳生/.test(String(body)))), [true, 'poll']);
+
+    // A reminder already queued when another account links is dropped.
+    back.reviewQueue.holdOpenReviews('85299999999@c.us');
+    assert.equal(back.reviewQueue.noteReviewReminder('d'), null);
+
+    // The hold survives a restart while logged out, so another account still never sees the card.
+    const restarted = deps('back');
+    const t5 = makeEmitterTransport('85222222222@c.us');
+    const sent5 = withSends(t5);
+    restarted.reviewQueue.add(card('e'));
+    restarted.reviewQueue.holdOpenReviews('85211111111@c.us');
+    attachHandlers(t5, restarted);
+    t5.emit('ready');
+    await settle();
+    assert.equal(restarted.reviewQueue.get('e').voidReason, 'account_changed');
+    assert.deepEqual(sent5, []);
+
+    // A hold that could not be saved is retried with its cut-off: cards created later stay open.
+    const late = createReviewQueue({ filePath: path.join(dir, 'late-queue.json') });
+    late.add(card('old'));
+    late.add({ ...card('new'), createdAt: new Date().toISOString() });
+    late.holdOpenReviews('85211111111@c.us', Date.now() - 60 * 1000);
+    assert.equal(late.releaseHeldReviews('85222222222@c.us'), 1);
+    assert.equal(late.get('old').voidReason, 'account_changed');
+    assert.equal(late.get('new').resolved, undefined);
+  });
+
   it('clears recentContext when ready fires for a different account without qr', () => {
     const { attachHandlers } = require('./whatsapp-bot');
     const transport = makeEmitterTransport('85211111111@c.us');
