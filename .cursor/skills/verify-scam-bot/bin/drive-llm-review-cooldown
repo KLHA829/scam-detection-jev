@@ -35,7 +35,7 @@ const TEST_NAMES = [
   'forwards SSE chat_archived un-archive events into userRestoredChats so false-positive AI verdicts only alert',
   'recovers and merges saved cooldowns after a transient startup read failure',
   'recovers SSE cursor and handledSelfIds after a transient startup read failure without overwriting disk',
-  'advances SSE cursor and delivers deferred self-command after recovery when a self-chat frame was skipped during EBUSY',
+  'advances SSE cursor after recovery when a self-chat frame was skipped during EBUSY',
 ];
 
 const TEST_FILES = ['lib/llm-review-cooldown.test.js', 'lib/wa-handlers.test.js', 'lib/wa-transport/whatsmeow.test.js'];
