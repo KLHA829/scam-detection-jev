@@ -82,9 +82,11 @@ const TEST_NAMES = [
   'invariant: unsaved lookalike does not archive or block when AI is disabled',
   'keeps guided fallback and recovers saved operator mode after a transient startup read failure',
   'defers unsaved malicious-host scam to guided review while operator mode is unknown due to transient read error',
+  'keeps previous cached feed hosts on transient EBUSY during refresh and loads new hosts once cleared',
+  'keeps processIncomingMessage operational on ENOSPC while preserving anti-false-block policy',
 ];
 
-const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
+const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/state-store-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
