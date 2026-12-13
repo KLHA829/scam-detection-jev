@@ -82,6 +82,8 @@ const TEST_NAMES = [
   'invariant: unsaved lookalike does not archive or block when AI is disabled',
   'keeps guided fallback and recovers saved operator mode after a transient startup read failure',
   'defers unsaved malicious-host scam to guided review while operator mode is unknown due to transient read error',
+  'invariant: every repoll review card gets a fresh votable poll under every reminder config without sending disabled reminders',
+  'retries a failed repoll on the next check and skips registering polls voided mid-send',
 ];
 
 const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
