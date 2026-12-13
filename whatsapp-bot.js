@@ -24,6 +24,7 @@ const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
 const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
@@ -245,6 +246,7 @@ async function handleWaMessage(msg, {
     },
     {
       env,
+      accountId: selfWid(transport),
       maskClient,
       llmReview,
       contextLlm,
@@ -387,14 +389,21 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  const accountScopedStores = [
+    deps.recentContext,
+    deps.reviewQueue,
+    deps.llmCooldownStore,
+    deps.botContactNames,
+    deps.userRestoredChats,
+  ];
+
   /** @type {string|null} */
   let activeAccountId =
     typeof deps.recentContext?.accountId === 'function'
       ? deps.recentContext.accountId()
       : null;
-
-  function isLogoutDisconnectReason(reason) {
-    return /logged[_ -]?out|logout|device[_ -]?removed/i.test(String(reason || ''));
+  if (activeAccountId) {
+    setAccountOnStores(accountScopedStores, activeAccountId);
   }
 
   function clearPendingSetupPoll() {
@@ -456,17 +465,20 @@ function attachHandlers(transport, deps) {
     } else if (deps.recentContext?.hasChats?.()) {
       deps.recentContext.clear();
     }
+    setAccountOnStores(accountScopedStores, null);
   }
 
   let connected = false;
 
-  function runOperatorSetup() {
+  /** @param {{ reviewCardsReleased?: boolean }} [options] */
+  function runOperatorSetup({ reviewCardsReleased } = {}) {
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
+      if (deps.reviewQueue && deps.pacer && released) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -507,11 +519,12 @@ function attachHandlers(transport, deps) {
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
-      deps.recentContext?.setAccount?.(currentAccountId);
+      setAccountOnStores(accountScopedStores, currentAccountId);
     }
+    const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
     connected = true;
-    runOperatorSetup();
+    runOperatorSetup({ reviewCardsReleased });
   });
 
   transport.on('message', async (msg) => {
