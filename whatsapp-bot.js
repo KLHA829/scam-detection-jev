@@ -94,6 +94,8 @@ const {
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
+ * @property {() => Promise<unknown>} [waitTurn]
+ * @property {() => void} [releaseTurn]
  */
 
 /**
@@ -192,6 +194,8 @@ async function handleWaMessage(msg, {
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
+  waitTurn = async () => {},
+  releaseTurn = () => {},
 }) {
   const preIgnore = shouldIgnoreMessage({
     fromMe: Boolean(msg.fromMe),
@@ -225,6 +229,8 @@ async function handleWaMessage(msg, {
   const listName = chatListName(sender || contact, msg);
   const refreshSender = async () => readSender(await loadMessageContact(msg));
 
+  // Contact lookups finish in any order; the chat still sees messages in arrival order.
+  await waitTurn();
   const result = await processIncomingMessage(
     {
       fromMe: Boolean(msg.fromMe),
@@ -313,7 +319,7 @@ async function handleWaMessage(msg, {
           isCurrent,
         }),
     },
-  );
+  ).finally(releaseTurn);
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
     await sendActionNotice(transport, result, {
       maskClient,
@@ -368,6 +374,8 @@ const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
  */
 function attachHandlers(transport, deps) {
   const inFlight = new Map();
+  /** @type {Map<string, Promise<unknown>>} */
+  const arrivals = new Map();
   let setupInFlight = false;
   /**
    * @param {WhatsAppMessage} msg
@@ -379,9 +387,18 @@ function attachHandlers(transport, deps) {
     const revision = {};
     if (id) inFlight.set(id, revision);
     const isCurrent = () => !id || inFlight.get(id) === revision;
+    const key = msg && msg.from ? String(msg.from) : '';
+    const before = arrivals.get(key) || Promise.resolve();
+    /** @type {() => void} */
+    let releaseTurn = () => {};
+    const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
+    const queued = before.then(() => mine);
+    arrivals.set(key, queued);
     try {
-      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent });
+      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent, waitTurn: () => before, releaseTurn });
     } finally {
+      releaseTurn();
+      if (arrivals.get(key) === queued) arrivals.delete(key);
       if (id && isCurrent()) inFlight.delete(id);
     }
   }
