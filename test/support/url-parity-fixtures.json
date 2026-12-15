@@ -1,0 +1,204 @@
+{
+  "maskingCases": [
+    {
+      "name": "standard https path",
+      "text": "https://evil.example/secret-token-123",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token-123"]
+    },
+    {
+      "name": "single-slash https path",
+      "text": "https:/evil.example/secret-token-123",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token-123"]
+    },
+    {
+      "name": "backslash http path",
+      "text": "http:\\evil.example\\secret-token-123",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token-123"]
+    },
+    {
+      "name": "mixed backslash-slash https path",
+      "text": "https:\\/evil.example/secret-token-123",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token-123"]
+    },
+    {
+      "name": "triple-slash https path",
+      "text": "https:///evil.example/secret-token-123",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token-123"]
+    },
+    {
+      "name": "single-slash userinfo and path",
+      "text": "https:/user:pass@evil.example/path",
+      "expectedHost": "evil.example",
+      "mustMask": ["user:pass", "/path"]
+    },
+    {
+      "name": "double-slash userinfo and path",
+      "text": "https://alice:s3cret!@evil.example/reset",
+      "expectedHost": "evil.example",
+      "mustMask": ["alice:s3cret!", "/reset"]
+    },
+    {
+      "name": "full-width double-slash https path",
+      "text": "ｈｔｔｐｓ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｓｅｃｒｅｔ",
+      "expectedHost": "evil.example",
+      "mustMask": ["ｓｅｃｒｅｔ"]
+    },
+    {
+      "name": "full-width single-slash https path",
+      "text": "ｈｔｔｐｓ：／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｓｅｃｒｅｔ",
+      "expectedHost": "evil.example",
+      "mustMask": ["ｓｅｃｒｅｔ"]
+    },
+    {
+      "name": "full-width backslash http path",
+      "text": "ｈｔｔｐ：＼ｅｖｉｌ．ｅｘａｍｐｌｅ＼ｓｅｃｒｅｔ",
+      "expectedHost": "evil.example",
+      "mustMask": ["ｓｅｃｒｅｔ"]
+    },
+    {
+      "name": "ideographic dot with scheme",
+      "text": "https://evil。example/secret",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret"]
+    },
+    {
+      "name": "ideographic dot with www",
+      "text": "www。evil。example/secret",
+      "expectedHost": "www.evil.example",
+      "mustMask": ["secret"]
+    },
+    {
+      "name": "standard www path",
+      "text": "www.evil.example/secret",
+      "expectedHost": "www.evil.example",
+      "mustMask": ["secret"]
+    },
+    {
+      "name": "punycode host path",
+      "text": "https://xn--fsq.com/secret-token",
+      "expectedHost": "xn--fsq.com",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "unicode IDN host path",
+      "text": "https://例.com/secret-token",
+      "expectedHost": "xn--fsq.com",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "query-only URL without slash",
+      "text": "https://evil.example?token=secret123",
+      "expectedHost": "evil.example",
+      "mustMask": ["token=secret123"]
+    },
+    {
+      "name": "official host with query-string decoy (double slash)",
+      "text": "https://hsbc.com.hk/?next=https://evil.example/steal",
+      "expectedHost": "hsbc.com.hk",
+      "official": true,
+      "mustMask": ["evil.example/steal"],
+      "mustKeep": ["hsbc.com.hk"]
+    },
+    {
+      "name": "official host with query-string decoy (single slash)",
+      "text": "https:/hsbc.com.hk/?next=https://evil.example/steal",
+      "expectedHost": "hsbc.com.hk",
+      "official": true,
+      "mustMask": ["evil.example/steal"],
+      "mustKeep": ["hsbc.com.hk"]
+    },
+    {
+      "name": "official PayMe host with single slash",
+      "text": "https:/payme.hsbc/u/secret-handle",
+      "expectedHost": "payme.hsbc",
+      "official": true,
+      "mustMask": ["secret-handle"],
+      "mustKeep": ["payme.hsbc"]
+    },
+    {
+      "name": "official HSBC host with backslash",
+      "text": "http:\\hsbc.com.hk\\secret-page",
+      "expectedHost": "hsbc.com.hk",
+      "official": true,
+      "mustMask": ["secret-page"],
+      "mustKeep": ["hsbc.com.hk"]
+    },
+    {
+      "name": "FPS label before single-slash URL",
+      "text": "fps: https:/evil.example/pay-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["pay-token"],
+      "forbidAccountSpanOn": "https"
+    },
+    {
+      "name": "short link with ideographic dot",
+      "text": "wa。me/abc123secret",
+      "expectedHost": "wa.me",
+      "mustMask": ["abc123secret"]
+    },
+    {
+      "name": "full-width URL inside full-width parentheses",
+      "text": "請看（ｈｔｔｐｓ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｓｅｃｒｅｔ）",
+      "expectedHost": "evil.example",
+      "mustMask": ["ｓｅｃｒｅｔ"],
+      "mustKeep": ["）"]
+    }
+  ],
+  "classificationCases": [
+    { "text": "https://evil.example/x", "expected": "URL" },
+    { "text": "https:/evil.example/x", "expected": "URL" },
+    { "text": "http:\\evil.example\\x", "expected": "URL" },
+    { "text": "https:\\/evil.example/x", "expected": "URL" },
+    { "text": "ｈｔｔｐｓ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｓｅｃｒｅｔ", "expected": "URL" },
+    { "text": "ｈｔｔｐｓ：／ｅｖｉｌ．ｅｘａｍｐｌｅ", "expected": "URL" },
+    { "text": "ｈｔｔｐｓ：／ｕｓｅｒ：ｐａｓｓ＠ｅｖｉｌ．ｃｏｍ／ｐａｔｈ", "expected": "URL" },
+    { "text": "evil。com", "expected": "URL" },
+    { "text": "ｅｖｉｌ．ｃｏｍ", "expected": "URL" },
+    { "text": "evil.example", "expected": "URL" },
+    { "text": "www.evil.example", "expected": "URL" },
+    { "text": "xn--fsq.com", "expected": "URL" },
+    { "text": "例.com", "expected": "URL" },
+    { "text": "?token=secret123", "expected": "URL" },
+    { "text": "alert@evil.example", "expected": "EMAIL" },
+    { "text": "ａｌｉｃｅ＠ｅｖｉｌ．ｅｘａｍｐｌｅ", "expected": "EMAIL" }
+  ],
+  "queryDecoyCases": [
+    {
+      "text": "https://hsbc.com.hk/?next=https://evil.example/steal",
+      "outerHost": "hsbc.com.hk",
+      "decoyHost": "evil.example"
+    },
+    {
+      "text": "https:/hsbc.com.hk/?next=https://evil.example/steal",
+      "outerHost": "hsbc.com.hk",
+      "decoyHost": "evil.example"
+    },
+    {
+      "text": "https://payme.hsbc/u/abc?redirect=evil.com",
+      "outerHost": "payme.hsbc",
+      "decoyHost": "evil.com"
+    }
+  ],
+  "punycodeUnicodePairs": [
+    {
+      "punycodeUrl": "https://xn--fsq.com/secret-token",
+      "unicodeUrl": "https://例.com/secret-token",
+      "punycodeHost": "xn--fsq.com",
+      "unicodeHost": "例.com"
+    }
+  ],
+  "emailPolicyCases": [
+    { "text": "a@evil.example", "maliciousHost": "evil.example" },
+    { "text": "ａ＠ｅｖｉｌ．ｅｘａｍｐｌｅ", "maliciousHost": "evil.example" },
+    { "text": "user@evil。example", "maliciousHost": "evil.example" }
+  ],
+  "fakeBareTldCases": [
+    "check invoice.exe and v1.2",
+    "open report.notarealtld today"
+  ]
+}
