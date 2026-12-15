@@ -74,6 +74,7 @@ const {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
  *   holdOpenReviews?: (accountId: string|null, before?: number) => number,
  *   releaseHeldReviews?: (accountId: string) => number,
+ *   hasReview?: (messageId: string|null) => boolean,
  * }} BotReviewQueue
  */
 
@@ -565,7 +566,9 @@ function attachHandlers(transport, deps) {
         }
       }
       await handleCurrent(msg, {
-        bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id),
+        // An edit of a message that already had a card is reviewed again even if that card was closed earlier.
+        bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id) ||
+          Boolean(deps.reviewQueue?.hasReview?.(id)),
         editedFrom: typeof prevBody === 'string' ? prevBody : null,
       });
     } catch (err) {
