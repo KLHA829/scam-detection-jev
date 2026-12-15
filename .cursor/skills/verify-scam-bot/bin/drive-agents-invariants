@@ -96,6 +96,8 @@ const TEST_NAMES = [
   'invariant: editing a legacy ID-less turn with messageId + prevBody drops pre-edit canary across LLM, receipt, and empty edit',
   'invariant: in-flight guided delivery, in-flight LLM review, and in-flight consumed poll all void cleanly on edit',
   'invariant: saved-contact scam_to_scam edit in auto mode never auto-archives or auto-blocks and voids prior poll',
+  'invariant: every repoll review card gets a fresh votable poll under every reminder config without sending disabled reminders',
+  'retries a failed repoll on the next check and skips registering polls voided mid-send',
 ];
 
 const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/contact-policy-invariants.test.js', 'lib/state-store-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/edit-lifecycle-invariants.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];

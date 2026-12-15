@@ -37,6 +37,7 @@ const {
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
+  resendReviewPolls,
   sendReviewRemindersIfDue,
   handleSelfMessage,
   handleVoteUpdate,
@@ -461,7 +462,10 @@ function attachHandlers(transport, deps) {
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) {
+        await resendReviewPolls(transport, deps.reviewQueue, deps.pacer);
+        await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      }
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
