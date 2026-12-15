@@ -5,6 +5,7 @@
   },
   "include": [],
   "files": [
+    "lib/account-scope.js",
     "lib/action-notice.js",
     "lib/action-pacer.js",
     "lib/apply-review-choice.js",
