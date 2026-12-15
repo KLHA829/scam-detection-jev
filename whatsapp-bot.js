@@ -522,6 +522,8 @@ function attachHandlers(transport, deps) {
     }
     const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
+    // Cards held at logout are released before any vote for them is taken.
+    if (deps.reviewQueue) releaseReviewCards();
     connected = true;
     runOperatorSetup({ reviewCardsReleased });
   });
