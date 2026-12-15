@@ -82,9 +82,27 @@ const TEST_NAMES = [
   'invariant: unsaved lookalike does not archive or block when AI is disabled',
   'keeps guided fallback and recovers saved operator mode after a transient startup read failure',
   'defers unsaved malicious-host scam to guided review while operator mode is unknown due to transient read error',
+  'isolates every per-account store across A -> logout (qr) -> B and preserves A on same-account re-link',
+  'clears transport selfWid and selfLid on qr and account switch so Account A LID is never treated as Account B self-chat',
+  'invariant: policy matrix (savedContact x mode x signal) enforces zero false auto-actions',
+  'invariant: block-policy, sender-contact & bot-contact-names handle saved, unknown, and @lid rotation',
+  'invariant: guided block, label, clear-label, and unblock never rename or delete saved/unknown contacts',
+  'keeps previous cached feed hosts on transient EBUSY during refresh and loads new hosts once cleared',
+  'keeps processIncomingMessage operational on ENOSPC while preserving anti-false-block policy',
+  'invariant (scam_to_scam × healthy): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant (scam_to_scam × save_fails): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant (scam_to_benign × healthy): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant (scam_to_benign × save_fails): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant (scam_to_empty × healthy): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant (scam_to_empty × save_fails): drops pre-edit canary, voids prior poll, routes stale votes as voided, and keeps scanning',
+  'invariant: editing a legacy ID-less turn with messageId + prevBody drops pre-edit canary across LLM, receipt, and empty edit',
+  'invariant: in-flight guided delivery, in-flight LLM review, and in-flight consumed poll all void cleanly on edit',
+  'invariant: saved-contact scam_to_scam edit in auto mode never auto-archives or auto-blocks and voids prior poll',
+  'invariant: every repoll review card gets a fresh votable poll under every reminder config without sending disabled reminders',
+  'retries a failed repoll on the next check and skips registering polls voided mid-send',
 ];
 
-const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
+const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/account-isolation.test.js', 'lib/contact-policy-invariants.test.js', 'lib/state-store-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/edit-lifecycle-invariants.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
