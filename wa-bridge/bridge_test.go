@@ -4766,3 +4766,75 @@ func TestLoggedOutClearsPreviousAccountStateAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestRedeliveredOriginalKeepsMediaUnderEarlierCaptionEdit(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	chatJID := types.NewJID("85261115557", types.DefaultUserServer)
+	sent := time.Unix(1700000000, 0)
+	info := func(id types.MessageID, ts time.Time) types.MessageInfo {
+		return types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID}, ID: id, Timestamp: ts}
+	}
+	bridge.handleIncomingMessage(&events.Message{
+		Info: info("edit-img", sent.Add(time.Minute)),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("img-a")},
+			EditedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("new caption")}},
+		}},
+	})
+	bridge.handleIncomingMessage(&events.Message{Info: info("img-a", sent), Message: &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1, 2, 3}, Mimetype: proto.String("image/jpeg")},
+	}})
+
+	stored, found, err := bridge.store.GetMessage(ctx, "img-a")
+	if err != nil || !found {
+		t.Fatalf("GetMessage = %v, %v", found, err)
+	}
+	content := &waE2E.Message{}
+	if err := proto.Unmarshal(stored.Content, content); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	img := content.GetImageMessage()
+	if stored.Body != "new caption" || img.GetCaption() != "new caption" || len(img.GetMediaKey()) == 0 {
+		t.Fatalf("stored body %q caption %q media key %v, want the edited caption over the original media", stored.Body, img.GetCaption(), img.GetMediaKey())
+	}
+}
+
+func TestRedeliveredOriginalReplacesEmptyCachedBody(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	chatJID := types.NewJID("85261115558", types.DefaultUserServer)
+	sent := time.Unix(1700000000, 0)
+	if err := bridge.store.SaveMessage(ctx, StoredMessage{ID: "old-a", ChatJID: chatJID.String(), SenderJID: chatJID.String(), Timestamp: sent}); err != nil {
+		t.Fatalf("SaveMessage: %v", err)
+	}
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
+	bridge.handleIncomingMessage(&events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID}, ID: "old-a", Timestamp: sent},
+		Message: &waE2E.Message{Conversation: proto.String("A")},
+	})
+	stored, found, err := bridge.store.GetMessage(ctx, "old-a")
+	if err != nil || !found || stored.Body != "A" {
+		t.Fatalf("stored = (%q, %v, %v), want %q", stored.Body, found, err, "A")
+	}
+	select {
+	case evt := <-ch:
+		if evt.Type != "message" {
+			t.Fatalf("published %q, want message", evt.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("redelivered message with an empty cached body was not published")
+	}
+}
