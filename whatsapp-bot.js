@@ -24,27 +24,24 @@ const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
 const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId, routeVote } = require('./lib/self-chat');
+const { serializedId } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const {
-  VOIDED_POLL_TEXT,
   selfWid,
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
+  resendReviewPolls,
   sendReviewRemindersIfDue,
-  confirmOperatorMode,
-  confirmReviewChoice,
-  confirmUnblockChoice,
   handleSelfMessage,
-  handleMenuChoice,
-  confirmUnblockPick,
+  handleVoteUpdate,
   isSelfChatId,
 } = require('./lib/operator-handlers');
 const {
@@ -245,6 +242,7 @@ async function handleWaMessage(msg, {
     },
     {
       env,
+      accountId: selfWid(transport),
       maskClient,
       llmReview,
       contextLlm,
@@ -387,14 +385,21 @@ function attachHandlers(transport, deps) {
     }
   }
 
+  const accountScopedStores = [
+    deps.recentContext,
+    deps.reviewQueue,
+    deps.llmCooldownStore,
+    deps.botContactNames,
+    deps.userRestoredChats,
+  ];
+
   /** @type {string|null} */
   let activeAccountId =
     typeof deps.recentContext?.accountId === 'function'
       ? deps.recentContext.accountId()
       : null;
-
-  function isLogoutDisconnectReason(reason) {
-    return /logged[_ -]?out|logout|device[_ -]?removed/i.test(String(reason || ''));
+  if (activeAccountId) {
+    setAccountOnStores(accountScopedStores, activeAccountId);
   }
 
   function clearPendingSetupPoll() {
@@ -456,17 +461,23 @@ function attachHandlers(transport, deps) {
     } else if (deps.recentContext?.hasChats?.()) {
       deps.recentContext.clear();
     }
+    setAccountOnStores(accountScopedStores, null);
   }
 
   let connected = false;
 
-  function runOperatorSetup() {
+  /** @param {{ reviewCardsReleased?: boolean }} [options] */
+  function runOperatorSetup({ reviewCardsReleased } = {}) {
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
+      if (deps.reviewQueue && deps.pacer && released) {
+        await resendReviewPolls(transport, deps.reviewQueue, deps.pacer);
+        await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      }
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -507,11 +518,12 @@ function attachHandlers(transport, deps) {
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
-      deps.recentContext?.setAccount?.(currentAccountId);
+      setAccountOnStores(accountScopedStores, currentAccountId);
     }
+    const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
     connected = true;
-    runOperatorSetup();
+    runOperatorSetup({ reviewCardsReleased });
   });
 
   transport.on('message', async (msg) => {
@@ -583,41 +595,7 @@ function attachHandlers(transport, deps) {
   transport.on('vote_update', async (vote) => {
     try {
       if (!deps.operator || !deps.reviewQueue) return;
-      const route = routeVote(vote, {
-        operator: deps.operator,
-        queue: deps.reviewQueue,
-      });
-      if (route.kind === 'setup') {
-        await confirmOperatorMode(transport, deps.operator, route.mode);
-      } else if (route.kind === 'menu' && route.choice) {
-        await handleMenuChoice(route.choice, { transport, ...deps });
-      } else if (route.kind === 'unblock_pick') {
-        await confirmUnblockPick(route.label, route.pollId, { transport, ...deps });
-      } else if (route.kind === 'already') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, '已經處理咗。');
-      } else if (route.kind === 'voided') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, VOIDED_POLL_TEXT);
-      } else if (route.kind === 'review') {
-        await confirmReviewChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      } else if (route.kind === 'unblock') {
-        await confirmUnblockChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      }
+      await handleVoteUpdate(vote, { transport, ...deps });
     } catch (err) {
       log.error('vote handler failed', { error: err.message });
     }

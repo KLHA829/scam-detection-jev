@@ -54,10 +54,7 @@ func extractStructuredMessage(msg *waE2E.Message) (extractedMessage, bool) {
 		return reviewableMessage("list", l.GetContextInfo(), parts), true
 	}
 	if tpl := msg.GetTemplateMessage(); tpl != nil {
-		parts := hydratedTemplateText(tpl.GetHydratedTemplate())
-		parts = append(parts, hydratedTemplateText(tpl.GetHydratedFourRowTemplate())...)
-		parts = append(parts, interactiveText(tpl.GetInteractiveMessageTemplate())...)
-		return reviewableMessage("template", tpl.GetContextInfo(), parts), true
+		return reviewableMessage("template", tpl.GetContextInfo(), templateMessageText(tpl)), true
 	}
 	if im := msg.GetInteractiveMessage(); im != nil {
 		return reviewableMessage("interactive", im.GetContextInfo(), interactiveText(im)), true
@@ -92,6 +89,70 @@ func extractStructuredMessage(msg *waE2E.Message) (extractedMessage, bool) {
 	}
 	if r := msg.GetInteractiveResponseMessage(); r != nil {
 		return reviewableMessage("interactive_response", r.GetContextInfo(), []string{r.GetBody().GetText()}), true
+	}
+	if o := msg.GetOrderMessage(); o != nil {
+		return reviewableMessage("order", o.GetContextInfo(), []string{o.GetOrderTitle(), o.GetMessage()}), true
+	}
+	if inv := msg.GetInvoiceMessage(); inv != nil {
+		return reviewableMessage("invoice", nil, []string{inv.GetNote()}), true
+	}
+	if hsm := msg.GetHighlyStructuredMessage(); hsm != nil {
+		parts := templateMessageText(hsm.GetHydratedHsm())
+		parts = append(parts, hsm.GetParams()...)
+		for _, p := range hsm.GetLocalizableParams() {
+			parts = append(parts, p.GetDefault())
+		}
+		return reviewableMessage("template", hsm.GetHydratedHsm().GetContextInfo(), parts), true
+	}
+	if inv := msg.GetNewsletterAdminInviteMessage(); inv != nil {
+		return reviewableMessage("newsletter_invite", inv.GetContextInfo(), []string{inv.GetNewsletterName(), inv.GetCaption()}), true
+	}
+	if inv := msg.GetNewsletterFollowerInviteMessageV2(); inv != nil {
+		return reviewableMessage("newsletter_invite", inv.GetContextInfo(), []string{inv.GetNewsletterName(), inv.GetCaption()}), true
+	}
+	if ev := msg.GetEventInviteMessage(); ev != nil {
+		return reviewableMessage("event_invite", ev.GetContextInfo(), []string{ev.GetEventTitle(), ev.GetCaption(), ev.GetLocationName(), ev.GetCallLink()}), true
+	}
+	if sc := msg.GetScheduledCallCreationMessage(); sc != nil {
+		return reviewableMessage("scheduled_call", nil, []string{sc.GetTitle()}), true
+	}
+	if bc := msg.GetBcallMessage(); bc != nil {
+		return reviewableMessage("bcall", nil, []string{bc.GetCaption()}), true
+	}
+	if sp := msg.GetStickerPackMessage(); sp != nil {
+		return reviewableMessage("sticker_pack", sp.GetContextInfo(), []string{sp.GetName(), sp.GetPublisher(), sp.GetCaption(), sp.GetPackDescription()}), true
+	}
+	if snap := pollResultSnapshot(msg); snap != nil {
+		parts := []string{snap.GetName()}
+		for _, v := range snap.GetPollVotes() {
+			parts = append(parts, v.GetOptionName())
+		}
+		return reviewableMessage("poll_result", snap.GetContextInfo(), parts), true
+	}
+	if opt := msg.GetPollAddOptionMessage(); opt != nil {
+		return reviewableMessage("poll_add_option", nil, []string{opt.GetAddOption().GetOptionName()}), true
+	}
+	if sq := msg.GetStatusQuotedMessage(); sq != nil {
+		return reviewableMessage("status_quoted", nil, []string{sq.GetText()}), true
+	}
+	if sqa := msg.GetStatusQuestionAnswerMessage(); sqa != nil {
+		return reviewableMessage("status_question_answer", nil, []string{sqa.GetText()}), true
+	}
+	if qr := msg.GetQuestionResponseMessage(); qr != nil {
+		return reviewableMessage("question_response", nil, []string{qr.GetText()}), true
+	}
+	if pr := msg.GetPaymentReminderMessage(); pr != nil {
+		return reviewableMessage("payment_reminder", nil, []string{pr.GetDescription()}), true
+	}
+	if sp := msg.GetSplitPaymentMessage(); sp != nil {
+		return reviewableMessage("split_payment", sp.GetContextInfo(), []string{sp.GetDescription()}), true
+	}
+	if rr := msg.GetRichResponseMessage(); rr != nil {
+		parts := make([]string, 0, len(rr.GetSubmessages()))
+		for _, sub := range rr.GetSubmessages() {
+			parts = append(parts, sub.GetMessageText())
+		}
+		return reviewableMessage("rich_response", rr.GetContextInfo(), parts), true
 	}
 	return extractedMessage{}, false
 }
@@ -129,6 +190,28 @@ func pollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {
 		}
 	}
 	return nil
+}
+
+func pollResultSnapshot(msg *waE2E.Message) *waE2E.PollResultSnapshotMessage {
+	for _, snap := range []*waE2E.PollResultSnapshotMessage{
+		msg.GetPollResultSnapshotMessage(),
+		msg.GetPollResultSnapshotMessageV3(),
+	} {
+		if snap != nil {
+			return snap
+		}
+	}
+	return nil
+}
+
+func templateMessageText(tpl *waE2E.TemplateMessage) []string {
+	if tpl == nil {
+		return nil
+	}
+	parts := hydratedTemplateText(tpl.GetHydratedTemplate())
+	parts = append(parts, hydratedTemplateText(tpl.GetHydratedFourRowTemplate())...)
+	parts = append(parts, interactiveText(tpl.GetInteractiveMessageTemplate())...)
+	return parts
 }
 
 func locationText(loc *waE2E.LocationMessage) []string {
