@@ -1643,7 +1643,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		content := prev.Content
 		// A caption edit that arrived first carries no media key; merge it over this original.
 		if edit := (&waE2E.Message{}); len(prev.Content) > 0 && proto.Unmarshal(prev.Content, edit) == nil {
-			content = marshalContent(editedContent(marshalContent(extracted.content), edit))
+			content = marshalContent(editedContent(marshalContent(storableContent(extracted.content)), edit))
 		}
 		_ = b.store.SaveMessage(ctx, StoredMessage{
 			ID:        msgID,

@@ -4789,7 +4789,8 @@ func TestRedeliveredOriginalKeepsMediaUnderEarlierCaptionEdit(t *testing.T) {
 		}},
 	})
 	bridge.handleIncomingMessage(&events.Message{Info: info("img-a", sent), Message: &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1, 2, 3}, Mimetype: proto.String("image/jpeg")},
+		ImageMessage:       &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1, 2, 3}, Mimetype: proto.String("image/jpeg")},
+		MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: []byte{9, 9, 9}},
 	}})
 
 	stored, found, err := bridge.store.GetMessage(ctx, "img-a")
@@ -4801,6 +4802,9 @@ func TestRedeliveredOriginalKeepsMediaUnderEarlierCaptionEdit(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	img := content.GetImageMessage()
+	if content.GetMessageContextInfo() != nil {
+		t.Fatalf("stored content keeps the per-message secret: %v", content.GetMessageContextInfo())
+	}
 	if stored.Body != "new caption" || img.GetCaption() != "new caption" || len(img.GetMediaKey()) == 0 {
 		t.Fatalf("stored body %q caption %q media key %v, want the edited caption over the original media", stored.Body, img.GetCaption(), img.GetMediaKey())
 	}
