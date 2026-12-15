@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from bisect import bisect_left
 
 _SURNAME = (
@@ -69,7 +70,7 @@ _MASK_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
         "account",
         re.compile(
             rf"(?:{_W_BEFORE}payme{_W_AFTER}|轉數快|转数快|{_W_BEFORE}fps{_W_AFTER})"
-            r"(?:\s*(?:id|號碼|号码|戶口|户口|帳號|账号))?\s*[:：#]?\s*(?!https?://)([A-Z0-9._+-]{4,32}|[0-9]{4}\s+[0-9]{4})",
+            r"(?:\s*(?:id|號碼|号码|戶口|户口|帳號|账号))?\s*[:：#]?\s*(?!https?:[/\\]+)([A-Z0-9_+-][A-Z0-9._+-]{3,31}|[0-9]{4}\s+[0-9]{4})",
             re.I,
         ),
         1,
@@ -81,10 +82,12 @@ _OTP_NEAR = re.compile(
     re.I,
 )
 _OTP_BARE = re.compile(r"(?<![0-9])[0-9]{6,8}(?![0-9])")
-_URL_RE = re.compile(r"https?://[^\s<>\"'）)】]+", re.I)
-_WWW_RE = re.compile(_W_BEFORE + r"www\.[^\s<>\"'）)】]+", re.I)
+_SCHEME_PREFIX_RE = re.compile(r"^https?:[/\\]+", re.I)
+_URL_RE = re.compile(r"https?:[/\\]+[^\s<>\"'）)】]+", re.I)
+_WWW_RE = re.compile(_W_BEFORE + r"www[.。｡][^\s<>\"'）)】]+", re.I)
 _SHORT_RE = re.compile(
-    _W_BEFORE + r"((?:wa\.me|t\.me|bit\.ly|tinyurl\.com)/)([A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)",
+    _W_BEFORE
+    + r"((?:wa[.。｡]me|t[.。｡]me|bit[.。｡]ly|tinyurl[.。｡]com)[/\\])([A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)",
     re.I,
 )
 
@@ -114,11 +117,46 @@ def _otp_spans(text: str) -> list[dict]:
     )
 
 
+def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
+    """NFKC-fold full-width URL characters while preserving full-width parens as delimiters."""
+    chunks: list[list] = []
+    for idx, ch in enumerate(text):
+        folded = ch if ch in ("\uff08", "\uff09") else unicodedata.normalize("NFKC", ch)
+        if chunks and ch not in ("\uff08", "\uff09") and chunks[-1][2] not in ("\uff08", "\uff09"):
+            combined = unicodedata.normalize("NFKC", chunks[-1][2] + ch)
+            if combined != chunks[-1][3] + folded:
+                chunks[-1][1] = idx + 1
+                chunks[-1][2] += ch
+                chunks[-1][3] = combined
+                continue
+        chunks.append([idx, idx + 1, ch, folded])
+    out_parts: list[str] = []
+    map_start: list[int] = []
+    map_end: list[int] = []
+    for start, end, _raw, folded in chunks:
+        out_parts.append(folded)
+        for _ in folded:
+            map_start.append(start)
+            map_end.append(end)
+    return "".join(out_parts), map_start, map_end
+
+
+def _normalize_for_urlparse(raw: str) -> str:
+    scheme_match = _SCHEME_PREFIX_RE.match(raw)
+    if scheme_match:
+        scheme = raw[: raw.index(":")].lower()
+        rest = raw[scheme_match.end() :]
+    else:
+        scheme = "https"
+        rest = raw
+    return f"{scheme}://{rest.replace(chr(92), '/')}"
+
+
 def _url_authority_bounds(raw: str) -> tuple[int, int, int, int] | None:
-    scheme_at = raw.find("://")
-    user_at = scheme_at + 3 if scheme_at >= 0 else 0
+    scheme_match = _SCHEME_PREFIX_RE.match(raw)
+    user_at = scheme_match.end() if scheme_match else 0
     path_at = len(raw)
-    for delim in ("/", "?", "#"):
+    for delim in ("/", "\\", "?", "#"):
         idx = raw.find(delim, user_at)
         if idx >= 0 and idx < path_at:
             path_at = idx
@@ -136,38 +174,42 @@ def _url_authority_bounds(raw: str) -> tuple[int, int, int, int] | None:
 def _url_spans(text: str) -> list[dict]:
     from urllib.parse import urlparse
 
+    norm, map_start, map_end = _nfkc_for_url_scan(text)
+    if not norm:
+        return []
+
+    def _map_span(start: int, end: int, replacement: str | None = None) -> dict:
+        item: dict = {
+            "start": map_start[start],
+            "end": map_end[end - 1],
+            "label": "url",
+        }
+        if replacement is not None:
+            item["replacement"] = replacement
+        return item
+
     spans = []
     for pattern in (_URL_RE, _WWW_RE):
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(norm):
             raw = match.group(0)
-            parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-            bounds = _url_authority_bounds(raw) if parsed.hostname else None
+            try:
+                hostname = urlparse(_normalize_for_urlparse(raw)).hostname
+            except ValueError:
+                hostname = None
+            bounds = _url_authority_bounds(raw) if hostname else None
             if bounds is None:
-                spans.append({"start": match.start(), "end": match.end(), "label": "url"})
+                spans.append(_map_span(match.start(), match.end()))
                 continue
             user_at, at, _host_start, path_at = bounds
             if at > user_at:
-                spans.append(
-                    {
-                        "start": match.start() + user_at,
-                        "end": match.start() + at,
-                        "label": "url",
-                    }
-                )
+                spans.append(_map_span(match.start() + user_at, match.start() + at))
             if path_at < len(raw):
-                spans.append(
-                    {
-                        "start": match.start() + path_at,
-                        "end": match.end(),
-                        "label": "url",
-                        "replacement": " XXX",
-                    }
-                )
-    for match in _SHORT_RE.finditer(text):
+                spans.append(_map_span(match.start() + path_at, match.end(), replacement=" XXX"))
+    for match in _SHORT_RE.finditer(norm):
         prefix, secret = match.group(1), match.group(2)
         if secret:
             start = match.start() + len(prefix)
-            spans.append({"start": start, "end": start + len(secret), "label": "url"})
+            spans.append(_map_span(start, start + len(secret)))
     return spans
 
 
