@@ -31,21 +31,16 @@ const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId, routeVote } = require('./lib/self-chat');
+const { serializedId } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const {
-  VOIDED_POLL_TEXT,
   selfWid,
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
   sendReviewRemindersIfDue,
-  confirmOperatorMode,
-  confirmReviewChoice,
-  confirmUnblockChoice,
   handleSelfMessage,
-  handleMenuChoice,
-  confirmUnblockPick,
+  handleVoteUpdate,
   isSelfChatId,
 } = require('./lib/operator-handlers');
 const {
@@ -596,41 +591,7 @@ function attachHandlers(transport, deps) {
   transport.on('vote_update', async (vote) => {
     try {
       if (!deps.operator || !deps.reviewQueue) return;
-      const route = routeVote(vote, {
-        operator: deps.operator,
-        queue: deps.reviewQueue,
-      });
-      if (route.kind === 'setup') {
-        await confirmOperatorMode(transport, deps.operator, route.mode);
-      } else if (route.kind === 'menu' && route.choice) {
-        await handleMenuChoice(route.choice, { transport, ...deps });
-      } else if (route.kind === 'unblock_pick') {
-        await confirmUnblockPick(route.label, route.pollId, { transport, ...deps });
-      } else if (route.kind === 'already') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, '已經處理咗。');
-      } else if (route.kind === 'voided') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, VOIDED_POLL_TEXT);
-      } else if (route.kind === 'review') {
-        await confirmReviewChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      } else if (route.kind === 'unblock') {
-        await confirmUnblockChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      }
+      await handleVoteUpdate(vote, { transport, ...deps });
     } catch (err) {
       log.error('vote handler failed', { error: err.message });
     }
