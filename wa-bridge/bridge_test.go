@@ -2826,6 +2826,56 @@ func TestEditKeepsOriginalMessageTimeForLastChatMessage(t *testing.T) {
 	}
 }
 
+func TestRedeliveredOriginalDoesNotUndoEdit(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	chatJID := types.NewJID("85261115556", types.DefaultUserServer)
+	sent := time.Unix(1700000000, 0)
+	info := func(id types.MessageID, ts time.Time) types.MessageInfo {
+		return types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID},
+			ID:            id,
+			Timestamp:     ts,
+		}
+	}
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
+	original := &events.Message{Info: info("msg-a", sent), Message: &waE2E.Message{Conversation: proto.String("A")}}
+	bridge.handleIncomingMessage(original)
+	bridge.handleIncomingMessage(&events.Message{
+		Info: info("edit-a", sent.Add(time.Minute)),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("msg-a")},
+			EditedMessage: &waE2E.Message{Conversation: proto.String("A edited")},
+		}},
+	})
+
+	bridge.handleIncomingMessage(original)
+
+	stored, found, err := bridge.store.GetMessage(ctx, "msg-a")
+	if err != nil || !found || stored.Body != "A edited" || !stored.Timestamp.Equal(sent) {
+		t.Fatalf("after redelivered original = (%q at %d, %v, %v), want %q at %d", stored.Body, stored.Timestamp.Unix(), found, err, "A edited", sent.Unix())
+	}
+	var published []string
+	for done := false; !done; {
+		select {
+		case evt := <-ch:
+			published = append(published, evt.Type)
+		case <-time.After(100 * time.Millisecond):
+			done = true
+		}
+	}
+	if strings.Join(published, ",") != "message,message_edit" {
+		t.Fatalf("published %v, want the original and its edit only", published)
+	}
+}
+
 func TestStructuredMessagePublishesReviewableBody(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")

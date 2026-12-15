@@ -1637,6 +1637,20 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	}
 
 	msgID := string(evt.Info.ID)
+	// A redelivered original must not undo an edit that already arrived (in either order).
+	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Body != extracted.body {
+		_ = b.store.SaveMessage(ctx, StoredMessage{
+			ID:        msgID,
+			ChatJID:   prev.ChatJID,
+			SenderJID: prev.SenderJID,
+			FromMe:    prev.FromMe,
+			MsgType:   prev.MsgType,
+			Body:      prev.Body,
+			Timestamp: evt.Info.Timestamp,
+			Content:   prev.Content,
+		})
+		return
+	}
 	_ = b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,
