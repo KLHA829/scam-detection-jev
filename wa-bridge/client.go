@@ -1612,6 +1612,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
 			Content:   marshalContent(editedContent(prevContent, extracted.content)),
+			Edited:    true,
 		})
 		b.hub.Publish(BridgeEvent{
 			Type: "message_edit",
@@ -1638,7 +1639,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 
 	msgID := string(evt.Info.ID)
 	// A redelivered original must not undo an edit that already arrived (in either order).
-	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Body != extracted.body {
+	// Only a row an edit wrote is kept; an older cached copy (e.g. a body the bridge could not read yet) is replaced.
+	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Edited && prev.Body != extracted.body {
 		content := prev.Content
 		// A caption edit that arrived first carries no media key; merge it over this original.
 		if edit := (&waE2E.Message{}); len(prev.Content) > 0 && proto.Unmarshal(prev.Content, edit) == nil {
@@ -1653,6 +1655,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Body:      prev.Body,
 			Timestamp: evt.Info.Timestamp,
 			Content:   content,
+			Edited:    true,
 		})
 		return
 	}

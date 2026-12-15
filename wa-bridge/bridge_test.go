@@ -4855,3 +4855,37 @@ func TestRedeliveredOriginalKeepsClearedCaption(t *testing.T) {
 		t.Fatalf("published %v, want the original and its edit only", published)
 	}
 }
+
+func TestRedeliveredOriginalReplacesUneditedCachedBody(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	chatJID := types.NewJID("85261115559", types.DefaultUserServer)
+	sent := time.Unix(1700000000, 0)
+	// An older bridge cached this structured message without a readable body.
+	if err := bridge.store.SaveMessage(ctx, StoredMessage{ID: "legacy-a", ChatJID: chatJID.String(), SenderJID: chatJID.String(), Timestamp: sent}); err != nil {
+		t.Fatalf("SaveMessage: %v", err)
+	}
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
+	bridge.handleIncomingMessage(&events.Message{
+		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID}, ID: "legacy-a", Timestamp: sent},
+		Message: &waE2E.Message{Conversation: proto.String("A")},
+	})
+	stored, found, err := bridge.store.GetMessage(ctx, "legacy-a")
+	if err != nil || !found || stored.Body != "A" || stored.Edited {
+		t.Fatalf("stored = (%q, edited %v, %v, %v), want %q unedited", stored.Body, stored.Edited, found, err, "A")
+	}
+	select {
+	case evt := <-ch:
+		if evt.Type != "message" {
+			t.Fatalf("published %q, want message", evt.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("redelivered message with an unedited cached body was not published")
+	}
+}
