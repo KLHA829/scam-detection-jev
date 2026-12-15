@@ -4826,6 +4826,8 @@ func TestRedeliveredOriginalKeepsClearedCaption(t *testing.T) {
 	original := &events.Message{Info: info("img-b", sent), Message: &waE2E.Message{
 		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}},
 	}}
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
 	bridge.handleIncomingMessage(original)
 	bridge.handleIncomingMessage(&events.Message{
 		Info: info("edit-b", sent.Add(time.Minute)),
@@ -4835,16 +4837,21 @@ func TestRedeliveredOriginalKeepsClearedCaption(t *testing.T) {
 			EditedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("")}},
 		}},
 	})
-	ch, cancel := bridge.Events().Subscribe(8)
-	defer cancel()
 	bridge.handleIncomingMessage(original)
 	stored, found, err := bridge.store.GetMessage(ctx, "img-b")
 	if err != nil || !found || stored.Body != "" {
 		t.Fatalf("stored = (%q, %v, %v), want the cleared caption", stored.Body, found, err)
 	}
-	select {
-	case evt := <-ch:
-		t.Fatalf("redelivered original published %q", evt.Type)
-	case <-time.After(100 * time.Millisecond):
+	var published []string
+	for done := false; !done; {
+		select {
+		case evt := <-ch:
+			published = append(published, evt.Type)
+		case <-time.After(100 * time.Millisecond):
+			done = true
+		}
+	}
+	if strings.Join(published, ",") != "message,message_edit" {
+		t.Fatalf("published %v, want the original and its edit only", published)
 	}
 }
