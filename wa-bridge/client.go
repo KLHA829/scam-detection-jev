@@ -1499,8 +1499,16 @@ func extractMessageContent(raw *waE2E.Message) extractedMessage {
 	switch {
 	case out.isEdit:
 	case viewOnce:
-		out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
-	default:
+		inner := out.content
+		if inner == nil {
+			inner = msg
+		}
+		if inner.GetViewOnceMessageV2() == nil {
+			out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: inner}}
+		} else {
+			out.content = inner
+		}
+	case out.content == nil:
 		out.content = msg
 	}
 	return out
@@ -1540,11 +1548,13 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	if media, ok := mediaContent(msg); ok {
 		return media
 	}
-	if msg.GetAudioMessage() != nil {
-		return extractedMessage{msgType: "audio"}
+	if audio := msg.GetAudioMessage(); audio != nil {
+		quotedID, isForwarded := extractContextMeta(audio.GetContextInfo())
+		return extractedMessage{msgType: "audio", quotedID: quotedID, isForwarded: isForwarded}
 	}
-	if msg.GetStickerMessage() != nil {
-		return extractedMessage{msgType: "sticker"}
+	if sticker := msg.GetStickerMessage(); sticker != nil {
+		quotedID, isForwarded := extractContextMeta(sticker.GetContextInfo())
+		return extractedMessage{msgType: "sticker", quotedID: quotedID, isForwarded: isForwarded}
 	}
 	if structured, ok := extractStructuredMessage(msg); ok {
 		return structured
