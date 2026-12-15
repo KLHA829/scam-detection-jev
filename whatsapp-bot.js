@@ -243,7 +243,7 @@ async function handleWaMessage(msg, {
       isForwarded: msg.isForwarded === true,
       chatId,
       savedContact: savedContactStatus(sender, botContactNames),
-      userRestored: Boolean(userRestoredChats && userRestoredChats.has(chatId)),
+      userRestored: Boolean(userRestoredChats && userRestoredChats.isProtected(chatId)),
       messageId: incomingMessageId(msg),
     },
     {
