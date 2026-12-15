@@ -103,6 +103,8 @@ const TEST_NAMES = [
   'SSE reconnect after account switch (ready, selfLid omitted, with epoch-B ready frame) emits ready once and rebinds all 5 stores to Account B',
   'SSE reconnect after logout with selfWid/selfLid omitted (Go omitempty) emits logout disconnect and unscopes all 5 stores',
   'live SSE events (ready switch, empty ready, qr, malformed qr, disconnected, auth_failure) keep stores synced with selfWid',
+  'SSE reconnect bridge token rejection (HTTP 401) surfaces auth_failure without clearing identity or stores',
+  'SSE reconnect bridge token rejection (HTTP 403) surfaces auth_failure without clearing identity or stores',
   'auto-started bridge respawn after crash rebinds stores on account switch and unscopes on logout',
 ];
 
