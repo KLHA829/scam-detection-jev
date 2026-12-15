@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import jevlike_serve as serve
+from test_url_parity_invariants import UrlParityInvariantsTests  # noqa: F401
 
 
 def tiny_mask_runtime(torch):

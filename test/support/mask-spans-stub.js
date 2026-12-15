@@ -51,7 +51,7 @@ const RULES = [
   },
   {
     label: 'account',
-    re: /(?:\bpayme\b|轉數快|转数快|\bfps\b)(?:\s*(?:id|號碼|号码|戶口|户口|帳號|账号))?\s*[:：#]?\s*(?!https?:\/\/)([A-Z0-9._+-]{4,32}|\d{4}\s+\d{4})/gi,
+    re: /(?:\bpayme\b|轉數快|转数快|\bfps\b)(?:\s*(?:id|號碼|号码|戶口|户口|帳號|账号))?\s*[:：#]?\s*(?!https?:[/\\]+)([A-Z0-9_+-][A-Z0-9._+-]{3,31}|\d{4}\s+\d{4})/gi,
     group: 1,
   },
 ];
@@ -61,9 +61,10 @@ const NAME_RE = new RegExp(
   'gi',
 );
 
-const URL_RE = /https?:\/\/[^\s<>"'）)】]+/gi;
-const WWW_RE = /\bwww\.[^\s<>"'）)】]+/gi;
-const SHORT_RE = /\b((?:wa\.me|t\.me|bit\.ly|tinyurl\.com)\/)([A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)/gi;
+const SCHEME_PREFIX_RE = /^https?:[/\\]+/i;
+const URL_RE = /https?:[/\\]+[^\s<>"'）)】]+/gi;
+const WWW_RE = /\bwww[.。｡][^\s<>"'）)】]+/gi;
+const SHORT_RE = /\b((?:wa[.。｡]me|t[.。｡]me|bit[.。｡]ly|tinyurl[.。｡]com)[/\\])([A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)/gi;
 
 function spansFromRegex(text, re, label, groupIndex) {
   const spans = [];
@@ -96,11 +97,45 @@ function otpSpans(text) {
   return spans;
 }
 
+function nfkcForUrlScan(text) {
+  const chunks = [];
+  let idx = 0;
+  for (const ch of text) {
+    const end = idx + ch.length;
+    const keep = ch === '\uff08' || ch === '\uff09';
+    const folded = keep ? ch : ch.normalize('NFKC');
+    const prev = chunks[chunks.length - 1];
+    if (prev && !keep && !prev.keep) {
+      const combined = (prev.raw + ch).normalize('NFKC');
+      if (combined !== prev.folded + folded) {
+        prev.raw += ch;
+        prev.end = end;
+        prev.folded = combined;
+        idx = end;
+        continue;
+      }
+    }
+    chunks.push({ start: idx, end, raw: ch, folded, keep });
+    idx = end;
+  }
+  let norm = '';
+  const mapStart = [];
+  const mapEnd = [];
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.folded.length; i += 1) {
+      mapStart.push(chunk.start);
+      mapEnd.push(chunk.end);
+    }
+    norm += chunk.folded;
+  }
+  return { norm, mapStart, mapEnd };
+}
+
 function urlAuthorityBounds(raw) {
-  const schemeAt = raw.indexOf('://');
-  const userAt = schemeAt >= 0 ? schemeAt + 3 : 0;
+  const schemeMatch = SCHEME_PREFIX_RE.exec(raw);
+  const userAt = schemeMatch ? schemeMatch[0].length : 0;
   let pathAt = raw.length;
-  for (const delim of ['/', '?', '#']) {
+  for (const delim of ['/', '\\', '?', '#']) {
     const idx = raw.indexOf(delim, userAt);
     if (idx >= 0 && idx < pathAt) pathAt = idx;
   }
@@ -114,48 +149,52 @@ function urlAuthorityBounds(raw) {
 }
 
 function urlSpans(text) {
+  const { norm, mapStart, mapEnd } = nfkcForUrlScan(text);
+  if (!norm) return [];
   const spans = [];
+  const pushMapped = (start, end, replacement) => {
+    const item = { start: mapStart[start], end: mapEnd[end - 1], label: 'url' };
+    if (replacement) item.replacement = replacement;
+    spans.push(item);
+  };
   for (const re of [URL_RE, WWW_RE]) {
     const copy = new RegExp(re.source, re.flags);
-    let match = copy.exec(text);
+    let match = copy.exec(norm);
     while (match) {
       const raw = match[0];
       const abs = match.index;
       try {
-        const url = new URL(raw.includes('://') ? raw : `https://${raw}`);
+        const url = new URL(
+          SCHEME_PREFIX_RE.test(raw) ? raw : `https://${raw.replace(/[。｡]/g, '.')}`,
+        );
         const bounds = url.hostname ? urlAuthorityBounds(raw) : null;
         if (!bounds) {
-          spans.push({ start: abs, end: abs + raw.length, label: 'url' });
+          pushMapped(abs, abs + raw.length);
         } else {
           if (bounds.at > bounds.userAt) {
-            spans.push({ start: abs + bounds.userAt, end: abs + bounds.at, label: 'url' });
+            pushMapped(abs + bounds.userAt, abs + bounds.at);
           }
           if (bounds.pathAt < raw.length) {
-            spans.push({
-              start: abs + bounds.pathAt,
-              end: abs + raw.length,
-              label: 'url',
-              replacement: ' <PII>',
-            });
+            pushMapped(abs + bounds.pathAt, abs + raw.length, ' <PII>');
           }
         }
       } catch {
-        spans.push({ start: abs, end: abs + raw.length, label: 'url' });
+        pushMapped(abs, abs + raw.length);
       }
       if (raw.length === 0) copy.lastIndex += 1;
-      match = copy.exec(text);
+      match = copy.exec(norm);
     }
   }
   const short = new RegExp(SHORT_RE.source, SHORT_RE.flags);
-  let match = short.exec(text);
+  let match = short.exec(norm);
   while (match) {
     const prefix = match[1] || '';
     const secret = match[2] || '';
     if (secret) {
       const start = match.index + prefix.length;
-      spans.push({ start, end: start + secret.length, label: 'url' });
+      pushMapped(start, start + secret.length);
     }
-    match = short.exec(text);
+    match = short.exec(norm);
   }
   return spans;
 }
