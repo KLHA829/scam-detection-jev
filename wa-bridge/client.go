@@ -1924,8 +1924,9 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 	if err != nil {
 		return "", fmt.Errorf("send poll: %w", err)
 	}
-	if err := b.store.SavePollOptions(ctx, pollID, canonicalJID(target), options); err != nil {
-		b.log.Warnf("failed to persist poll options for %s: %v", pollID, err)
+	// The poll is already sent: a cancelled request must not stop it saving the options its votes need.
+	if err := b.store.SavePollOptions(context.WithoutCancel(ctx), pollID, canonicalJID(target), options); err != nil {
+		return "", fmt.Errorf("save poll options for %s: %w", pollID, err)
 	}
 	return pollID, nil
 }
