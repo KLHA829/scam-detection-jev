@@ -331,6 +331,7 @@ async function handleWaMessage(msg, {
   }
   try {
     const delivered = await deliverGuidedReview({
+      isCurrent,
       result: { ...result, listName },
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
@@ -367,6 +368,34 @@ const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
  */
 function attachHandlers(transport, deps) {
   const inFlight = new Map();
+  let generation = 0;
+  let loggedOut = false;
+
+  // Work started in one linked session must not reach the next one, even for the same number.
+  function session() {
+    const owner = selfWid(transport);
+    const started = generation;
+    const current = () => !loggedOut && generation === started && selfWid(transport) === owner;
+    const check = () => {
+      if (!current()) throw new Error('WhatsApp account changed');
+    };
+    const client = new Proxy(transport, {
+      get(target, key) {
+        const value = target[key];
+        if (typeof value !== 'function') return value;
+        return (...args) => {
+          check();
+          const result = value.apply(target, args);
+          if (key !== 'sendPoll') return result;
+          return Promise.resolve(result).then((sent) => {
+            check();
+            return sent;
+          });
+        };
+      },
+    });
+    return { ...deps, transport: client, isCurrent: current };
+  }
   let setupInFlight = false;
   /**
    * @param {WhatsAppMessage} msg
@@ -377,11 +406,12 @@ function attachHandlers(transport, deps) {
     const id = incomingMessageId(msg);
     const revision = {};
     if (id) inFlight.set(id, revision);
-    const isCurrent = () => !id || inFlight.get(id) === revision;
+    const event = session();
+    const isCurrent = () => event.isCurrent() && (!id || inFlight.get(id) === revision);
     try {
-      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent });
+      return await handleWaMessage(msg, { ...event, ...options, isCurrent });
     } finally {
-      if (id && isCurrent()) inFlight.delete(id);
+      if (id && inFlight.get(id) === revision) inFlight.delete(id);
     }
   }
 
@@ -453,6 +483,9 @@ function attachHandlers(transport, deps) {
   }
 
   function clearSessionContextOnLogout() {
+    generation++;
+    loggedOut = true;
+    inFlight.clear();
     holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
       activeAccountId = null;
@@ -509,9 +542,12 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('ready', () => {
+    loggedOut = false;
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+      generation++;
+      inFlight.clear();
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
