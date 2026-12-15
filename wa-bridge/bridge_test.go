@@ -4810,7 +4810,7 @@ func TestRedeliveredOriginalKeepsMediaUnderEarlierCaptionEdit(t *testing.T) {
 	}
 }
 
-func TestRedeliveredOriginalReplacesEmptyCachedBody(t *testing.T) {
+func TestRedeliveredOriginalKeepsClearedCaption(t *testing.T) {
 	ctx := context.Background()
 	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
 	if err != nil {
@@ -4820,25 +4820,31 @@ func TestRedeliveredOriginalReplacesEmptyCachedBody(t *testing.T) {
 
 	chatJID := types.NewJID("85261115558", types.DefaultUserServer)
 	sent := time.Unix(1700000000, 0)
-	if err := bridge.store.SaveMessage(ctx, StoredMessage{ID: "old-a", ChatJID: chatJID.String(), SenderJID: chatJID.String(), Timestamp: sent}); err != nil {
-		t.Fatalf("SaveMessage: %v", err)
+	info := func(id types.MessageID, ts time.Time) types.MessageInfo {
+		return types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID}, ID: id, Timestamp: ts}
 	}
+	original := &events.Message{Info: info("img-b", sent), Message: &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}},
+	}}
+	bridge.handleIncomingMessage(original)
+	bridge.handleIncomingMessage(&events.Message{
+		Info: info("edit-b", sent.Add(time.Minute)),
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("img-b")},
+			EditedMessage: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("")}},
+		}},
+	})
 	ch, cancel := bridge.Events().Subscribe(8)
 	defer cancel()
-	bridge.handleIncomingMessage(&events.Message{
-		Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID}, ID: "old-a", Timestamp: sent},
-		Message: &waE2E.Message{Conversation: proto.String("A")},
-	})
-	stored, found, err := bridge.store.GetMessage(ctx, "old-a")
-	if err != nil || !found || stored.Body != "A" {
-		t.Fatalf("stored = (%q, %v, %v), want %q", stored.Body, found, err, "A")
+	bridge.handleIncomingMessage(original)
+	stored, found, err := bridge.store.GetMessage(ctx, "img-b")
+	if err != nil || !found || stored.Body != "" {
+		t.Fatalf("stored = (%q, %v, %v), want the cleared caption", stored.Body, found, err)
 	}
 	select {
 	case evt := <-ch:
-		if evt.Type != "message" {
-			t.Fatalf("published %q, want message", evt.Type)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("redelivered message with an empty cached body was not published")
+		t.Fatalf("redelivered original published %q", evt.Type)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
