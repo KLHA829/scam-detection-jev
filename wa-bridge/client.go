@@ -167,7 +167,7 @@ type WhatsmeowBridge struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	fetchContactsFn       func(ctx context.Context, fullSync bool) error
-	sendMessageFn         func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error)
+	sendMessageFn         func(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error)
 	startPairingAttemptFn func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	resetClientFn         func(ctx context.Context, resetAccountState bool) error
 	contactFetchMu        sync.Mutex
@@ -299,12 +299,12 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
 	bridge.fetchContactsFn = bridge.fetchContactAppState
-	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
 		cli := bridge.currentClient()
 		if cli == nil {
 			return "", errNotReady
 		}
-		resp, err := cli.SendMessage(ctx, to, msg)
+		resp, err := cli.SendMessage(ctx, to, msg, extra...)
 		return string(resp.ID), err
 	}
 	bridge.startPairingAttemptFn = bridge.startPairingAttempt
@@ -1920,15 +1920,19 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		return "", errNotReady
 	}
 	msg := cli.BuildPollCreation(name, options, selectable)
-	pollID, err := b.sendMessageFn(ctx, target, msg)
+	// Save the options under the poll's ID before sending, so no delivered poll lacks the options its votes need.
+	pollID := cli.GenerateMessageID()
+	if err := b.store.SavePollOptions(ctx, string(pollID), canonicalJID(target), options); err != nil {
+		return "", fmt.Errorf("save poll options: %w", err)
+	}
+	sentID, err := b.sendMessageFn(ctx, target, msg, whatsmeow.SendRequestExtra{ID: pollID})
 	if err != nil {
 		return "", fmt.Errorf("send poll: %w", err)
 	}
-	// The poll is already sent: a cancelled request must not stop it saving the options its votes need.
-	if err := b.store.SavePollOptions(context.WithoutCancel(ctx), pollID, canonicalJID(target), options); err != nil {
-		return "", fmt.Errorf("save poll options for %s: %w", pollID, err)
+	if sentID != string(pollID) {
+		return "", fmt.Errorf("send poll: sent as %s, options saved for %s", sentID, pollID)
 	}
-	return pollID, nil
+	return sentID, nil
 }
 
 func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetChatID string) (string, error) {

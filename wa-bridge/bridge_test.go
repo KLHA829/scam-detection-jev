@@ -4717,32 +4717,46 @@ func TestLoggedOutClearsPreviousAccountStateAndReplay(t *testing.T) {
 	}
 }
 
-func TestSendPollKeepsOptionsWhenRequestIsCancelledAfterSend(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+func TestSendPollSavesOptionsBeforeSending(t *testing.T) {
 	bridge := newLoggedInTestBridge(t, context.Background())
-	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message) (string, error) {
-		cancel()
-		return "poll-1", nil
+	sends := 0
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		sends++
+		if len(extra) != 1 || extra[0].ID == "" {
+			t.Fatalf("poll sent without a pre-generated ID: %+v", extra)
+		}
+		options, found, err := bridge.store.GetPollOptions(context.Background(), string(extra[0].ID))
+		if err != nil || !found || strings.Join(options, ",") != "a,b" {
+			t.Fatalf("options at send time = (%v, %v, %v), want a,b already saved", options, found, err)
+		}
+		return string(extra[0].ID), nil
 	}
-	pollID, err := bridge.SendPoll(ctx, "85261115556@c.us", "q", []string{"a", "b"}, false)
-	if err != nil || pollID != "poll-1" {
-		t.Fatalf("SendPoll = (%q, %v), want poll-1", pollID, err)
-	}
-	options, found, err := bridge.store.GetPollOptions(context.Background(), "poll-1")
-	if err != nil || !found || strings.Join(options, ",") != "a,b" {
-		t.Fatalf("saved options = (%v, %v, %v), want a,b", options, found, err)
+	pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false)
+	if err != nil || pollID == "" || sends != 1 {
+		t.Fatalf("SendPoll = (%q, %v) after %d sends, want one send and its ID", pollID, err, sends)
 	}
 }
 
-func TestSendPollFailsWhenOptionsCannotBeSaved(t *testing.T) {
+func TestSendPollSendsNothingWhenOptionsCannotBeSaved(t *testing.T) {
 	bridge := newLoggedInTestBridge(t, context.Background())
-	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message) (string, error) {
-		if _, err := bridge.store.db.Exec("DROP TABLE bridge_polls"); err != nil {
-			t.Fatalf("drop poll table: %v", err)
-		}
-		return "poll-1", nil
+	if _, err := bridge.store.db.Exec("DROP TABLE bridge_polls"); err != nil {
+		t.Fatalf("drop poll table: %v", err)
+	}
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
+		t.Fatal("poll sent although its options could not be saved")
+		return "", nil
 	}
 	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
 		t.Fatalf("SendPoll = %q with nil error, want an error when options are not saved", pollID)
+	}
+}
+
+func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
+	bridge := newLoggedInTestBridge(t, context.Background())
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
+		return "other-id", nil
+	}
+	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+		t.Fatalf("SendPoll = %q with nil error, want an error when the poll was sent without its saved options' ID", pollID)
 	}
 }
