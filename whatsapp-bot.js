@@ -75,6 +75,7 @@ const {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
  *   holdOpenReviews?: (accountId: string|null, before?: number) => number,
  *   releaseHeldReviews?: (accountId: string) => number,
+ *   hasEditVoid?: (messageId: string|null) => boolean,
  * }} BotReviewQueue
  */
 
@@ -696,7 +697,9 @@ function attachHandlers(transport, deps) {
       }
     }
     return handleCurrent(msg, {
-      bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id),
+      // An edit of a message whose card was voided by an edit is reviewed again even after recovery.
+      bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id) ||
+        Boolean(deps.reviewQueue?.hasEditVoid?.(id)),
       editedFrom: typeof prevBody === 'string' ? prevBody : null,
     });
   }
