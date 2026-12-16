@@ -1903,6 +1903,13 @@ func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (st
 	return id, nil
 }
 
+// sendMayHaveBeenDelivered reports a send error after which WhatsApp may still have the message.
+func sendMayHaveBeenDelivered(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMessageTimedOut) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
 func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error) {
 	if err := b.ensureLoggedIn(); err != nil {
 		return "", err
@@ -1930,9 +1937,12 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		err = fmt.Errorf("sent as %s, options saved for %s", sentID, pollID)
 	}
 	if err != nil {
-		// The caller sends a new poll, so this one's options must not push a delivered poll out of retention.
-		if delErr := b.store.DeletePollOptions(context.WithoutCancel(ctx), string(pollID)); delErr != nil {
-			b.log.Warnf("failed to forget options of unsent poll %s: %v", pollID, delErr)
+		// A poll that may have been delivered keeps its options so its votes still decode.
+		// One that surely was not is forgotten, so it never pushes a delivered poll out of retention.
+		if !sendMayHaveBeenDelivered(err) {
+			if delErr := b.store.DeletePollOptions(context.WithoutCancel(ctx), string(pollID)); delErr != nil {
+				b.log.Warnf("failed to forget options of unsent poll %s: %v", pollID, delErr)
+			}
 		}
 		return "", fmt.Errorf("send poll: %w", err)
 	}

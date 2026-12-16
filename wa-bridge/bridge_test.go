@@ -4767,6 +4767,24 @@ func TestSendPollForgetsOptionsOfAPollThatFailedToSend(t *testing.T) {
 	}
 }
 
+func TestSendPollKeepsOptionsOfAPollThatMayHaveBeenDelivered(t *testing.T) {
+	for _, sendErr := range []error{whatsmeow.ErrMessageTimedOut, context.DeadlineExceeded, context.Canceled} {
+		ctx := context.Background()
+		bridge := newLoggedInTestBridge(t, ctx)
+		var attempted string
+		bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+			attempted = string(extra[0].ID)
+			return "", fmt.Errorf("send: %w", sendErr)
+		}
+		if _, err := bridge.SendPoll(ctx, "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+			t.Fatalf("SendPoll succeeded although the send returned %v", sendErr)
+		}
+		if options, found, err := bridge.store.GetPollOptions(ctx, attempted); err != nil || !found || strings.Join(options, ",") != "a,b" {
+			t.Fatalf("after %v, options = (%v, %v, %v); a poll WhatsApp may have delivered must keep its options so votes decode", sendErr, options, found, err)
+		}
+	}
+}
+
 func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
 	bridge := newLoggedInTestBridge(t, context.Background())
 	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
