@@ -4751,6 +4751,22 @@ func TestSendPollSendsNothingWhenOptionsCannotBeSaved(t *testing.T) {
 	}
 }
 
+func TestSendPollForgetsOptionsOfAPollThatFailedToSend(t *testing.T) {
+	ctx := context.Background()
+	bridge := newLoggedInTestBridge(t, ctx)
+	var attempted string
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		attempted = string(extra[0].ID)
+		return "", errors.New("websocket closed")
+	}
+	if _, err := bridge.SendPoll(ctx, "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+		t.Fatal("SendPoll succeeded although the send failed")
+	}
+	if _, found, err := bridge.store.GetPollOptions(ctx, attempted); err != nil || found {
+		t.Fatalf("options of unsent poll %q still stored (found=%v, err=%v); they would push a delivered poll out of retention", attempted, found, err)
+	}
+}
+
 func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
 	bridge := newLoggedInTestBridge(t, context.Background())
 	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {

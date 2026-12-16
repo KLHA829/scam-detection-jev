@@ -1926,11 +1926,15 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		return "", fmt.Errorf("save poll options: %w", err)
 	}
 	sentID, err := b.sendMessageFn(ctx, target, msg, whatsmeow.SendRequestExtra{ID: pollID})
-	if err != nil {
-		return "", fmt.Errorf("send poll: %w", err)
+	if err == nil && sentID != string(pollID) {
+		err = fmt.Errorf("sent as %s, options saved for %s", sentID, pollID)
 	}
-	if sentID != string(pollID) {
-		return "", fmt.Errorf("send poll: sent as %s, options saved for %s", sentID, pollID)
+	if err != nil {
+		// The caller sends a new poll, so this one's options must not push a delivered poll out of retention.
+		if delErr := b.store.DeletePollOptions(context.WithoutCancel(ctx), string(pollID)); delErr != nil {
+			b.log.Warnf("failed to forget options of unsent poll %s: %v", pollID, delErr)
+		}
+		return "", fmt.Errorf("send poll: %w", err)
 	}
 	return sentID, nil
 }
