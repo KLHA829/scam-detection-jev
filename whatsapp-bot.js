@@ -320,7 +320,7 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
     },
   ).finally(releaseTurn);
