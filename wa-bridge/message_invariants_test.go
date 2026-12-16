@@ -127,38 +127,38 @@ var waMessageFieldRegistry = map[string]waMessageFieldKind{
 	// Ignored / protocol / encryption / metadata fields
 	"SenderKeyDistributionMessage":               kindIgnoredProtocol,
 	"FastRatchetKeySenderKeyDistributionMessage": kindIgnoredProtocol,
-	"Call":                              kindIgnoredProtocol,
-	"Chat":                              kindIgnoredProtocol,
-	"DeclinePaymentRequestMessage":      kindIgnoredProtocol,
-	"CancelPaymentRequestMessage":       kindIgnoredProtocol,
-	"MessageContextInfo":                kindIgnoredProtocol,
-	"PaymentInviteMessage":              kindIgnoredProtocol,
-	"ReactionMessage":                   kindIgnoredProtocol,
-	"StickerSyncRmrMessage":             kindIgnoredProtocol,
-	"PollUpdateMessage":                 kindIgnoredProtocol,
-	"KeepInChatMessage":                 kindIgnoredProtocol,
-	"RequestPhoneNumberMessage":         kindIgnoredProtocol,
-	"EncReactionMessage":                kindIgnoredProtocol,
-	"PinInChatMessage":                  kindIgnoredProtocol,
-	"ScheduledCallEditMessage":          kindIgnoredProtocol,
-	"CallLogMesssage":                   kindIgnoredProtocol,
-	"MessageHistoryBundle":              kindIgnoredProtocol,
-	"EncCommentMessage":                 kindIgnoredProtocol,
-	"EncEventResponseMessage":           kindIgnoredProtocol,
-	"PlaceholderMessage":                kindIgnoredProtocol,
-	"SecretEncryptedMessage":            kindIgnoredProtocol,
-	"StatusNotificationMessage":         kindIgnoredProtocol,
-	"MessageHistoryNotice":              kindIgnoredProtocol,
-	"StatusStickerInteractionMessage":   kindIgnoredProtocol,
-	"ConditionalRevealMessage":          kindIgnoredProtocol,
-	"GroupRootKeyShare":                 kindIgnoredProtocol,
-	"RootSecretDistributeMessage":       kindIgnoredProtocol,
-	"SplitPaymentUpdateMessage":         kindIgnoredProtocol,
-	"StatusLinkPreviewMetadata":         kindIgnoredProtocol,
-	"RequestLocationMessage":            kindIgnoredProtocol,
-	"RequestLocationUpdateMessage":      kindIgnoredProtocol,
-	"VpcRequestMessage":                 kindIgnoredProtocol,
-	"PaymentDetailsMessage":             kindIgnoredProtocol,
+	"Call":                            kindIgnoredProtocol,
+	"Chat":                            kindIgnoredProtocol,
+	"DeclinePaymentRequestMessage":    kindIgnoredProtocol,
+	"CancelPaymentRequestMessage":     kindIgnoredProtocol,
+	"MessageContextInfo":              kindIgnoredProtocol,
+	"PaymentInviteMessage":            kindIgnoredProtocol,
+	"ReactionMessage":                 kindIgnoredProtocol,
+	"StickerSyncRmrMessage":           kindIgnoredProtocol,
+	"PollUpdateMessage":               kindIgnoredProtocol,
+	"KeepInChatMessage":               kindIgnoredProtocol,
+	"RequestPhoneNumberMessage":       kindIgnoredProtocol,
+	"EncReactionMessage":              kindIgnoredProtocol,
+	"PinInChatMessage":                kindIgnoredProtocol,
+	"ScheduledCallEditMessage":        kindIgnoredProtocol,
+	"CallLogMesssage":                 kindIgnoredProtocol,
+	"MessageHistoryBundle":            kindIgnoredProtocol,
+	"EncCommentMessage":               kindIgnoredProtocol,
+	"EncEventResponseMessage":         kindIgnoredProtocol,
+	"PlaceholderMessage":              kindIgnoredProtocol,
+	"SecretEncryptedMessage":          kindIgnoredProtocol,
+	"StatusNotificationMessage":       kindIgnoredProtocol,
+	"MessageHistoryNotice":            kindIgnoredProtocol,
+	"StatusStickerInteractionMessage": kindIgnoredProtocol,
+	"ConditionalRevealMessage":        kindIgnoredProtocol,
+	"GroupRootKeyShare":               kindIgnoredProtocol,
+	"RootSecretDistributeMessage":     kindIgnoredProtocol,
+	"SplitPaymentUpdateMessage":       kindIgnoredProtocol,
+	"StatusLinkPreviewMetadata":       kindIgnoredProtocol,
+	"RequestLocationMessage":          kindIgnoredProtocol,
+	"RequestLocationUpdateMessage":    kindIgnoredProtocol,
+	"VpcRequestMessage":               kindIgnoredProtocol,
+	"PaymentDetailsMessage":           kindIgnoredProtocol,
 }
 
 func buildCanaryTextBearing(fieldName, canary string) *waE2E.Message {
@@ -607,5 +607,198 @@ func TestMessageInvariantsStoreEditTimestampAndDMIsolation(t *testing.T) {
 	}
 	if _, found, _ := bridge.store.GetMessage(ctx, "chn-0"); found {
 		t.Fatalf("channel message should not be stored in bridge_messages")
+	}
+}
+
+// redeliveryOriginal builds the original message for a text-bearing or media-only field.
+func redeliveryOriginal(fieldName string, kind waMessageFieldKind, text string) *waE2E.Message {
+	if kind == kindTextBearing {
+		return buildCanaryTextBearing(fieldName, text)
+	}
+	msg := &waE2E.Message{}
+	field := reflect.ValueOf(msg).Elem().FieldByName(fieldName)
+	value := reflect.New(field.Type().Elem())
+	if key := value.Elem().FieldByName("MediaKey"); key.IsValid() {
+		key.SetBytes([]byte{1})
+	}
+	field.Set(value)
+	return msg
+}
+
+func drainEventTypes(ch <-chan BridgeEvent) string {
+	var published []string
+	for {
+		select {
+		case evt := <-ch:
+			published = append(published, evt.Type)
+		case <-time.After(20 * time.Millisecond):
+			return strings.Join(published, ",")
+		}
+	}
+}
+
+func editOf(target types.MessageID, edited *waE2E.Message) *waE2E.Message {
+	return &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		Key:           &waCommon.MessageKey{ID: proto.String(string(target))},
+		EditedMessage: edited,
+	}}
+}
+
+// Once a message is edited, a redelivered original never overwrites the edit or republishes
+// the message, for every text and media type, in both arrival orders, including edits that
+// clear the text or restore the original text.
+func TestMessageInvariantsRedeliveredOriginalNeverUndoesEdit(t *testing.T) {
+	ctx := context.Background()
+	chat := types.NewJID("85261113333", types.DefaultUserServer)
+	sent := time.Unix(1700000000, 0)
+	info := func(id types.MessageID, ts time.Time) types.MessageInfo {
+		return types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, ID: id, Timestamp: ts}
+	}
+	for fieldName, kind := range waMessageFieldRegistry {
+		if kind != kindTextBearing && kind != kindMediaOnly {
+			continue
+		}
+		fieldName, kind := fieldName, kind
+		t.Run(fieldName, func(t *testing.T) {
+			bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "redeliver.db"), "ERROR")
+			if err != nil {
+				t.Fatalf("NewWhatsmeowBridge: %v", err)
+			}
+			t.Cleanup(func() { _ = bridge.Close() })
+			original := redeliveryOriginal(fieldName, kind, "https://canary.evil.example/original")
+			if original == nil {
+				t.Fatalf("missing builder for %s", fieldName)
+			}
+			edits := map[string]*waE2E.Message{"same_body": proto.Clone(original).(*waE2E.Message)}
+			if kind == kindTextBearing {
+				edits["changed"] = buildCanaryTextBearing(fieldName, "https://canary.evil.example/edited")
+				edits["cleared"] = buildCanaryTextBearing(fieldName, "")
+			}
+			// One subscriber per bridge: a new subscriber is replayed the events it missed.
+			ch, cancel := bridge.Events().Subscribe(64)
+			t.Cleanup(cancel)
+			n := 0
+			for editName, edited := range edits {
+				for _, editFirst := range []bool{false, true} {
+					n++
+					id := types.MessageID(fmt.Sprintf("redeliver-%d", n))
+					editMsg := editOf(id, proto.Clone(edited).(*waE2E.Message))
+					originalEvt := func() *events.Message {
+						return &events.Message{Info: info(id, sent), Message: proto.Clone(original).(*waE2E.Message)}
+					}
+					editEvt := &events.Message{Info: info(id+"-edit", sent.Add(time.Minute)), Message: editMsg}
+					if !editFirst {
+						bridge.handleIncomingMessage(originalEvt())
+					}
+					bridge.handleIncomingMessage(editEvt)
+					bridge.handleIncomingMessage(originalEvt())
+					bridge.handleIncomingMessage(originalEvt())
+					published := drainEventTypes(ch)
+
+					stored, found, err := bridge.store.GetMessage(ctx, string(id))
+					want := extractMessageContent(editMsg).body
+					if err != nil || !found || !stored.Edited || stored.Body != want || !stored.Timestamp.Equal(sent) {
+						t.Fatalf("%s editFirst=%v: stored = (%q edited=%v at %d, %v, %v), want edited %q at %d",
+							editName, editFirst, stored.Body, stored.Edited, stored.Timestamp.Unix(), found, err, want, sent.Unix())
+					}
+					wantPublished := "message,message_edit"
+					if editFirst {
+						wantPublished = "message_edit"
+					}
+					if published != wantPublished {
+						t.Fatalf("%s editFirst=%v: published %q, want %q", editName, editFirst, published, wantPublished)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Rows cached before the edited marker existed: readable rows and cleared captions count as
+// edited, so their redelivered originals change nothing; unreadable rows are replaced and
+// reviewed again.
+func TestMessageInvariantsUpgradeMigrationMarksEditedRows(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	db, err := openBridgeSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	marshal := func(m *waE2E.Message) []byte {
+		raw, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return raw
+	}
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE bridge_messages (
+	msg_id TEXT PRIMARY KEY,
+	chat_jid TEXT NOT NULL,
+	sender_jid TEXT NOT NULL,
+	from_me INTEGER NOT NULL,
+	msg_type TEXT NOT NULL DEFAULT 'unknown',
+	body TEXT NOT NULL,
+	ts_unix INTEGER NOT NULL,
+	content BLOB
+)`); err != nil {
+		t.Fatalf("create pre-upgrade table: %v", err)
+	}
+	chat := types.NewJID("85261114444", types.DefaultUserServer)
+	rows := []struct {
+		id, msgType, body string
+		content           []byte
+	}{
+		{"edited-text", "chat", "B edited", marshal(&waE2E.Message{Conversation: proto.String("B edited")})},
+		{"restored-text", "chat", "A", marshal(&waE2E.Message{Conversation: proto.String("A")})},
+		{"cleared-caption", "image", "", marshal(&waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(""), MediaKey: []byte{1}}})},
+		{"unreadable", "unknown", "", nil},
+		{"readable-now", "unknown", "", marshal(&waE2E.Message{Conversation: proto.String("now readable")})},
+	}
+	for _, r := range rows {
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content) VALUES (?, ?, ?, 0, ?, ?, 1700000000, ?)`,
+			r.id, chat.String(), chat.String(), r.msgType, r.body, r.content); err != nil {
+			t.Fatalf("seed %s: %v", r.id, err)
+		}
+	}
+	_ = db.Close()
+
+	bridge, err := NewWhatsmeowBridge(ctx, dbPath, "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge after upgrade: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+	originals := map[string]*waE2E.Message{
+		"edited-text":     {Conversation: proto.String("B")},
+		"restored-text":   {Conversation: proto.String("A")},
+		"cleared-caption": {ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}}},
+		"unreadable":      {Conversation: proto.String("now readable")},
+		"readable-now":    {Conversation: proto.String("now readable")},
+	}
+	want := map[string]struct {
+		body      string
+		published string
+	}{
+		"edited-text":     {"B edited", ""},
+		"restored-text":   {"A", ""},
+		"cleared-caption": {"", ""},
+		"unreadable":      {"now readable", "message"},
+		"readable-now":    {"now readable", "message"},
+	}
+	ch, cancel := bridge.Events().Subscribe(64)
+	t.Cleanup(cancel)
+	for id, msg := range originals {
+		bridge.handleIncomingMessage(&events.Message{
+			Info:    types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, Sender: chat}, ID: types.MessageID(id), Timestamp: time.Unix(1700000000, 0)},
+			Message: msg,
+		})
+		published := drainEventTypes(ch)
+		stored, found, err := bridge.store.GetMessage(ctx, id)
+		if err != nil || !found || stored.Body != want[id].body || published != want[id].published {
+			t.Fatalf("%s after upgrade and redelivery = (%q, %v, %v) published %q, want %q published %q",
+				id, stored.Body, found, err, published, want[id].body, want[id].published)
+		}
 	}
 }

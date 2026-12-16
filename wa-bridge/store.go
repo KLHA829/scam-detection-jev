@@ -196,6 +196,50 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
 		}
+		if err := backfillEdited(ctx, db); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+	}
+	return nil
+}
+
+// backfillEdited marks rows cached before the edited column existed. An older
+// bridge stored edits like originals, so every row it could read counts as
+// edited and a redelivered original never overwrites it. A row with an empty
+// body stays unmarked only when it was unreadable: no stored content, or content
+// that now yields text. Its redelivered original is then reviewed again. An empty
+// body with nothing readable in its content is a cleared caption and stays edited.
+func backfillEdited(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE body != ''`); err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT msg_id, content FROM bridge_messages WHERE body = '' AND content IS NOT NULL`)
+	if err != nil {
+		return err
+	}
+	var cleared []string
+	for rows.Next() {
+		var id string
+		var content []byte
+		if err := rows.Scan(&id, &content); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		msg := &waE2E.Message{}
+		if proto.Unmarshal(content, msg) == nil && extractMessageContent(msg).body == "" {
+			cleared = append(cleared, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range cleared {
+		if _, err := db.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE msg_id = ?`, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
