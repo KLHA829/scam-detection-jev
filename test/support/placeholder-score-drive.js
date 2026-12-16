@@ -54,6 +54,7 @@ async function drive(repo = path.resolve(__dirname, '../..'), options = {}) {
       choices.push(await applyReviewChoice(queue.consume(pollId), 'block', {
         ...deps, getChat: async () => ({}),
       }));
+      queue.settle(pollId);
     }
     const blockLines = fs.readFileSync(env.BLOCK_LOG_PATH, 'utf8').trim().split('\n');
     const records = readRecentBlockRecords(20, env.BLOCK_LOG_PATH);
