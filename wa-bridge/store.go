@@ -193,10 +193,19 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	if !hasEdited {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`); err != nil {
+		// The column and its backfill commit together, so an interrupted upgrade retries both.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
 			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
 		}
-		if err := backfillEdited(ctx, db); err != nil {
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+		if err := backfillEdited(ctx, tx); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
 		}
 	}
@@ -209,11 +218,11 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 // body stays unmarked only when it was unreadable: no stored content, or content
 // that now yields text. Its redelivered original is then reviewed again. An empty
 // body with nothing readable in its content is a cleared caption and stays edited.
-func backfillEdited(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE body != ''`); err != nil {
+func backfillEdited(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE body != ''`); err != nil {
 		return err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT msg_id, content FROM bridge_messages WHERE body = '' AND content IS NOT NULL`)
+	rows, err := tx.QueryContext(ctx, `SELECT msg_id, content FROM bridge_messages WHERE body = '' AND content IS NOT NULL`)
 	if err != nil {
 		return err
 	}
@@ -237,7 +246,7 @@ func backfillEdited(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	for _, id := range cleared {
-		if _, err := db.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE msg_id = ?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE msg_id = ?`, id); err != nil {
 			return err
 		}
 	}

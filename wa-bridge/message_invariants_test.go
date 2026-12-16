@@ -755,6 +755,8 @@ CREATE TABLE bridge_messages (
 		{"cleared-caption", "image", "", marshal(&waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(""), MediaKey: []byte{1}}})},
 		{"unreadable", "unknown", "", nil},
 		{"readable-now", "unknown", "", marshal(&waE2E.Message{Conversation: proto.String("now readable")})},
+		{"legacy-image", "image", "caption", nil},
+		{"legacy-image-edited", "image", "new caption", nil},
 	}
 	for _, r := range rows {
 		if _, err := db.ExecContext(ctx,
@@ -771,21 +773,25 @@ CREATE TABLE bridge_messages (
 	}
 	t.Cleanup(func() { _ = bridge.Close() })
 	originals := map[string]*waE2E.Message{
-		"edited-text":     {Conversation: proto.String("B")},
-		"restored-text":   {Conversation: proto.String("A")},
-		"cleared-caption": {ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}}},
-		"unreadable":      {Conversation: proto.String("now readable")},
-		"readable-now":    {Conversation: proto.String("now readable")},
+		"edited-text":         {Conversation: proto.String("B")},
+		"restored-text":       {Conversation: proto.String("A")},
+		"cleared-caption":     {ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}}},
+		"unreadable":          {Conversation: proto.String("now readable")},
+		"readable-now":        {Conversation: proto.String("now readable")},
+		"legacy-image":        {ImageMessage: &waE2E.ImageMessage{Caption: proto.String("caption"), MediaKey: []byte{1}}},
+		"legacy-image-edited": {ImageMessage: &waE2E.ImageMessage{Caption: proto.String("old caption"), MediaKey: []byte{1}}},
 	}
 	want := map[string]struct {
 		body      string
 		published string
 	}{
-		"edited-text":     {"B edited", ""},
-		"restored-text":   {"A", ""},
-		"cleared-caption": {"", ""},
-		"unreadable":      {"now readable", "message"},
-		"readable-now":    {"now readable", "message"},
+		"edited-text":         {"B edited", ""},
+		"restored-text":       {"A", ""},
+		"cleared-caption":     {"", ""},
+		"unreadable":          {"now readable", "message"},
+		"readable-now":        {"now readable", "message"},
+		"legacy-image":        {"caption", ""},
+		"legacy-image-edited": {"new caption", ""},
 	}
 	ch, cancel := bridge.Events().Subscribe(64)
 	t.Cleanup(cancel)
@@ -800,5 +806,13 @@ CREATE TABLE bridge_messages (
 			t.Fatalf("%s after upgrade and redelivery = (%q, %v, %v) published %q, want %q published %q",
 				id, stored.Body, found, err, published, want[id].body, want[id].published)
 		}
+	}
+	// A legacy row that cached only its caption gains the redelivered payload when the text matches,
+	// so it can be forwarded; an edited caption never takes the old caption's payload.
+	if stored, _, _ := bridge.store.GetMessage(ctx, "legacy-image"); len(stored.Content) == 0 {
+		t.Fatalf("legacy-image still has no forwardable payload after redelivery")
+	}
+	if stored, _, _ := bridge.store.GetMessage(ctx, "legacy-image-edited"); len(stored.Content) != 0 {
+		t.Fatalf("legacy-image-edited took the old caption's payload")
 	}
 }

@@ -1643,8 +1643,14 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	// bridge could not read) is replaced.
 	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Edited {
 		content := prev.Content
-		// A caption edit that arrived first carries no media key; merge it over this original.
-		if edit := (&waE2E.Message{}); len(prev.Content) > 0 && proto.Unmarshal(prev.Content, edit) == nil {
+		if len(prev.Content) == 0 {
+			// A legacy row cached only its text. Keep this original's payload so it stays forwardable,
+			// but only when its text matches: an edited caption must never be replaced by the old one.
+			if prev.Body == extracted.body {
+				content = marshalContent(storableContent(extracted.content))
+			}
+		} else if edit := (&waE2E.Message{}); proto.Unmarshal(prev.Content, edit) == nil {
+			// A caption edit that arrived first carries no media key; merge it over this original.
 			content = marshalContent(editedContent(marshalContent(storableContent(extracted.content)), edit))
 		}
 		_ = b.store.SaveMessage(ctx, StoredMessage{
