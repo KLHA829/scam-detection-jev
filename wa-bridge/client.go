@@ -1612,6 +1612,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
 			Content:   marshalContent(editedContent(prevContent, extracted.content)),
+			Edited:    true,
 		})
 		b.hub.Publish(BridgeEvent{
 			Type: "message_edit",
@@ -1637,6 +1638,34 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	}
 
 	msgID := string(evt.Info.ID)
+	// Once an edit has arrived (in either order), a redelivered original never overwrites or republishes it,
+	// even when the edit restored the original text. Only an unedited cached copy (e.g. a body an older
+	// bridge could not read) is replaced.
+	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Edited {
+		content := prev.Content
+		if len(prev.Content) == 0 {
+			// A legacy row cached only its text. Keep this original's payload so it stays forwardable,
+			// but only when its text matches: an edited caption must never be replaced by the old one.
+			if prev.Body == extracted.body {
+				content = marshalContent(storableContent(extracted.content))
+			}
+		} else if edit := (&waE2E.Message{}); proto.Unmarshal(prev.Content, edit) == nil {
+			// A caption edit that arrived first carries no media key; merge it over this original.
+			content = marshalContent(editedContent(marshalContent(storableContent(extracted.content)), edit))
+		}
+		_ = b.store.SaveMessage(ctx, StoredMessage{
+			ID:        msgID,
+			ChatJID:   prev.ChatJID,
+			SenderJID: prev.SenderJID,
+			FromMe:    prev.FromMe,
+			MsgType:   prev.MsgType,
+			Body:      prev.Body,
+			Timestamp: evt.Info.Timestamp,
+			Content:   content,
+			Edited:    true,
+		})
+		return
+	}
 	_ = b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,

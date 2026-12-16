@@ -33,6 +33,8 @@ type StoredMessage struct {
 	Timestamp time.Time
 	// Content is the marshalled waE2E.Message content, kept so the message can be forwarded as received.
 	Content []byte
+	// Edited marks a row written by an edit; a redelivered original must not overwrite it.
+	Edited bool
 }
 
 type BridgeStore struct {
@@ -76,7 +78,8 @@ CREATE TABLE IF NOT EXISTS bridge_messages (
 	msg_type TEXT NOT NULL DEFAULT 'chat',
 	body TEXT NOT NULL,
 	ts_unix INTEGER NOT NULL,
-	content BLOB
+	content BLOB,
+	edited INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_messages_chat_ts ON bridge_messages(chat_jid, ts_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_bridge_messages_ts ON bridge_messages(ts_unix);
@@ -151,7 +154,7 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 	}
 	defer func() { _ = rows.Close() }()
 
-	hasMsgType, hasContent := false, false
+	hasMsgType, hasContent, hasEdited := false, false, false
 	for rows.Next() {
 		var (
 			cid        int
@@ -169,6 +172,8 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 			hasMsgType = true
 		case "content":
 			hasContent = true
+		case "edited":
+			hasEdited = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -185,6 +190,64 @@ func ensureBridgeMessagesColumns(ctx context.Context, db *sql.DB) error {
 		}
 		if err := backfillTextContent(ctx, db); err != nil {
 			return fmt.Errorf("migrate bridge_messages.content: %w", err)
+		}
+	}
+	if !hasEdited {
+		// The column and its backfill commit together, so an interrupted upgrade retries both.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE bridge_messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+		if err := backfillEdited(ctx, tx); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migrate bridge_messages.edited: %w", err)
+		}
+	}
+	return nil
+}
+
+// backfillEdited marks rows cached before the edited column existed. An older
+// bridge stored edits like originals, so every row it could read counts as
+// edited and a redelivered original never overwrites it. A row with an empty
+// body stays unmarked only when it was unreadable: no stored content, or content
+// that now yields text. Its redelivered original is then reviewed again. An empty
+// body with nothing readable in its content is a cleared caption and stays edited.
+func backfillEdited(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE body != ''`); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT msg_id, content FROM bridge_messages WHERE body = '' AND content IS NOT NULL`)
+	if err != nil {
+		return err
+	}
+	var cleared []string
+	for rows.Next() {
+		var id string
+		var content []byte
+		if err := rows.Scan(&id, &content); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		msg := &waE2E.Message{}
+		if proto.Unmarshal(content, msg) == nil && extractMessageContent(msg).body == "" {
+			cleared = append(cleared, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range cleared {
+		if _, err := tx.ExecContext(ctx, `UPDATE bridge_messages SET edited = 1 WHERE msg_id = ?`, id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -442,6 +505,10 @@ func (s *BridgeStore) SaveMessage(ctx context.Context, msg StoredMessage) error 
 	if msg.FromMe {
 		fromMe = 1
 	}
+	edited := 0
+	if msg.Edited {
+		edited = 1
+	}
 	msgType := msg.MsgType
 	if msgType == "" {
 		msgType = "chat"
@@ -454,10 +521,10 @@ func (s *BridgeStore) SaveMessage(ctx context.Context, msg StoredMessage) error 
 	// its content but never moves it later in the chat, whichever copy arrives first.
 	_, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = MIN(ts_unix, excluded.ts_unix), content = excluded.content`,
-		msg.ID, msg.ChatJID, msg.SenderJID, fromMe, msgType, msg.Body, ts.Unix(), msg.Content,
+		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = MIN(ts_unix, excluded.ts_unix), content = excluded.content, edited = MAX(edited, excluded.edited)`,
+		msg.ID, msg.ChatJID, msg.SenderJID, fromMe, msgType, msg.Body, ts.Unix(), msg.Content, edited,
 	)
 	if err != nil {
 		return fmt.Errorf("save message: %w", err)
@@ -475,13 +542,13 @@ func (s *BridgeStore) GetMessage(ctx context.Context, msgID string) (StoredMessa
 		return StoredMessage{}, false, nil
 	}
 	var out StoredMessage
-	var fromMe int
+	var fromMe, edited int
 	var tsUnix int64
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content FROM bridge_messages WHERE msg_id = ?`,
+		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited FROM bridge_messages WHERE msg_id = ?`,
 		msgID,
-	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content)
+	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content, &edited)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredMessage{}, false, nil
 	}
@@ -489,6 +556,7 @@ func (s *BridgeStore) GetMessage(ctx context.Context, msgID string) (StoredMessa
 		return StoredMessage{}, false, fmt.Errorf("query message: %w", err)
 	}
 	out.FromMe = fromMe != 0
+	out.Edited = edited != 0
 	out.Timestamp = time.Unix(tsUnix, 0)
 	return out, true, nil
 }
