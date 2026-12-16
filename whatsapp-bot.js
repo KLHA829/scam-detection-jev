@@ -24,6 +24,7 @@ const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
 const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
@@ -37,6 +38,7 @@ const {
   sendActionNotice,
   sendSetupPoll,
   sendSetupReminderIfDue,
+  resendReviewPolls,
   sendReviewRemindersIfDue,
   handleSelfMessage,
   handleVoteUpdate,
@@ -91,6 +93,8 @@ const {
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
+ * @property {() => Promise<unknown>} [waitTurn]
+ * @property {() => void} [releaseTurn]
  */
 
 /**
@@ -189,6 +193,8 @@ async function handleWaMessage(msg, {
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
+  waitTurn = async () => {},
+  releaseTurn = () => {},
 }) {
   const preIgnore = shouldIgnoreMessage({
     fromMe: Boolean(msg.fromMe),
@@ -222,6 +228,8 @@ async function handleWaMessage(msg, {
   const listName = chatListName(sender || contact, msg);
   const refreshSender = async () => readSender(await loadMessageContact(msg));
 
+  // Contact lookups finish in any order; the chat still sees messages in arrival order.
+  await waitTurn();
   const result = await processIncomingMessage(
     {
       fromMe: Boolean(msg.fromMe),
@@ -240,6 +248,7 @@ async function handleWaMessage(msg, {
     },
     {
       env,
+      accountId: selfWid(transport),
       maskClient,
       llmReview,
       contextLlm,
@@ -309,7 +318,7 @@ async function handleWaMessage(msg, {
           isCurrent,
         }),
     },
-  );
+  ).finally(releaseTurn);
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
     await sendActionNotice(transport, result, {
       maskClient,
@@ -364,6 +373,8 @@ const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
  */
 function attachHandlers(transport, deps) {
   const inFlight = new Map();
+  /** @type {Map<string, Promise<unknown>>} */
+  const arrivals = new Map();
   let setupInFlight = false;
   /**
    * @param {WhatsAppMessage} msg
@@ -375,21 +386,37 @@ function attachHandlers(transport, deps) {
     const revision = {};
     if (id) inFlight.set(id, revision);
     const isCurrent = () => !id || inFlight.get(id) === revision;
+    const key = msg && msg.from ? String(msg.from) : '';
+    const before = arrivals.get(key) || Promise.resolve();
+    /** @type {() => void} */
+    let releaseTurn = () => {};
+    const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
+    const queued = before.then(() => mine);
+    arrivals.set(key, queued);
     try {
-      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent });
+      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent, waitTurn: () => before, releaseTurn });
     } finally {
+      releaseTurn();
+      if (arrivals.get(key) === queued) arrivals.delete(key);
       if (id && isCurrent()) inFlight.delete(id);
     }
   }
+
+  const accountScopedStores = [
+    deps.recentContext,
+    deps.reviewQueue,
+    deps.llmCooldownStore,
+    deps.botContactNames,
+    deps.userRestoredChats,
+  ];
 
   /** @type {string|null} */
   let activeAccountId =
     typeof deps.recentContext?.accountId === 'function'
       ? deps.recentContext.accountId()
       : null;
-
-  function isLogoutDisconnectReason(reason) {
-    return /logged[_ -]?out|logout|device[_ -]?removed/i.test(String(reason || ''));
+  if (activeAccountId) {
+    setAccountOnStores(accountScopedStores, activeAccountId);
   }
 
   function clearPendingSetupPoll() {
@@ -451,17 +478,23 @@ function attachHandlers(transport, deps) {
     } else if (deps.recentContext?.hasChats?.()) {
       deps.recentContext.clear();
     }
+    setAccountOnStores(accountScopedStores, null);
   }
 
   let connected = false;
 
-  function runOperatorSetup() {
+  /** @param {{ reviewCardsReleased?: boolean }} [options] */
+  function runOperatorSetup({ reviewCardsReleased } = {}) {
     if (setupInFlight || !deps.operator) return;
     setupInFlight = true;
     (async () => {
       if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
       else await sendSetupReminderIfDue(transport, deps.operator);
-      if (deps.reviewQueue && deps.pacer && releaseReviewCards()) await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
+      if (deps.reviewQueue && deps.pacer && released) {
+        await resendReviewPolls(transport, deps.reviewQueue, deps.pacer);
+        await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+      }
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
@@ -502,11 +535,12 @@ function attachHandlers(transport, deps) {
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
-      deps.recentContext?.setAccount?.(currentAccountId);
+      setAccountOnStores(accountScopedStores, currentAccountId);
     }
+    const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
     connected = true;
-    runOperatorSetup();
+    runOperatorSetup({ reviewCardsReleased });
   });
 
   transport.on('message', async (msg) => {
