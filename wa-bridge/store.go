@@ -389,6 +389,14 @@ func (s *BridgeStore) SavePollOptions(ctx context.Context, pollID, chatJID strin
 	return nil
 }
 
+// DeletePollOptions forgets options saved for a poll that was never sent.
+func (s *BridgeStore) DeletePollOptions(ctx context.Context, pollID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM bridge_polls WHERE poll_id = ?`, pollID); err != nil {
+		return fmt.Errorf("delete poll options: %w", err)
+	}
+	return nil
+}
+
 func (s *BridgeStore) GetPollOptions(ctx context.Context, pollID string) ([]string, bool, error) {
 	if pollID == "" {
 		return nil, false, nil
