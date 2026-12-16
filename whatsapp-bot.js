@@ -269,6 +269,11 @@ async function handleWaMessage(msg, {
       exclusive: (fn) => pacer.exclusive(fn),
       operatorMode: operator ? operator.mode() : 'auto',
       holdBlock: operator ? operator.awaitingChoice() : false,
+      liveState: () => ({
+        operatorMode: operator ? operator.mode() : 'auto',
+        holdBlock: operator ? operator.awaitingChoice() : false,
+        userRestored: Boolean(userRestoredChats && userRestoredChats.isProtected(chatId)),
+      }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
       botContactNames,
@@ -287,7 +292,7 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
       hasContactLabel: (info) =>
         Boolean(
@@ -319,7 +324,7 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
     },
   ).finally(releaseTurn);
