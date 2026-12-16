@@ -4889,3 +4889,81 @@ func TestRedeliveredOriginalReplacesUneditedCachedBody(t *testing.T) {
 		t.Fatal("redelivered message with an unedited cached body was not published")
 	}
 }
+
+func TestSendPollSavesOptionsBeforeSending(t *testing.T) {
+	bridge := newLoggedInTestBridge(t, context.Background())
+	sends := 0
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		sends++
+		if len(extra) != 1 || extra[0].ID == "" {
+			t.Fatalf("poll sent without a pre-generated ID: %+v", extra)
+		}
+		options, found, err := bridge.store.GetPollOptions(context.Background(), string(extra[0].ID))
+		if err != nil || !found || strings.Join(options, ",") != "a,b" {
+			t.Fatalf("options at send time = (%v, %v, %v), want a,b already saved", options, found, err)
+		}
+		return string(extra[0].ID), nil
+	}
+	pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false)
+	if err != nil || pollID == "" || sends != 1 {
+		t.Fatalf("SendPoll = (%q, %v) after %d sends, want one send and its ID", pollID, err, sends)
+	}
+}
+
+func TestSendPollSendsNothingWhenOptionsCannotBeSaved(t *testing.T) {
+	bridge := newLoggedInTestBridge(t, context.Background())
+	if _, err := bridge.store.db.Exec("DROP TABLE bridge_polls"); err != nil {
+		t.Fatalf("drop poll table: %v", err)
+	}
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
+		t.Fatal("poll sent although its options could not be saved")
+		return "", nil
+	}
+	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+		t.Fatalf("SendPoll = %q with nil error, want an error when options are not saved", pollID)
+	}
+}
+
+func TestSendPollForgetsOptionsOfAPollThatFailedToSend(t *testing.T) {
+	ctx := context.Background()
+	bridge := newLoggedInTestBridge(t, ctx)
+	var attempted string
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		attempted = string(extra[0].ID)
+		return "", errors.New("websocket closed")
+	}
+	if _, err := bridge.SendPoll(ctx, "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+		t.Fatal("SendPoll succeeded although the send failed")
+	}
+	if _, found, err := bridge.store.GetPollOptions(ctx, attempted); err != nil || found {
+		t.Fatalf("options of unsent poll %q still stored (found=%v, err=%v); they would push a delivered poll out of retention", attempted, found, err)
+	}
+}
+
+func TestSendPollKeepsOptionsOfAPollThatMayHaveBeenDelivered(t *testing.T) {
+	for _, sendErr := range []error{whatsmeow.ErrMessageTimedOut, context.DeadlineExceeded, context.Canceled} {
+		ctx := context.Background()
+		bridge := newLoggedInTestBridge(t, ctx)
+		var attempted string
+		bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+			attempted = string(extra[0].ID)
+			return "", fmt.Errorf("send: %w", sendErr)
+		}
+		if _, err := bridge.SendPoll(ctx, "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+			t.Fatalf("SendPoll succeeded although the send returned %v", sendErr)
+		}
+		if options, found, err := bridge.store.GetPollOptions(ctx, attempted); err != nil || !found || strings.Join(options, ",") != "a,b" {
+			t.Fatalf("after %v, options = (%v, %v, %v); a poll WhatsApp may have delivered must keep its options so votes decode", sendErr, options, found, err)
+		}
+	}
+}
+
+func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
+	bridge := newLoggedInTestBridge(t, context.Background())
+	bridge.sendMessageFn = func(_ context.Context, _ types.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
+		return "other-id", nil
+	}
+	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
+		t.Fatalf("SendPoll = %q with nil error, want an error when the poll was sent without its saved options' ID", pollID)
+	}
+}
