@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -28,7 +29,7 @@ func newForwardTestBridge(t *testing.T) (*WhatsmeowBridge, *[]sentMessage) {
 	}
 	t.Cleanup(func() { _ = bridge.Close() })
 	sent := &[]sentMessage{}
-	bridge.sendMessageFn = func(_ context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+	bridge.sendMessageFn = func(_ context.Context, to types.JID, msg *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
 		*sent = append(*sent, sentMessage{to: to, msg: msg})
 		return "sent-1", nil
 	}
@@ -227,7 +228,7 @@ func TestForwardMessageSurvivesBridgeRestart(t *testing.T) {
 	}
 	defer func() { _ = second.Close() }()
 	var got *waE2E.Message
-	second.sendMessageFn = func(_ context.Context, _ types.JID, msg *waE2E.Message) (string, error) {
+	second.sendMessageFn = func(_ context.Context, _ types.JID, msg *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (string, error) {
 		got = msg
 		return "sent-2", nil
 	}
