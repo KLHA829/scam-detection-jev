@@ -100,9 +100,15 @@ const TEST_NAMES = [
   'invariant: saved-contact scam_to_scam edit in auto mode never auto-archives or auto-blocks and voids prior poll',
   'invariant: every repoll review card gets a fresh votable poll under every reminder config without sending disabled reminders',
   'retries a failed repoll on the next check and skips registering polls voided mid-send',
+  'SSE reconnect after account switch (ready, selfLid omitted, with epoch-B ready frame) emits ready once and rebinds all 5 stores to Account B',
+  'SSE reconnect after logout with selfWid/selfLid omitted (Go omitempty) emits logout disconnect and unscopes all 5 stores',
+  'live SSE events (ready switch, empty ready, qr, malformed qr, disconnected, auth_failure) keep stores synced with selfWid',
+  'SSE reconnect bridge token rejection (HTTP 401) surfaces auth_failure without clearing identity or stores',
+  'SSE reconnect bridge token rejection (HTTP 403) surfaces auth_failure without clearing identity or stores',
+  'auto-started bridge respawn after crash rebinds stores on account switch and unscopes on logout',
 ];
 
-const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/account-isolation.test.js', 'lib/contact-policy-invariants.test.js', 'lib/state-store-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/edit-lifecycle-invariants.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
+const TEST_FILES = ['lib/agents-invariants.test.js', 'lib/account-isolation.test.js', 'lib/wa-transport/identity-lifecycle-invariants.test.js', 'lib/contact-policy-invariants.test.js', 'lib/state-store-invariants.test.js', 'lib/context-llm.test.js', 'lib/audit-review-queue.test.js', 'lib/edit-lifecycle-invariants.test.js', 'lib/guided-block-name.test.js', 'lib/wa-actions.test.js', 'lib/unblock-history.test.js', 'lib/sibling-unblock-polls.test.js', 'lib/wa-handlers.test.js', 'lib/operator-commands.test.js', 'lib/operator-review.test.js'];
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));
