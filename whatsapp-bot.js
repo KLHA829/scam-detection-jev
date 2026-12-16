@@ -31,7 +31,7 @@ const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId } = require('./lib/self-chat');
+const { serializedId, messageIdOf } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const {
   selfWid,
@@ -61,6 +61,7 @@ const {
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
  *   sendPoll: (to: string, poll: any) => Promise<any>,
+ *   forwardMessage?: (messageId: string|null, targetChatId: string) => Promise<any>,
  *   getChat: (id: string) => Promise<any>,
  *   getChatContact: (chat: any) => Promise<any>,
  *   archiveChat: (chat: any) => Promise<any>,
@@ -93,6 +94,7 @@ const {
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
+ * @property {() => boolean} [isEdited]
  * @property {() => Promise<unknown>} [waitTurn]
  * @property {() => void} [releaseTurn]
  */
@@ -174,7 +176,7 @@ async function loadMessageContact(msg) {
 
 /**
  * @param {WhatsAppMessage} msg
- * @param {BotDeps & {transport: BotTransport}} options
+ * @param {BotDeps & {transport: BotTransport, heldFor?: (pollId: string) => string | undefined}} options
  * @returns {Promise<any>}
  */
 async function handleWaMessage(msg, {
@@ -193,6 +195,8 @@ async function handleWaMessage(msg, {
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
+  isEdited = () => false,
+  heldFor,
   waitTurn = async () => {},
   releaseTurn = () => {},
 }) {
@@ -342,6 +346,9 @@ async function handleWaMessage(msg, {
   }
   try {
     const delivered = await deliverGuidedReview({
+      isCurrent,
+      isEdited,
+      heldFor,
       result: { ...result, listName },
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
@@ -349,7 +356,14 @@ async function handleWaMessage(msg, {
       env: process.env,
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
-      forward: () => msg.forward(wid),
+      // Through the session-bound transport, so a forward never reaches the next session.
+      forward: () => {
+        if (typeof transport.forwardMessage === 'function') {
+          return transport.forwardMessage(incomingMessageId(msg), wid);
+        }
+        if (!isCurrent()) throw new Error('WhatsApp account changed');
+        return msg.forward(wid);
+      },
       sendText: (text) => transport.sendText(wid, text),
       sendPoll: (name, options) =>
         transport.sendPoll(wid, { name, options, allowMultipleAnswers: false }),
@@ -370,6 +384,8 @@ async function handleWaMessage(msg, {
 }
 
 const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
+/** Messages that arrive after a QR scan but before `ready` are held up to this count. */
+const PRE_READY_HOLD_MAX = 200;
 
 /**
  * @param {BotTransport} transport
@@ -378,6 +394,69 @@ const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
  */
 function attachHandlers(transport, deps) {
   const inFlight = new Map();
+  let generation = 0;
+  let loggedOut = false;
+
+  /** @type {Array<{ replay: () => Promise<unknown>, done: () => void }>} */
+  const heldBeforeReady = [];
+
+  /**
+   * Holds an event until `ready` names the account this new session belongs to.
+   * Settles only once handled, so the bridge replays it after a restart before then.
+   * @param {() => Promise<unknown>} replay
+   */
+  function holdUntilReady(replay) {
+    if (heldBeforeReady.length >= PRE_READY_HOLD_MAX) {
+      heldBeforeReady.shift()?.done();
+      log.warn('too many messages before WhatsApp ready; dropped the oldest');
+    }
+    return new Promise((done) => {
+      heldBeforeReady.push({ replay, done: () => done({ skipped: 'not_ready' }) });
+    });
+  }
+
+  // Work started in one linked session must not reach the next one, even for the same number.
+  function session() {
+    const owner = selfWid(transport);
+    const started = generation;
+    const current = () => !loggedOut && generation === started && selfWid(transport) === owner;
+    const check = () => {
+      if (!current()) throw new Error('WhatsApp account changed');
+    };
+    /** Review polls that reached the account after this session ended. */
+    const latePolls = new Set();
+    const client = new Proxy(transport, {
+      get(target, key) {
+        const value = target[key];
+        if (typeof value !== 'function') return value;
+        return (...args) => {
+          check();
+          const result = value.apply(target, args);
+          if (key !== 'sendPoll') return result;
+          return Promise.resolve(result).then((sent) => {
+            if (!current()) {
+              const pollId = messageIdOf(sent);
+              if (!pollId) check();
+              latePolls.add(pollId);
+            }
+            return sent;
+          });
+        };
+      },
+    });
+    return {
+      ...deps,
+      transport: client,
+      isCurrent: current,
+      /** @param {string} pollId */
+      heldFor: (pollId) => {
+        // A poll this session sent counts as late once the session ends before it is recorded.
+        if (pollId && !current()) latePolls.add(pollId);
+        return latePolls.has(pollId) ? owner || '' : undefined;
+      },
+      sentLate: () => latePolls.size > 0,
+    };
+  }
   /** @type {Map<string, Promise<unknown>>} */
   const arrivals = new Map();
   let setupInFlight = false;
@@ -387,10 +466,13 @@ function attachHandlers(transport, deps) {
    * @returns {Promise<any>}
    */
   async function handleCurrent(msg, options) {
+    if (loggedOut) return holdUntilReady(() => handleCurrent(msg, options));
     const id = incomingMessageId(msg);
     const revision = {};
     if (id) inFlight.set(id, revision);
-    const isCurrent = () => !id || inFlight.get(id) === revision;
+    const event = session();
+    const isEdited = () => Boolean(id) && inFlight.get(id) !== revision;
+    const isCurrent = () => event.isCurrent() && !isEdited();
     const key = msg && msg.from ? String(msg.from) : '';
     const before = arrivals.get(key) || Promise.resolve();
     /** @type {() => void} */
@@ -399,11 +481,13 @@ function attachHandlers(transport, deps) {
     const queued = before.then(() => mine);
     arrivals.set(key, queued);
     try {
-      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent, waitTurn: () => before, releaseTurn });
+      return await handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
     } finally {
       releaseTurn();
       if (arrivals.get(key) === queued) arrivals.delete(key);
-      if (id && isCurrent()) inFlight.delete(id);
+      // A card held for a relink that already happened is released (or closed) now.
+      if (event.sentLate() && connected && releaseReviewCards()) runOperatorSetup();
+      if (id && inFlight.get(id) === revision) inFlight.delete(id);
     }
   }
 
@@ -475,6 +559,9 @@ function attachHandlers(transport, deps) {
   }
 
   function clearSessionContextOnLogout() {
+    generation++;
+    loggedOut = true;
+    for (const held of heldBeforeReady.splice(0)) held.done();
     holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
       activeAccountId = null;
@@ -531,9 +618,11 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('ready', () => {
+    loggedOut = false;
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+      generation++;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
@@ -546,6 +635,19 @@ function attachHandlers(transport, deps) {
     log.ok('WhatsApp client ready');
     connected = true;
     runOperatorSetup({ reviewCardsReleased });
+    const held = heldBeforeReady.splice(0);
+    if (!currentAccountId) {
+      if (held.length) log.warn('WhatsApp account unknown at ready; dropped messages held before it', { count: held.length });
+      for (const { done } of held) done();
+      return;
+    }
+    for (const { replay, done } of held) {
+      replay()
+        .catch((err) => {
+          log.error('held message handler failed', { error: err.message });
+        })
+        .finally(done);
+    }
   });
 
   transport.on('message', async (msg) => {
@@ -556,40 +658,52 @@ function attachHandlers(transport, deps) {
     }
   });
 
-  transport.on('message_edit', async (msg, newBody, prevBody) => {
-    try {
-      if (typeof newBody === 'string') {
-        if (newBody === prevBody) return;
-        if (msg) msg.body = newBody;
-      }
-      if (msg && msg.fromMe) {
-        await recordOwnMessage(msg, {
-          ...deps,
-          transport,
-          editedFrom: typeof prevBody === 'string' ? prevBody : null,
-        });
-        return;
-      }
-      const id = incomingMessageId(msg);
-      const invalidated = deps.reviewQueue
-        ? invalidatePendingGuidedReview(deps.reviewQueue, id)
-        : 0;
-      let hadVoid = false;
-      if (deps.reviewQueue) {
-        try {
-          hadVoid = deps.reviewQueue.voidByMessageId(id, 'edited').length > 0;
-        } catch (err) {
-          hadVoid = true;
-          log.warn('review queue void save failed; continuing edit scan', {
-            messageId: id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-      await handleCurrent(msg, {
-        bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id),
+  /**
+   * @param {WhatsAppMessage} msg
+   * @param {unknown} newBody
+   * @param {unknown} prevBody
+   * @returns {Promise<unknown>}
+   */
+  async function handleEdit(msg, newBody, prevBody) {
+    if (typeof newBody === 'string') {
+      if (newBody === prevBody) return;
+      if (msg) msg.body = newBody;
+    }
+    // Nothing is recorded or voided until `ready` names the account the edit belongs to.
+    if (loggedOut) return holdUntilReady(() => handleEdit(msg, newBody, prevBody));
+    if (msg && msg.fromMe) {
+      await recordOwnMessage(msg, {
+        ...deps,
+        transport,
         editedFrom: typeof prevBody === 'string' ? prevBody : null,
       });
+      return;
+    }
+    const id = incomingMessageId(msg);
+    const invalidated = deps.reviewQueue
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      : 0;
+    let hadVoid = false;
+    if (deps.reviewQueue) {
+      try {
+        hadVoid = deps.reviewQueue.voidByMessageId(id, 'edited').length > 0;
+      } catch (err) {
+        hadVoid = true;
+        log.warn('review queue void save failed; continuing edit scan', {
+          messageId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return handleCurrent(msg, {
+      bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id),
+      editedFrom: typeof prevBody === 'string' ? prevBody : null,
+    });
+  }
+
+  transport.on('message_edit', async (msg, newBody, prevBody) => {
+    try {
+      return await handleEdit(msg, newBody, prevBody);
     } catch (err) {
       log.error('message edit handler failed', { error: err.message });
     }
