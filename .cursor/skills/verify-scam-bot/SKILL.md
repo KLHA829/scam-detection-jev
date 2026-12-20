@@ -7,7 +7,7 @@ description: "Drive the local WhatsApp scam-DM bot (scam-detection-jev) the way 
 
 This skill proves operator-facing behavior of the local WhatsApp scam-DM bot. **Live inbound DMs:** every DM — including curated URL or email-domain matches in `data/malicious-hosts.json`, lookalike hits, and short links — goes through **mask (`POST /v1/mask`) → OpenAI-compatible LLM** and gets an archive recommendation only when AI confirms scam. Curated malicious-host hits bypass per-chat cooldown and add a device-checked prompt note (without leaking the raw hostname) so the model distinguishes lures from anti-scam warnings. Saved contacts get a self-chat review card for any recommendation instead of an automatic archive or block. **Auto-block** applies only to unsaved contacts with a curated URL match confirmed by AI, never to email-domain matches or model verdicts alone.
 
-`drive-agents-invariants` also checks local safety advice for confident context verdicts held by the first-contact archive guard.
+`drive-agents-invariants` also checks local safety advice for confident context verdicts held by the first-contact archive guard, warning and control delivery ahead of optional explanations, and safe handling of invalid or stale explanations.
 
 Smoke verification does not open WhatsApp. It starts `stub-jevlike.js` (same as `npm run stub`) on `127.0.0.1:18766` and runs `node --test` cases that call `processIncomingMessage`. Live WhatsApp (`npm start`) needs a human QR scan and `wa-bridge.db`. Do not start it for smoke proof.
 

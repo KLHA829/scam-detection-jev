@@ -92,9 +92,11 @@ Steps 1–3 compute archive recommendations; step 4 may upgrade one to block. Th
 
 A confident context `archive` or `block` held by step 2's first-contact guard triggers a local safety warning in self-chat. It opens no poll and starts no cooldown. The separate pitch-label rule still applies.
 
-`OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion but waits for **唔處理**, **收埋對話（唔封鎖）**, or **封鎖同收埋對話** before WhatsApp writes. The explanation call is separate and cannot release the card.
+`OPERATOR_MODE=guided` (or the self-chat poll) computes the same suspicion and sends a local Cantonese warning followed by **唔處理**, **收埋對話（唔封鎖）**, or **封鎖同收埋對話** before any archive or block. The original DM stays in the sender's chat.
 
 Automatic mode runs the steps and sends one receipt to your own chat when a write completes. Choosing **唔處理** does not archive or block.
+
+The warning and automatic receipt give a safe check immediately, even if the owner never answers. The bot sends decision and recovery controls before it requests an optional reason. After local masking, the model selects a reason key, such as `family_payment`. The bot renders a complete local sentence or omits it for unrecognized, over-limit or stale answers. Free-form model text cannot supply a link, code or contact instruction. Explanation failures have no effect on the decision, cooldown or pending controls.
 
 ## Cursor Cloud environment notes
 

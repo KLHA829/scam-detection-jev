@@ -23,6 +23,7 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
     if (slowed) return;
     slowed = true;
     pending = true;
+    events.push('explanation');
     started();
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     pending = false;
@@ -32,8 +33,10 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
   const deps = {
     transport: {
       getSelfWid: () => 'self@c.us',
-      async sendText() {
-        events.push('text');
+      async sendText(_wid, text) {
+        if (text.startsWith('先停一停')) events.push('warning');
+        else if (text.startsWith('AI 點睇')) events.push('guide');
+        else events.push('receipt');
         return { id: `out-${events.length}` };
       },
       async sendPoll() {
@@ -79,7 +82,7 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
         }
         if (stage === 'llm') await slow();
         return new Response(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ guide: '請用官方電話核實。' }) } }],
+          choices: [{ message: { content: JSON.stringify({ guide: 'suspicious_link' }) } }],
         }), { status: 200 });
       },
     },
@@ -107,7 +110,8 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
         },
       },
     });
-    await Promise.all([a, b]);
+    const results = await Promise.all([a, b]);
+    await Promise.all(results.map((result) => result.explanation));
     const totalMs = performance.now() - start;
     return { archiveLatency, archivedWhilePending, events, totalMs, throughput: 2000 / totalMs };
   } finally {

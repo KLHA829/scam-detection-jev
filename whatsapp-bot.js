@@ -119,7 +119,6 @@ const {
  * @property {boolean} [isForwarded]
  * @property {() => Promise<any>} getChat
  * @property {() => Promise<any>} getContact
- * @property {(wid: string) => Promise<any>} forward
  */
 
 /**
@@ -376,8 +375,9 @@ async function handleWaMessage(msg, {
     result.deferred = true;
   }
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
-    await sendActionNotice(transport, result, {
+    const notice = await sendActionNotice(transport, result, {
       isCurrent,
+      env,
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
@@ -392,6 +392,7 @@ async function handleWaMessage(msg, {
         },
       } : reviewQueue,
     });
+    if (notice?.explanation) result.explanation = notice.explanation;
   }
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
@@ -408,17 +409,9 @@ async function handleWaMessage(msg, {
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
-      env: process.env,
+      env,
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
-      // Through the session-bound transport, so a forward never reaches the next session.
-      forward: () => {
-        if (typeof transport.forwardMessage === 'function') {
-          return transport.forwardMessage(incomingMessageId(msg), wid);
-        }
-        if (!isCurrent()) throw new Error('WhatsApp account changed');
-        return msg.forward(wid);
-      },
       sendText: async (text) => {
         const sent = await transport.sendText(wid, text);
         if (text === POLL_FALLBACK) inbound?.noteReview(messageIdOf(sent));
@@ -434,10 +427,11 @@ async function handleWaMessage(msg, {
       if (inbound) inbound.receiptSent = true;
       if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
-    if (delivered && delivered.forwardError) {
-      log.warn('guided forward or poll failed', {
+    if (delivered?.explanation) result.explanation = delivered.explanation;
+    if (delivered && delivered.deliveryError) {
+      log.warn('guided card or poll failed', {
         chatId,
-        error: delivered.forwardError,
+        error: delivered.deliveryError,
       });
     }
   } catch (err) {
@@ -594,7 +588,7 @@ function attachHandlers(transport, deps) {
     if (prior?.current() && prior.key === inbound.key) return prior.pending;
     if (inbound.replay) return recoverInterrupted(inbound.key);
     if (options) {
-      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
+      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior?.pending));
       if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
     const event = session({ inbound });
@@ -615,9 +609,11 @@ function attachHandlers(transport, deps) {
     const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
     const queued = before.then(() => mine);
     arrivals.set(chatKey, queued);
+    let explanation;
     try {
       revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
       const result = await revision.pending;
+      explanation = result?.explanation;
       inbound.finish(result, isCurrent());
       if (!inbound.writable && accountId && event.isCurrent() && result && !result.ignored) {
         const status = session();
@@ -642,7 +638,14 @@ function attachHandlers(transport, deps) {
       if (arrivals.get(chatKey) === queued) arrivals.delete(chatKey);
       // A card held for a relink that already happened is released (or closed) now.
       if (event.sentLate() && connected && releaseReviewCards()) runOperatorSetup();
-      if (source && inFlight.get(source) === revision) inFlight.delete(source);
+      // Keep edit checks live for the optional note. It is no longer a
+      // pending inbound review, so it cannot bypass the edit cooldown.
+      revision.pending = null;
+      const releaseRevision = () => {
+        if (source && inFlight.get(source) === revision) inFlight.delete(source);
+      };
+      if (explanation) void explanation.then(releaseRevision, releaseRevision);
+      else releaseRevision();
       if (activeRevisions.get(inbound.key) === event.isCurrent) activeRevisions.delete(inbound.key);
       if (inbound.attempt && event.isCurrent()) await recoverInterrupted(inbound.key);
     }
