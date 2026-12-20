@@ -24,11 +24,13 @@ const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
 const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { createInboundDecisions, EFFECTS } = require('./lib/inbound-decisions');
+const { deliverInboundRecovery } = require('./lib/inbound-recovery');
 const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
-const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
+const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
 const { serializedId, messageIdOf } = require('./lib/self-chat');
@@ -58,6 +60,7 @@ const {
 /**
  * @typedef {import('./lib/types').WhatsAppTransport & {
  *   name?: string,
+ *   inboundDecisionPath?: string|null,
  *   getSelfWid: () => string|null,
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
@@ -93,6 +96,7 @@ const {
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
  * @property {any} [userRestoredChats]
+ * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
@@ -108,6 +112,7 @@ const {
  * @property {boolean} [fromMe]
  * @property {string} [type]
  * @property {string} [from]
+ * @property {string} [chatId]
  * @property {string} [author]
  * @property {string} [body]
  * @property {string} [notifyName]
@@ -196,6 +201,7 @@ async function handleWaMessage(msg, {
   llmCooldownStore,
   botContactNames,
   userRestoredChats,
+  inbound,
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
@@ -234,6 +240,10 @@ async function handleWaMessage(msg, {
     senderContact ? loadSenderContact(transport, { senderId, contact: senderContact, botContactNames }) : null;
   const sender = await readSender(contact);
   const listName = chatListName(sender || contact, msg);
+  if (inbound) {
+    inbound.listName = listName;
+    if (chatId !== (msg.chatId || msg.from)) inbound.writable = false;
+  }
   const refreshSender = async () => readSender(await loadMessageContact(msg));
 
   // Contact lookups finish in any order; the chat still sees messages in arrival order.
@@ -261,8 +271,13 @@ async function handleWaMessage(msg, {
       llmReview,
       contextLlm,
       recentContext,
-      resolveNumber: () =>
-        resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact),
+      resolveNumber: async () => {
+        const resolved = await resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact);
+        if (inbound) inbound.digits = resolved.digits;
+        return resolved;
+      },
+      canAutoWrite: () => !inbound || inbound.canWrite(),
+      inboundKey: inbound?.key,
       archiveChat: async () => {
         if (!transport || typeof transport.archiveChat !== 'function') {
           throw new Error('transport archiveChat unavailable');
@@ -332,6 +347,11 @@ async function handleWaMessage(msg, {
         }),
     },
   ).finally(releaseTurn);
+  // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
+  if (inbound?.attempt?.attempting) return result;
+  if (inbound && !inbound.writable && !inbound.attempt && ['archive', 'block'].includes(result?.decision?.action)) {
+    result.deferred = true;
+  }
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
     await sendActionNotice(transport, result, {
       maskClient,
@@ -339,7 +359,14 @@ async function handleWaMessage(msg, {
       llmReview,
       listName,
       pacer,
-      reviewQueue,
+      reviewQueue: inbound && reviewQueue ? {
+        ...reviewQueue,
+        add(row) {
+          const registered = reviewQueue.add(row);
+          inbound.undoQueued = true;
+          return registered;
+        },
+      } : reviewQueue,
     });
   }
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
@@ -368,12 +395,20 @@ async function handleWaMessage(msg, {
         if (!isCurrent()) throw new Error('WhatsApp account changed');
         return msg.forward(wid);
       },
-      sendText: (text) => transport.sendText(wid, text),
-      sendPoll: (name, options) =>
-        transport.sendPoll(wid, { name, options, allowMultipleAnswers: false }),
+      sendText: async (text) => {
+        const sent = await transport.sendText(wid, text);
+        if (text === POLL_FALLBACK) inbound?.noteReview(messageIdOf(sent));
+        return sent;
+      },
+      sendPoll: async (name, options) => {
+        const sent = await transport.sendPoll(wid, { name, options, allowMultipleAnswers: false });
+        inbound?.noteReview(messageIdOf(sent));
+        return sent;
+      },
     });
-    if (delivered && delivered.pollId && result.cooldownEligible && isCurrent()) {
-      recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
+    if (delivered && delivered.pollId && isCurrent()) {
+      if (inbound) inbound.receiptSent = true;
+      if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
     if (delivered && delivered.forwardError) {
       log.warn('guided forward or poll failed', {
@@ -398,6 +433,10 @@ const PRE_READY_HOLD_MAX = 200;
  */
 function attachHandlers(transport, deps) {
   const observeImage = createImageShadow(deps.env || process.env);
+  const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
+  const recovering = new Set();
+  // Edits replace inFlight by source while the older revision can still be finishing a write.
+  const activeRevisions = new Map();
   const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
@@ -423,7 +462,8 @@ function attachHandlers(transport, deps) {
   }
 
   // Work started in one linked session must not reach the next one, even for the same number.
-  function session({ operatorWork = false } = {}) {
+  /** @param {{ operatorWork?: boolean, inbound?: import('./lib/inbound-decisions').InboundDecision }} [options] */
+  function session({ operatorWork = false, inbound } = {}) {
     const owner = selfWid(transport);
     const sessionId = transport.getSessionId?.();
     const started = generation;
@@ -441,7 +481,17 @@ function attachHandlers(transport, deps) {
         if (key === 'getSelfWid') return () => current() ? owner : null;
         return (...args) => {
           check();
+          if (inbound && typeof key === 'string' && EFFECTS.has(key)) {
+            return inbound.write(key, () => value.apply(target, args));
+          }
           const result = value.apply(target, args);
+          if (inbound?.attempt && key === 'sendText') {
+            return Promise.resolve(result).then((sent) => {
+              inbound.receiptSent = true;
+              decisions.notified(inbound.attempt);
+              return sent;
+            });
+          }
           if (key !== 'sendPoll') return result;
           return Promise.resolve(result).then((sent) => {
             if (!current()) {
@@ -465,6 +515,7 @@ function attachHandlers(transport, deps) {
         record: (...args) => current() && names.record(...args),
         forget: (...args) => current() && names.forget(...args),
       },
+      inbound,
       transport: client,
       isCurrent: current,
       /** @param {string} pollId */
@@ -475,6 +526,25 @@ function attachHandlers(transport, deps) {
       },
       sentLate: () => latePolls.size > 0,
     };
+  }
+
+  /** @param {string} [onlyKey] */
+  async function recoverInterrupted(onlyKey) {
+    const owner = selfWid(transport);
+    if (!owner || loggedOut) return;
+    const event = session({ operatorWork: true });
+    for (const row of decisions.interrupted(owner)) {
+      if (onlyKey && row.key !== onlyKey) continue;
+      if (!event.isCurrent() || !decisions.isPending(row) || recovering.has(row.key) || activeRevisions.get(row.key)?.()) continue;
+      recovering.add(row.key);
+      try {
+        if (await deliverInboundRecovery(row, event, () => decisions.notified(row))) decisions.complete(row.key);
+      } catch (err) {
+        log.error('interrupted inbound decision needs recovery', { error: err.message });
+      } finally {
+        recovering.delete(row.key);
+      }
+    }
   }
   /** @type {Map<string, Promise<unknown>>} */
   const arrivals = new Map();
@@ -488,32 +558,48 @@ function attachHandlers(transport, deps) {
   async function handleCurrent(msg, options) {
     if (loggedOut) return holdUntilReady(() => handleCurrent(msg, options));
     const id = incomingMessageId(msg);
-    const prior = id && inFlight.get(id);
-    // Only the first bridge delivery carries the one-shot image hint. Reuse
-    // its pending work, never an edit or another account's delivery.
-    if (observeImage && prior?.hasImage && !options && prior.current() &&
-        prior.msg.from === msg.from && prior.msg.author === msg.author && prior.msg.type === msg.type &&
-        prior.msg.body === msg.body && prior.msg.isForwarded === msg.isForwarded && prior.msg.fromMe === msg.fromMe) {
-      return prior.pending;
+    const accountId = selfWid(transport);
+    const key = msg.chatId || msg.from || '';
+    const inbound = decisions.start({
+      accountId, chatId: key, messageId: id,
+      editedBody: options ? msg.body || '' : null,
+      reviewQueue: deps.reviewQueue,
+    });
+    const source = id && inbound.source;
+    const prior = source && inFlight.get(source);
+    if (prior?.current() && prior.key === inbound.key) return prior.pending;
+    if (inbound.replay) return recoverInterrupted(inbound.key);
+    if (options) {
+      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
+      if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
-    const event = session();
+    const event = session({ inbound });
     const revision = {
-      msg, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
     };
-    if (id) inFlight.set(id, revision);
-    const isEdited = () => Boolean(id) && inFlight.get(id) !== revision;
+    if (source) {
+      inFlight.set(source, revision);
+      activeRevisions.set(inbound.key, event.isCurrent);
+    }
+    const isEdited = () => Boolean(source) && inFlight.get(source) !== revision;
     const isCurrent = () => event.isCurrent() && !isEdited();
-    const key = msg && msg.from ? String(msg.from) : '';
-    const before = arrivals.get(key) || Promise.resolve();
+    const chatKey = JSON.stringify([accountId, key]);
+    const before = arrivals.get(chatKey) || Promise.resolve();
     /** @type {() => void} */
     let releaseTurn = () => {};
     const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
     const queued = before.then(() => mine);
-    arrivals.set(key, queued);
+    arrivals.set(chatKey, queued);
     try {
       revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
       const result = await revision.pending;
+      inbound.finish(result, isCurrent());
+      if (!inbound.writable && accountId && event.isCurrent() && result && !result.ignored) {
+        const status = session();
+        await deps.pacer.exclusive(() => status.transport.sendText(accountId,
+          '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
+      }
       if (observeImage && revision.hasImage && id && key &&
           result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
         const hashImage = event.transport.hashImage;
@@ -529,10 +615,12 @@ function attachHandlers(transport, deps) {
       return result;
     } finally {
       releaseTurn();
-      if (arrivals.get(key) === queued) arrivals.delete(key);
+      if (arrivals.get(chatKey) === queued) arrivals.delete(chatKey);
       // A card held for a relink that already happened is released (or closed) now.
       if (event.sentLate() && connected && releaseReviewCards()) runOperatorSetup();
-      if (id && inFlight.get(id) === revision) inFlight.delete(id);
+      if (source && inFlight.get(source) === revision) inFlight.delete(source);
+      if (activeRevisions.get(inbound.key) === event.isCurrent) activeRevisions.delete(inbound.key);
+      if (inbound.attempt && event.isCurrent()) await recoverInterrupted(inbound.key);
     }
   }
 
@@ -647,7 +735,10 @@ function attachHandlers(transport, deps) {
 
   // A long-running bot gets no second `ready`, so unanswered first-run and review polls are re-checked hourly.
   const setupReminderTimer = setInterval(() => {
-    if (connected) runOperatorSetup();
+    if (connected) {
+      runOperatorSetup();
+      void recoverInterrupted();
+    }
   }, SETUP_REMINDER_CHECK_MS);
   if (typeof setupReminderTimer.unref === 'function') setupReminderTimer.unref();
 
@@ -689,6 +780,7 @@ function attachHandlers(transport, deps) {
     log.ok('WhatsApp client ready');
     connected = Boolean(currentAccountId);
     runOperatorSetup({ reviewCardsReleased });
+    void recoverInterrupted();
     const held = heldBeforeReady.splice(0);
     if (!currentAccountId) {
       if (held.length) log.warn('WhatsApp account unknown at ready; dropped messages held before it', { count: held.length });
@@ -733,7 +825,10 @@ function attachHandlers(transport, deps) {
       });
       return;
     }
-    const id = incomingMessageId(msg);
+    return handleCurrent(msg, { editedFrom: typeof prevBody === 'string' ? prevBody : null });
+  }
+
+  function voidEditedReview(id, inProgress) {
     const invalidated = deps.reviewQueue
       ? invalidatePendingGuidedReview(deps.reviewQueue, id)
       : 0;
@@ -749,12 +844,8 @@ function attachHandlers(transport, deps) {
         });
       }
     }
-    return handleCurrent(msg, {
-      // An edit of a message whose card was voided by an edit is reviewed again even after recovery.
-      bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id) ||
-        Boolean(deps.reviewQueue?.hasEditVoid?.(id)),
-      editedFrom: typeof prevBody === 'string' ? prevBody : null,
-    });
+    // An edit of a message whose card was voided by an edit is reviewed again even after recovery.
+    return hadVoid || invalidated > 0 || inProgress || Boolean(deps.reviewQueue?.hasEditVoid?.(id));
   }
 
   transport.on('message_edit', async (msg, newBody, prevBody) => {
@@ -782,7 +873,12 @@ function attachHandlers(transport, deps) {
     if (loggedOut || selfWid(transport) !== activeAccountId) return;
     if (archived !== false || wasArchived !== true || !chat || chat.isGroup) return;
     const chatId = serializedId(chat.id);
-    if (!chatId || !deps.userRestoredChats) return;
+    if (!chatId || loggedOut || !selfWid(transport)) return;
+    for (const revision of inFlight.values()) {
+      const { inbound } = revision;
+      if (revision.current() && inbound.chatId === chatId && inbound.attempt) inbound.restored = true;
+    }
+    if (!deps.userRestoredChats) return;
     deps.userRestoredChats.record(chatId);
     log.info('chat restored by user; model verdicts only alert from now on', { chatId });
   });
