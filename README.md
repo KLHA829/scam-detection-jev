@@ -115,7 +115,7 @@ Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored);
 
 ### Optional offline Cantonese TTS worker
 
-The worker generates WAV audio on CPU with [canto-tts-nano](https://huggingface.co/typangaa/canto-tts-nano) (Apache 2.0). It is **off by default** and does not send WhatsApp messages. Install the optional SDK in a Python 3.11+ virtual environment, then download the pinned upstream snapshot once (about 764 MB). Neither CI nor offline startup downloads a model.
+The worker generates WAV audio on CPU with [canto-tts-nano](https://huggingface.co/typangaa/canto-tts-nano) (Apache 2.0). It is **off by default**. When opted in, the bot can send a separate self-chat voice note for the guided card's generated `AI 點睇` explanation only, after the text and poll. The guide must pass a second local privacy check; unsafe or unavailable audio is skipped without changing the written review. It does not read the forwarded message, poll choices or automatic receipts. Install the optional SDK in a Python 3.11+ virtual environment, then download the pinned upstream snapshot once (about 764 MB). Neither CI nor offline startup downloads a model.
 
 ```bash
 python -m pip install canto-tts==0.1.4
@@ -126,6 +126,8 @@ curl http://127.0.0.1:8768/health
 curl --fail http://127.0.0.1:8768/v1/synthesize \
   -H 'Content-Type: application/json' -d '{"text":"請用 18222 核實。"}' -o sample.wav
 ```
+
+Set `OPERATOR_TTS_ENABLED=1` in the bot environment as well (or in its `.env`) to send guided voice notes. The worker and bot must use the same `OPERATOR_TTS_PORT`.
 
 Export these settings in the worker shell; the worker does not read `.env`. The JS factory `createCantoTtsClient(env)` returns `null` when disabled, otherwise a `synthesize(text)` client returning a WAV `Buffer`. The service accepts only local HTTP requests and has no cloud fallback. It reads ASCII and full-width digits individually, rejects oversized text and serves one synthesis at a time (HTTP 503 when busy). Don't expose the port via a proxy. See [`.env.example`](.env.example) for the port, model directory, CPU threads, request and generation limits, and timeout settings. Use a gitignored model directory or keep weights outside the checkout.
 
@@ -139,7 +141,7 @@ Export these settings in the worker shell; the worker does not read `.env`. The 
 | `OPERATOR_TTS_MAX_BODY_BYTES` | `4096` | Maximum HTTP JSON body size. |
 | `OPERATOR_TTS_MAX_FRAMES` | `375` | Generation budget; reaching it returns HTTP 422 instead of partial audio. |
 | `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
-| `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS client timeout for the request and WAV body. |
+| `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS synthesis timeout and overall guided voice-note budget. |
 | `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |
 
 The WhatsApp transport exposes `sendVoiceNote(chatId, wav)` as a separate primitive. The bridge accepts raw `audio/wav` on authenticated loopback `POST /v1/send/voice-note?chatId=…` and verifies the destination against the paired account before encoding or uploading. It accepts at most 6 MiB and 30 seconds of audio, converts to mono Ogg/Opus using FFmpeg with libopus, and sends an actual WhatsApp voice note. Install FFmpeg in the bridge environment to use this method; it is not required for other bridge operations. No operator text is read or sent automatically by this transport.
