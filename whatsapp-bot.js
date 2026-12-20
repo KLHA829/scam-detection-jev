@@ -900,7 +900,10 @@ function attachHandlers(transport, deps) {
     const record = (id) => {
       for (const revision of inFlight.values()) {
         const { inbound } = revision;
-        if (revision.current() && inbound.chatId === id && inbound.attempt) inbound.restored = true;
+        if (!revision.current() || (inbound.chatId !== id && inbound.aliasId !== id)) continue;
+        if (inbound.attempt) inbound.restored = true;
+        // A restore can race the next write while a fresh alias lookup is pending.
+        if (inbound.aliasId) deps.userRestoredChats?.record(inbound.chatId === id ? inbound.aliasId : inbound.chatId);
       }
       deps.userRestoredChats?.record(id);
     };
