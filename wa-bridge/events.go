@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,9 +21,10 @@ const (
 // EventJournal durably records published events so a subscriber whose cursor is no
 // longer covered by the in-memory replay ring can still resume exactly.
 type EventJournal interface {
-	StartJournalEpoch(ctx context.Context, epoch string) error
+	StartJournalEpoch(ctx context.Context, epoch string) (fresh bool, err error)
+	BindJournalOwner(ctx context.Context, epoch, owner string) error
 	AppendJournalEvent(ctx context.Context, epoch string, evt BridgeEvent) error
-	JournalEventsAfter(ctx context.Context, epoch string, seq uint64) (evts []BridgeEvent, cursorKnown bool, err error)
+	JournalEventsAfter(ctx context.Context, epoch string, seq uint64, owner string) (evts []BridgeEvent, cursorKnown bool, err error)
 }
 
 // Chat events a subscriber must not miss; connection-state events are superseded by
@@ -38,29 +40,33 @@ var gapReplayableEventTypes = map[string]bool{
 type BridgeEvent struct {
 	ID   string `json:"id,omitempty"`
 	Seq  uint64 `json:"seq,omitempty"`
+	At   int64  `json:"at,omitempty"`
 	Type string `json:"type"`
 	Data any    `json:"data,omitempty"`
 }
 
 type EventHub struct {
-	mu        sync.Mutex
-	epoch     string
-	subs      map[chan BridgeEvent]*eventSubscriber
-	nextSeq   uint64
-	history   []BridgeEvent
-	lastQR    string
-	ready     *BridgeEvent
-	seenReady bool
+	mu      sync.Mutex
+	epoch   string
+	subs    map[chan BridgeEvent]*eventSubscriber
+	nextSeq uint64
+	history []BridgeEvent
+	lastQR  string
+	ready   *BridgeEvent
+	owner   string
+	// Bootstrap is safe only before the first possible delivery in a fresh store.
+	fresh         bool
+	journalFailed bool
 	// evictedThrough is the highest seq dropped from history; a cursor below it has a gap.
 	evictedThrough uint64
 	journal        EventJournal
 }
 
 type eventSubscriber struct {
-	// heldCursor is a resume cursor with a gap, held until the bridge is ready so
-	// recovered events are not handled before WhatsApp can act on them. On ready the
-	// subscriber is closed and resumes from the same cursor.
-	heldCursor string
+	// Resume from the same cursor once the verified owner is ready. Local
+	// observers (Subscribe) also see events while pairing, without replay duties.
+	held   bool
+	stream bool
 }
 
 func newHubEpoch() string {
@@ -74,6 +80,7 @@ func newHubEpoch() string {
 func NewEventHub() *EventHub {
 	return &EventHub{
 		epoch: newHubEpoch(),
+		fresh: true,
 		subs:  make(map[chan BridgeEvent]*eventSubscriber),
 	}
 }
@@ -82,35 +89,58 @@ func NewEventHub() *EventHub {
 func (h *EventHub) SetJournal(ctx context.Context, journal EventJournal) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := journal.StartJournalEpoch(ctx, h.epoch); err != nil {
+	fresh, err := journal.StartJournalEpoch(ctx, h.epoch)
+	if err != nil {
 		return fmt.Errorf("start event journal epoch: %w", err)
 	}
+	h.fresh = fresh
 	h.journal = journal
 	return nil
 }
 
-// ResetForNewSession clears in-memory replay history, rotates the event epoch,
-// and drops any subscriber waiting to replay a pre-logout cursor so no events
-// from a logged-out account can be replayed to a newly paired session.
+func (h *EventHub) CloseJournal(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.journal == nil || h.journalFailed {
+		return nil
+	}
+	return h.journal.AppendJournalEvent(ctx, h.epoch, BridgeEvent{Seq: h.nextSeq + 1, Type: journalEpochEndType})
+}
+
+// Drop every SSE subscriber on rotation. A new connection reads the new
+// store ID before it can acknowledge even the first post-logout event.
 func (h *EventHub) ResetForNewSession(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.resetSession(ctx)
+}
+
+func (h *EventHub) resetSession(ctx context.Context) error {
 	h.epoch = newHubEpoch()
 	h.nextSeq = 0
 	h.history = nil
 	h.evictedThrough = 0
 	h.lastQR = ""
 	h.ready = nil
-	h.seenReady = false
+	h.owner = ""
+	h.fresh = true
+	h.journalFailed = false
 	for ch, sub := range h.subs {
-		if sub.heldCursor != "" {
+		if sub.stream {
 			h.drop(ch)
+			// Closing a buffered channel alone still delivers its old backlog.
+			for range ch {
+			}
 		}
 	}
 	if h.journal != nil {
-		if err := h.journal.StartJournalEpoch(ctx, h.epoch); err != nil {
+		fresh, err := h.journal.StartJournalEpoch(ctx, h.epoch)
+		if err != nil {
+			h.fresh = false
+			h.journalFailed = true
 			return fmt.Errorf("start new event journal epoch: %w", err)
 		}
+		h.fresh = fresh
 	}
 	return nil
 }
@@ -135,9 +165,28 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+	defer cancel()
+	var writeErr error
+	var readyOwner string
+	if evt.Type == "ready" {
+		data, _ := evt.Data.(map[string]any)
+		readyOwner, _ = data["selfWid"].(string)
+		readyOwner = strings.TrimSpace(readyOwner)
+		if readyOwner != "" && h.owner != "" && h.owner != readyOwner {
+			writeErr = h.resetSession(ctx)
+		}
+		if readyOwner != "" && h.owner == "" {
+			h.owner = readyOwner
+			if h.journal != nil && writeErr == nil {
+				writeErr = h.journal.BindJournalOwner(ctx, h.epoch, readyOwner)
+			}
+		}
+	}
 	h.nextSeq++
 	evt.Seq = h.nextSeq
 	evt.ID = formatEventCursor(h.epoch, evt.Seq)
+	evt.At = time.Now().UnixMilli()
 
 	switch evt.Type {
 	case "qr":
@@ -147,14 +196,17 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 			}
 		}
 		h.ready = nil
-	case "authenticated", "auth_failure":
+	case "authenticated":
 		h.lastQR = ""
 	case "ready":
 		h.lastQR = ""
+		if readyOwner == "" {
+			h.ready = nil
+			break
+		}
 		copied := evt
 		h.ready = &copied
-		h.seenReady = true
-	case "disconnected":
+	case "disconnected", "auth_failure":
 		h.lastQR = ""
 		h.ready = nil
 	}
@@ -165,11 +217,24 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		if journaled.Type == "qr" {
 			journaled.Data = nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
-		_ = h.journal.AppendJournalEvent(ctx, h.epoch, journaled)
-		cancel()
+		if err := h.journal.AppendJournalEvent(ctx, h.epoch, journaled); err != nil {
+			writeErr = err
+		}
+		if writeErr != nil && !h.journalFailed {
+			h.journalFailed = true
+			log.Print("wa-bridge: journal write failed, recovery uncertain")
+			for ch, sub := range h.subs {
+				if sub.stream && !sub.held {
+					if h.ready != nil {
+						h.send(ch, replayGap("journal_write", false))
+					} else {
+						sub.held = true
+					}
+				}
+			}
+		}
 	}
-	if evt.Type != "qr" {
+	if evt.Type != "qr" && (evt.Type != "ready" || h.ready != nil) {
 		h.history = append(h.history, evt)
 		if len(h.history) > maxReplayEvents {
 			evicted := len(h.history) - maxReplayEvents
@@ -181,13 +246,19 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 	}
 
 	for ch, sub := range h.subs {
+		if sub.stream && h.ready == nil && (gapReplayableEventTypes[evt.Type] || evt.Type == "ready") {
+			sub.held = true
+		}
 		switch {
-		case sub.heldCursor == "":
+		case !sub.held:
+			if sub.stream && gapReplayableEventTypes[evt.Type] {
+				h.fresh = false
+			}
 			h.send(ch, evt)
-		case evt.Type == "ready":
+		case h.ready != nil:
 			// Reconnecting replays the held gap into a buffer sized for it.
 			h.drop(ch)
-		case !gapReplayableEventTypes[evt.Type]:
+		case !gapReplayableEventTypes[evt.Type] && evt.Type != "ready":
 			// Without its cursor so the client keeps resuming from the held position;
 			// chat events wait for the replay so they stay in order.
 			h.send(ch, BridgeEvent{Type: evt.Type, Data: evt.Data})
@@ -217,9 +288,22 @@ func (h *EventHub) drop(ch chan BridgeEvent) {
 	}
 }
 
-func (h *EventHub) cursorHasGap(cursor string) bool {
-	epoch, seq, ok := splitEventCursor(cursor)
-	return ok && (epoch != h.epoch || seq < h.evictedThrough)
+func replayGap(reason string, retry bool) BridgeEvent {
+	data := map[string]any{"reason": reason, "recovered": 0, "complete": false}
+	if retry {
+		data["retry"] = true
+	}
+	return BridgeEvent{Type: "replay_gap", Data: data}
+}
+
+// An unknown position is not permission to run every old vote and DM again.
+// Acknowledge the uncertainty at the live boundary so a subsequent reconnect
+// can resume from there, even when no further message arrives.
+func (h *EventHub) unknownPosition() []BridgeEvent {
+	gap := replayGap("unknown_cursor", false)
+	gap.ID = formatEventCursor(h.epoch, h.nextSeq)
+	gap.At = time.Now().UnixMilli()
+	return []BridgeEvent{gap}
 }
 
 func (h *EventHub) readyAndHistory() []BridgeEvent {
@@ -235,10 +319,17 @@ func (h *EventHub) readyAndHistory() []BridgeEvent {
 // then be closed after the gap notice so it retries from the same cursor.
 func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 	epoch, seq, hasCursor := splitEventCursor(cursor)
-	if !hasCursor {
-		return h.readyAndHistory(), true
+	if cursor == "" && h.fresh {
+		// Nothing in this new store could have been acted on. The epoch
+		// header is the only safe starting point for a cursorless backlog.
+		epoch, seq = h.epoch, 0
+	} else if !hasCursor || (epoch == h.epoch && seq > h.nextSeq) {
+		return h.unknownPosition(), true
 	}
-	if !h.cursorHasGap(cursor) {
+	if epoch == h.epoch && seq >= h.evictedThrough {
+		if h.journalFailed {
+			replay = append(replay, replayGap("journal_write", false))
+		}
 		for _, evt := range h.history {
 			if evt.Seq > seq {
 				replay = append(replay, evt)
@@ -251,11 +342,14 @@ func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 	if epoch != h.epoch {
 		reason = "restarted"
 	}
-	gap, recovered, ok := h.recoverGap(epoch, seq, reason)
-	replay = []BridgeEvent{gap}
-	if !ok {
-		return replay, false
+	gap, recovered, known, err := h.recoverGap(epoch, seq, reason)
+	if err != nil {
+		return []BridgeEvent{replayGap("journal_read", true)}, false
 	}
+	if !known {
+		return h.unknownPosition(), true
+	}
+	replay = []BridgeEvent{gap}
 	var current []BridgeEvent
 	for _, evt := range recovered {
 		if evtEpoch, _, _ := splitEventCursor(evt.ID); evtEpoch == h.epoch {
@@ -279,66 +373,81 @@ func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 // recoverGap reads chat events after cursor (epoch, seq) that are no longer in the
 // replay ring. complete is false unless the journal holds the cursor and every seq
 // after it, up to the oldest event still in the ring.
-func (h *EventHub) recoverGap(epoch string, seq uint64, reason string) (gap BridgeEvent, recovered []BridgeEvent, ok bool) {
-	details := map[string]any{"reason": reason, "recovered": 0, "complete": false}
-	gap = BridgeEvent{Type: "replay_gap", Data: details}
+func (h *EventHub) recoverGap(epoch string, seq uint64, reason string) (gap BridgeEvent, recovered []BridgeEvent, known bool, err error) {
+	gap = replayGap(reason, false)
 	if h.journal == nil {
-		return gap, nil, true
+		return gap, nil, epoch == h.epoch || h.fresh, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
-	evts, cursorKnown, err := h.journal.JournalEventsAfter(ctx, epoch, seq)
+	evts, cursorKnown, err := h.journal.JournalEventsAfter(ctx, epoch, seq, h.owner)
 	cancel()
-	if err != nil {
-		details["retry"] = true
-		return gap, nil, false
+	if err != nil || !cursorKnown {
+		return gap, nil, false, err
 	}
 
-	contiguous := cursorKnown
-	nextSeq := map[string]uint64{epoch: seq + 1}
+	contiguous := !h.journalFailed
+	next := seq + 1
+	sealed := false
 	for _, evt := range evts {
-		evtEpoch, _, _ := splitEventCursor(evt.ID)
+		evtEpoch, _, _ := strings.Cut(evt.ID, ":")
+		if evt.Type == journalEpochStartType {
+			if !sealed {
+				contiguous = false
+			}
+			epoch, next, sealed = evtEpoch, 1, false
+			continue
+		}
+		if evtEpoch != epoch || sealed {
+			// Missing epoch boundary: cannot establish ownership.
+			return gap, nil, false, nil
+		}
 		if evtEpoch == h.epoch && evt.Seq > h.evictedThrough {
 			break
 		}
-		want, seen := nextSeq[evtEpoch]
-		if !seen {
-			want = 1
+		if evt.Seq < next {
+			return gap, nil, false, nil
 		}
-		if evt.Seq != want {
+		if evt.Seq != next {
 			contiguous = false
 		}
-		nextSeq[evtEpoch] = evt.Seq + 1
+		next = evt.Seq + 1
+		sealed = evt.Type == journalEpochEndType
 		if gapReplayableEventTypes[evt.Type] {
 			recovered = append(recovered, evt)
 		}
 	}
-	if next, seen := nextSeq[h.epoch]; h.evictedThrough > 0 && (!seen || next <= h.evictedThrough) {
-		contiguous = false
+	if epoch != h.epoch {
+		return gap, nil, false, nil
 	}
+	details := gap.Data.(map[string]any)
 	details["recovered"] = len(recovered)
-	details["complete"] = contiguous
-	return gap, recovered, true
+	details["complete"] = contiguous && next > h.evictedThrough
+	return gap, recovered, true, nil
 }
 
 func (h *EventHub) Subscribe(buffer int) (<-chan BridgeEvent, func()) {
-	return h.SubscribeWithCursor(buffer, "")
+	return h.subscribe(buffer, "", false)
 }
 
 func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan BridgeEvent, func()) {
+	return h.subscribe(buffer, strings.TrimSpace(cursor), true)
+}
+
+func (h *EventHub) subscribe(buffer int, cursor string, stream bool) (<-chan BridgeEvent, func()) {
 	if buffer <= 0 {
 		buffer = 64
 	}
 
-	trimmedCursor := strings.TrimSpace(cursor)
-	_, _, validCursor := splitEventCursor(trimmedCursor)
 	h.mu.Lock()
-	sub := &eventSubscriber{}
+	sub := &eventSubscriber{stream: stream}
 	var replay []BridgeEvent
 	ok := true
-	if h.ready == nil && validCursor && (h.cursorHasGap(trimmedCursor) || h.seenReady) {
-		sub.heldCursor = trimmedCursor
+	if !stream {
+		replay = h.readyAndHistory()
+	} else if h.ready == nil {
+		sub.held = true
 	} else {
-		replay, ok = h.replayFrom(trimmedCursor)
+		replay, ok = h.replayFrom(cursor)
 	}
 	if ok && h.lastQR != "" {
 		replay = append(replay, BridgeEvent{
@@ -348,6 +457,9 @@ func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan Bridge
 	}
 	ch := make(chan BridgeEvent, len(replay)+buffer)
 	for _, evt := range replay {
+		if stream && gapReplayableEventTypes[evt.Type] {
+			h.fresh = false
+		}
 		ch <- evt
 	}
 	if ok {
