@@ -56,8 +56,9 @@ node --test --test-reporter tap \
 Exit code `0`. `封鎖佢` and `封鎖並封存` (earlier label) are `block`, `2` is `archive`, `3 留低` is `leave`, `逐條問我` (earlier label for 每次問我先) is `guided`.
 
 - **First-run replies.** Run `node --test --test-name-pattern='first-run setup replies' lib/wa-handlers.test.js`. Unquoted digits get a hint while setup is pending. Sending `選單` opens the menu even on an older installation. Reminders follow `SETUP_REMINDER_MS` and `SETUP_REMINDER_MAX`.
-- **Menu poll.** Run `node --test --test-name-pattern='menu poll' lib/wa-handlers.test.js`. The menu offers help, mode, block history, unblock and `點用`. It follows mode confirmation, keep/unblock and help. Test `幫人解除封鎖` with a named confirmation and `保持封鎖` first.
+- **Menu poll.** Run `node --test --test-name-pattern='menu poll' lib/wa-handlers.test.js`. The menu offers help, practice, mode, block history, unblock and `點用`. It follows mode confirmation, keep/unblock and help. Test `幫人解除封鎖` with a named confirmation and `保持封鎖` first.
 - **Hong Kong help.** Run `npm test -- lib/operator-help.test.js lib/mini-whatsapp.test.js`. Before setup, tap `開選單求助（唔改設定）`, then `求助（過咗數、畀咗驗證碼或唔肯定）`. Check the three bank cases, account recovery, 18222 advice, reporting and emergency guidance. Each page offers `返選單`. Check that review and unblock records stay open, setup remains pending and mask/model request counts stay zero. If a requested poll fails, the same advice is available by text.
+- **Practice.** In the same tests choose `防騙練習（假例子）`, try the new number, tap `再練一次` and choose the known number. Check the option for someone without an old number too. Each step is fictional and offers `返選單`. Only self-chat polls are sent on success. Mode, live reviews and undo records stay intact.
 
 - **Current setup poll only.** Run `node --test --test-name-pattern='ignores superseded setup polls' lib/wa-handlers.test.js`. The actual client vote handler ignores old polls and accepts the current poll across restarts.
 
