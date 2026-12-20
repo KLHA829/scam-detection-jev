@@ -715,8 +715,9 @@ function attachHandlers(transport, deps) {
   transport.on('message_create', async (msg) => {
     try {
       if (!msg.fromMe) return;
+      const { isCurrent } = session();
       await recordOwnMessage(msg, { ...deps, transport });
-      if (deps.operator) await handleSelfMessage(msg, { transport, ...deps });
+      if (deps.operator) await handleSelfMessage(msg, { transport, ...deps, isCurrent });
     } catch (err) {
       log.error('self chat handler failed', { error: err.message });
     }

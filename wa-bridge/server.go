@@ -157,6 +157,27 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		}
 	}))
 
+	mux.HandleFunc("POST /v1/media/hash", authed(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req imageRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		service, ok := backend.(interface {
+			hashImage(context.Context, imageRequest) (imageFingerprint, error)
+		})
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "image unavailable"})
+			return
+		}
+		img, err := service.hashImage(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "image unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, img)
+	}))
+
 	mux.HandleFunc("GET /v1/contact", authed(func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.URL.Query().Get("id"))
 		if id == "" {

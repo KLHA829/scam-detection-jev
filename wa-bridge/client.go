@@ -156,6 +156,7 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 }
 
 type WhatsmeowBridge struct {
+	images                *imageService
 	db                    *sql.DB
 	container             *sqlstore.Container
 	store                 *BridgeStore
@@ -295,6 +296,7 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		putArchiveQueue:    make(map[string][]putArchiveTransition),
 		archiveSyncPending: make(map[string]bool),
 	}
+	bridge.images = newImageService()
 	bridge.client = bridge.newWhatsmeowClient(deviceStore)
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
@@ -1569,6 +1571,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
+	var imageGen uint64
+	if b.images != nil {
+		_, imageGen, _ = b.sampleSyncState()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1666,7 +1672,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		})
 		return
 	}
-	_ = b.store.SaveMessage(ctx, StoredMessage{
+	content := marshalContent(storableContent(extracted.content))
+	saveErr := b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,
 		SenderJID: senderID,
@@ -1674,7 +1681,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		MsgType:   extracted.msgType,
 		Body:      extracted.body,
 		Timestamp: evt.Info.Timestamp,
-		Content:   marshalContent(storableContent(extracted.content)),
+		Content:   content,
 	})
 
 	payload := map[string]any{
@@ -1691,6 +1698,13 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
+	}
+	if b.images != nil && saveErr == nil && (extracted.msgType == "image" || extracted.msgType == "document" ||
+		extracted.msgType == "interactive" || extracted.msgType == "buttons" || extracted.msgType == "template") {
+		wid, lid := b.selfJIDs()
+		if b.isGenActive(imageGen) && b.images.remember(evt, content, wid, lid, imageGen, time.Now()) {
+			payload["hasImage"] = true
+		}
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})
