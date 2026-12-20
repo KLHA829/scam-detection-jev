@@ -1,11 +1,17 @@
 import io
 import json
+import os
+import sys
 import unittest
 import wave
 from http.client import HTTPConnection
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from canto_tts_serve import make_server
+from canto_tts_serve import FrameLimitReached, make_server, wav_synthesizer
 
 
 class CantoneseWorkerTest(unittest.TestCase):
@@ -16,6 +22,8 @@ class CantoneseWorkerTest(unittest.TestCase):
             self.spoken.append(text)
             if text == "fail":
                 raise RuntimeError("private error")
+            if text == "capped":
+                raise FrameLimitReached()
             output = io.BytesIO()
             with wave.open(output, "wb") as wav:
                 wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -69,3 +77,33 @@ class CantoneseWorkerTest(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertEqual(json.loads(payload), {"error": "speech synthesis failed"})
         self.assertEqual(self.request("POST", "/v1/synthesize", '{"text":"ok"}')[0], 200)
+
+    def test_frame_limit_does_not_send_audio_or_leave_worker_busy(self):
+        status, mime, payload = self.request("POST", "/v1/synthesize", '{"text":"capped"}')
+        self.assertEqual((status, mime), (422, "application/json"))
+        self.assertEqual(json.loads(payload), {"error": "audio frame limit reached"})
+        self.assertEqual(self.request("POST", "/v1/synthesize", '{"text":"ok"}')[0], 200)
+
+
+class WavSynthesizerTest(unittest.TestCase):
+    def test_rejects_wav_at_generation_budget_but_keeps_shorter_wav(self):
+        def synthesize(text, path, *, max_new_frames):
+            frames = max_new_frames if text == "capped" else max_new_frames - 1
+            with wave.open(path, "wb") as wav:
+                wav.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                wav.writeframes(b"\x00" * (frames * 3840 * 4))
+
+        sdk = SimpleNamespace(CantoTTS=lambda **_kwargs: SimpleNamespace(synthesize=synthesize))
+        with TemporaryDirectory() as directory, patch.dict(sys.modules, {"canto_tts": sdk}), patch.dict(os.environ):
+            model_dir = Path(directory)
+            (model_dir / "browser_poc_manifest.json").write_text(
+                '{"model_files":{"codec_meta":"codec.json"}}', encoding="utf-8"
+            )
+            (model_dir / "codec.json").write_text(
+                '{"codec_config":{"sample_rate":48000,"downsample_rate":3840}}', encoding="utf-8"
+            )
+            stub = wav_synthesizer(model_dir, threads=1, max_frames=2)
+            with self.assertRaises(FrameLimitReached):
+                stub("capped")
+            with wave.open(io.BytesIO(stub("complete"))) as wav:
+                self.assertEqual(wav.getnframes(), 3840)

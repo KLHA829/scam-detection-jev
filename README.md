@@ -137,7 +137,7 @@ Export these settings in the worker shell; the worker does not read `.env`. The 
 | `OPERATOR_TTS_THREADS` | `4` | ONNX CPU thread count. |
 | `OPERATOR_TTS_MAX_CHARS` | `160` | Maximum Unicode code points before number expansion. |
 | `OPERATOR_TTS_MAX_BODY_BYTES` | `4096` | Maximum HTTP JSON body size. |
-| `OPERATOR_TTS_MAX_FRAMES` | `375` | Maximum generated audio frames per request. |
+| `OPERATOR_TTS_MAX_FRAMES` | `375` | Generation budget; reaching it returns HTTP 422 instead of partial audio. |
 | `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
 | `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS client timeout for the request and WAV body. |
 | `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |

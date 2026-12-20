@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,10 @@ from threading import Lock
 
 ROOT = Path(__file__).resolve().parent
 DIGITS = str.maketrans("0123456789０１２３４５６７８９", "零一二三四五六七八九" * 2)
+
+
+class FrameLimitReached(Exception):
+    pass
 
 
 def positive_env(name, default):
@@ -26,8 +31,15 @@ def speech_text(text):
 
 
 def wav_synthesizer(model_dir, threads, max_frames):
-    if not (model_dir / "browser_poc_manifest.json").is_file():
+    manifest_path = model_dir / "browser_poc_manifest.json"
+    if not manifest_path.is_file():
         raise ValueError("local Cantonese model missing; run scripts/download_canto_tts_model.sh")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    codec_path = model_dir / manifest["model_files"]["codec_meta"]
+    codec = json.loads(codec_path.read_text(encoding="utf-8"))["codec_config"]
+    samples_per_frame = codec["downsample_rate"]
+    if type(samples_per_frame) is not int or samples_per_frame <= 0:
+        raise ValueError("invalid model codec downsample rate")
     os.environ["HF_HUB_OFFLINE"] = "1"
     from canto_tts import CantoTTS
 
@@ -37,6 +49,13 @@ def wav_synthesizer(model_dir, threads, max_frames):
         with TemporaryDirectory(prefix="canto-tts-") as scratch:
             path = Path(scratch) / "speech.wav"
             model.synthesize(text, str(path), max_new_frames=max_frames)
+            with wave.open(str(path), "rb") as wav:
+                samples = wav.getnframes()
+                if wav.getframerate() != codec["sample_rate"] or samples <= 0 or samples % samples_per_frame:
+                    raise ValueError("unexpected model WAV format")
+                # The SDK exposes no stop reason. Filling the frame budget means it never observed EOS.
+                if samples >= max_frames * samples_per_frame:
+                    raise FrameLimitReached()
             return path.read_bytes()
 
     return synthesize
@@ -110,6 +129,8 @@ def make_server(port, synthesize, *, max_chars, max_body_bytes, read_timeout):
                 return self.reply(503, {"error": "worker busy"})
             try:
                 audio = synthesize(speech_text(text))
+            except FrameLimitReached:
+                return self.reply(422, {"error": "audio frame limit reached"})
             except Exception:  # noqa: BLE001 - backend failures must not expose input or crash the worker
                 return self.reply(500, {"error": "speech synthesis failed"})
             finally:
