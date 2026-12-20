@@ -98,6 +98,8 @@ Automatic mode runs the steps and sends one receipt to your own chat when a writ
 
 The warning and automatic receipt give a safe check immediately, even if the owner never answers. The bot sends decision and recovery controls before it requests an optional reason. After local masking, the model selects a reason key, such as `family_payment`. The bot renders a complete local sentence or omits it for unrecognized, over-limit or stale answers. Free-form model text cannot supply a link, code or contact instruction. Explanation failures have no effect on the decision, cooldown or pending controls.
 
+Before the owner answers setup, the bot defaults to ask-first (warning-only; no automatic archive, block, or label). **睇檢查狀態** reports the actual last successful masked check and any stream or replay gap so silence is never presented as proof of safety. Local PII masking is fail-closed risk reduction rather than a zero-PII guarantee: synthetic evals with `jevlike-pii-mask-hn2` caught partial/unlabelled birth-year and address leaks (addressed in PR #356) and confirmed the neural head over-masks ambiguous brand names such as `我係周大福`. Real-phone warning noticeability (with a payment request on screen) and native Windows/macOS/Raspberry Pi startup remain unverified outside manual checks.
+
 ## Cursor Cloud environment notes
 
 - Node 22 and Python 3.12 are on the default image. `python3-venv` is not, so a venv needs that package first. Worker dependencies live in `.venv` (gitignored). Start the worker with `.venv/bin/python jevlike_serve.py`. `npm test` uses system `python3` and does not import torch.

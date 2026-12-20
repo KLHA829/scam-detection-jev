@@ -2,12 +2,13 @@
 
 Local-first WhatsApp Web scam-filter bot with fail-closed PII redaction, structural link heuristics, and AI-confirmed operator controls.
 
-Protects WhatsApp users—especially elderly users for whom false blocks carry extreme cost—from phishing and social-engineering scams without exposing personal data to external APIs. Every 1:1 inbound message is redacted locally via a fine-tuned RoBERTa PII AttentionHead (`POST /v1/mask`) before any text reaches an OpenAI-compatible LLM, and the pipeline **fails closed** (no LLM call, no archive, no block) if local masking fails or the checkpoint is missing. Curated URL and email-domain matches also go through mask → LLM before any action is taken.
+Protects WhatsApp users—especially elderly users for whom false blocks carry extreme cost—from phishing and social-engineering scams with **fail-closed local PII masking** before text reaches an external LLM. Every 1:1 inbound message runs through the local RoBERTa PII AttentionHead (`POST /v1/mask`) before any call to an OpenAI-compatible LLM, and the pipeline **fails closed** (no LLM call, no archive, no block) if local masking fails or the checkpoint is missing. Curated URL and email-domain matches also go through mask → LLM before any action is taken. Local masking reduces exposure but is **not** a zero-PII guarantee for arbitrary real-world messages.
 
 ### Key Highlights
 
 - **Multi-Service Local Architecture:** Chromium-free pure-Go `whatsmeow` + SQLite sidecar (`wa-bridge/`), Node.js 20+ policy/orchestration engine (`whatsapp-bot.js`), and Python 3.11+ local PII mask worker (`jevlike_serve.py`).
-- **Fail-Closed Zero-PII Guarantee:** Replaces names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action.
+- **Fail-Closed Local Masking (Not Zero-PII):** Replaces detected names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally before outbound LLM calls; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action. Because neural masking can miss unlabelled details or over-mask ambiguous names/brands (e.g. `我係周大福`), treat masking as risk reduction rather than a zero-PII guarantee.
+- **Ask-First Safe Default & Status Screen:** Before the owner answers setup, the bot stays ask-first (warning-only, no auto-archive or auto-block). Owners can tap **睇檢查狀態** (or send `狀態` / `status`) to see whether WhatsApp is connected, when a real message was last checked successfully, and whether messages may have been missed — no alert does not mean safe.
 - **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
 - **Low-RAM & ARM64 Optimized:** Multi-stage Docker image caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the Python worker defaults to exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=auto`) for Raspberry Pi 4+ / ARM64.
 
@@ -243,7 +244,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
-| `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice or ask on first run. |
+| `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
@@ -298,3 +299,11 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 ## Disclaimer
 
 Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.
+
+### Known Limits & Unverified Areas
+
+- **Local PII masking:** Tested on synthetic sets only — not zero-PII on real-world Hong Kong Cantonese chats. With the published `jevlike-pii-mask-hn2` head (`torch==2.12.1+cpu`), `main` leaked `1949` in `"Born in 1949, please call back."` and left partial fragments on a few birth-date/address examples (see PR #356 for explicit-field post-masking coverage). Ambiguous brand/person names such as `我係周大福` are over-masked as `<NAME_1>` by the neural head and cannot be separated structurally without a brand list.
+- **Status & missed messages:** Tapping **睇檢查狀態** shows the last successfully masked check and any known stream/replay gap. Absence of a warning never guarantees a message is safe.
+- **Real-phone behaviour:** Whether older Hong Kong Cantonese adults notice a self-chat warning in time while a payment request is on screen has **not** been tested with real people yet (see the usability protocol in PR #357).
+- **Native OS startup:** Automated CI covers Linux containers and offline stubs only. Native Windows, macOS, and Raspberry Pi startup must be verified manually before handing a device to an older adult (see `models/README.md` / PR #359).
+
