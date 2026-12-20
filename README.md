@@ -147,7 +147,7 @@ The worker is tested on x86-64 Linux. The bundled PyDIPS Cantonese segmenter has
 | `OPERATOR_TTS_MAX_BODY_BYTES` | `4096` | Maximum HTTP JSON body size. |
 | `OPERATOR_TTS_MAX_FRAMES` | `1500` | 20 ms acoustic frames (30 seconds); at or above the limit returns HTTP 422 before decoding instead of partial audio. |
 | `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
-| `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS client timeout for the request and WAV body. The example sets 60000 for CPU synthesis. |
+| `OPERATOR_TTS_TIMEOUT_MS` | `60000` | JS client timeout in milliseconds for the request and WAV body. |
 | `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |
 
 <details>
