@@ -69,7 +69,7 @@ Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for m
 .cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown
 ```
 
-Other features use the `node --test` / `curl` commands in their feature files.
+The cooldown drive also checks SSE cursor recovery, including stalled streams and the owner notice after reconnect. See `features/wa-transport.md` for the adapter tests. Other features use the `node --test` / `curl` commands in their feature files.
 
 `node bin/drive-<name> --list` prints the test files and exact test names a drive proves; a drive fails if any listed test is missing or failing.
 
