@@ -669,6 +669,7 @@ function attachHandlers(transport, deps) {
   transport.on('ready', () => {
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    const relinked = loggedOut && generation > 0;
     const sessionId = transport.getSessionId?.();
     if (activeSessionId !== sessionId) generation++;
     activeSessionId = sessionId;
@@ -682,6 +683,9 @@ function attachHandlers(transport, deps) {
     if (currentAccountId) {
       activeAccountId = currentAccountId;
       setAccountOnStores(accountScopedStores, currentAccountId);
+      // A cold QR screen has no owner to clear until now. Pairing erased
+      // the bridge's old poll options, so send an answerable question.
+      if (relinked) clearPendingSetupPoll();
     } else {
       clearSessionContextOnLogout();
     }
