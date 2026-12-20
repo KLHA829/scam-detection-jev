@@ -135,6 +135,8 @@ curl --fail http://127.0.0.1:8767/v1/synthesize \
 
 Export these settings in the worker shell; the worker does not read `.env`. The JS factory `createCantoTtsClient(env)` returns `null` when disabled, otherwise a `synthesize(text)` client returning a WAV `Buffer`. The service accepts only local HTTP requests and has no cloud fallback. It reads ASCII and full-width digits individually, rejects oversized text and serves one synthesis at a time (HTTP 503 when busy). Don't expose the port via a proxy. See [`.env.example`](.env.example) for the port, model directory, CPU threads, request and generation limits, and timeout settings. Use a gitignored model directory or keep weights outside the checkout.
 
+The worker is tested on x86-64 Linux. The bundled PyDIPS Cantonese segmenter has native binaries for x86-64 Linux and arm64 macOS (macOS is not verified here). It does not ship binaries for ARM Linux, including Raspberry Pi, or for Windows. The worker checks Cantonese text preparation before opening its health endpoint and exits if it cannot load the segmenter.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `OPERATOR_TTS_ENABLED` | `0` | Set to `1` to opt in to both the worker and the client. |

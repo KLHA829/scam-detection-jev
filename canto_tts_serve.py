@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,6 +71,12 @@ def wav_synthesizer(model_dir, threads, max_frames):
         to_16k_mono,
     )
     from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
+
+    try:
+        prepare_text("你好。")
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        system = f"{platform.system()} {platform.machine()}"
+        raise RuntimeError(f"JyutVoice Cantonese text preparation failed on {system}: {error}") from error
 
     torch.set_num_threads(threads)
     device = torch.device("cpu")
