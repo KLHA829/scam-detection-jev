@@ -98,7 +98,6 @@ const {
  * @property {any} [userRestoredChats]
  * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
- * @property {() => boolean} [invalidateEditedReview]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
  * @property {() => boolean} [isEdited]
@@ -204,7 +203,6 @@ async function handleWaMessage(msg, {
   userRestoredChats,
   inbound,
   bypassLlmCooldown = false,
-  invalidateEditedReview,
   editedFrom = null,
   isCurrent = () => true,
   isEdited = () => false,
@@ -222,20 +220,6 @@ async function handleWaMessage(msg, {
     log.info(`skip message (${preIgnore.reason})`, { chatId: msg.from || null });
     return { ignored: true, reason: preIgnore.reason };
   }
-
-  // An edit replay can acquire a verified alias for the first time after
-  // restart. Check both revision keys before retiring its existing poll.
-  const incomingChatId = msg.chatId || msg.from;
-  const checkAlias = userRestoredChats && isCurrent() && selfWid(transport);
-  const { alias, conflict } = checkAlias
-    ? await verifiedChatAlias(transport, incomingChatId)
-    : { alias: null, conflict: false };
-  if (!isCurrent()) return null;
-  if (alias && inbound) {
-    inbound.bindAlias(alias);
-    if (inbound.duplicate()) return { ignored: true, reason: 'replayed_alias' };
-  }
-  if (invalidateEditedReview) bypassLlmCooldown = invalidateEditedReview();
 
   let chat;
   try {
@@ -255,14 +239,20 @@ async function handleWaMessage(msg, {
   const readSender = async (senderContact) =>
     senderContact ? loadSenderContact(transport, { senderId, contact: senderContact, botContactNames }) : null;
   const sender = await readSender(contact);
+  const checkAlias = userRestoredChats && isCurrent() && selfWid(transport);
+  const { alias, conflict } = checkAlias
+    ? await verifiedChatAlias(transport, chatId)
+    : { alias: null, conflict: false };
   if (!isCurrent()) return null;
   const matchesChat = (id) => !id || id === chatId || id === alias;
-  const uncertain = conflict || (checkAlias && (incomingChatId !== chatId || (isLidId(chatId) && !alias))) ||
+  const uncertain = conflict || (checkAlias && isLidId(chatId) && !alias) ||
     (alias && ![senderId, contactId, serializedId(sender?.id)].every(matchesChat));
   if (alias && !uncertain) {
     // Discover a counterpart that was missing at restore time or in a legacy file.
     if (userRestoredChats.has?.(chatId)) userRestoredChats.record(alias);
     else if (userRestoredChats.has?.(alias)) userRestoredChats.record(chatId);
+    inbound?.bindAlias(alias);
+    if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
   }
   const restored = () => Boolean(userRestoredChats &&
     (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
@@ -585,7 +575,7 @@ function attachHandlers(transport, deps) {
   let setupInFlight = null;
   /**
    * @param {WhatsAppMessage} msg
-   * @param {{invalidateEditedReview?: () => boolean, editedFrom?: string|null}} [options]
+   * @param {{bypassLlmCooldown?: boolean, editedFrom?: string|null}} [options]
    * @returns {Promise<any>}
    */
   async function handleCurrent(msg, options) {
@@ -603,7 +593,10 @@ function attachHandlers(transport, deps) {
     if (prior?.current() && prior.key === inbound.key) return prior.pending;
     if (inbound.replay) return recoverInterrupted(inbound.key);
     if (options) {
-      options.invalidateEditedReview = () => voidEditedReview(id, Boolean(prior));
+      // Retire a stale poll before any asynchronous lookup. If this exact edit
+      // was already handled for the open card, keep that card while verifying
+      // the alternate ID. Only the verified mapping can deduplicate the event.
+      if (!inbound.reviewedEdit()) options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
       if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
     const event = session({ inbound });
