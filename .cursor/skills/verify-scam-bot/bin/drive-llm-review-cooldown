@@ -37,9 +37,18 @@ const TEST_NAMES = [
   'recovers SSE cursor and handledSelfIds after a transient startup read failure without overwriting disk',
   'advances SSE cursor after recovery when a self-chat frame was skipped during EBUSY',
   'SSE commit invariant: every accepted frame finishes its cursor commit',
+  'reconnects after three missed pings from the committed cursor and reports one possible gap',
+  'retries a missing gap receipt and accepts an event as fresh stream activity',
+  'keeps a stalled stream gap away from a different owner on reconnect',
 ];
 
-const TEST_FILES = ['lib/llm-review-cooldown.test.js', 'lib/wa-handlers.test.js', 'lib/wa-transport/whatsmeow.test.js', 'lib/wa-transport/sse-commit-invariants.test.js'];
+const TEST_FILES = [
+  'lib/llm-review-cooldown.test.js',
+  'lib/wa-handlers.test.js',
+  'lib/wa-transport/whatsmeow.test.js',
+  'lib/wa-transport/sse-commit-invariants.test.js',
+  'lib/wa-transport/identity-lifecycle-invariants.test.js',
+];
 
 if (process.argv.includes('--list')) {
   console.log(JSON.stringify({ files: TEST_FILES, tests: TEST_NAMES }, null, 2));

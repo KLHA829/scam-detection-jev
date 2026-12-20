@@ -116,6 +116,8 @@ In WhatsApp self-chat, tap **睇檢查狀態** or type **狀態** or **status**.
 
 When masking or review fails, the bot sends one notice and reports the affected interval on the next successful check. It retries failed notices while connected. These observations stay in memory for the linked session. During quiet periods the last check can be old, and a stopped bot cannot send self-chat updates.
 
+The bridge sends a heartbeat every 20 seconds. After three missed heartbeats with no events, the bot reconnects using its last committed cursor. When events or heartbeats return and WhatsApp is ready, the same owner gets one self-chat message with the times to check for missed messages. This reports a possible gap even if replay succeeded.
+
 <details>
 <summary>Local Setup (Windows / macOS / Linux)</summary>
 
@@ -264,6 +266,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
 | `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | Persisted SSE cursor and handled self-message IDs. Keep the adjacent `.inbound.json` file across restarts and relinks. It holds the last 40,000 completed revision keys (including verified phone/LID aliases) and separate bounded records of pending actions and review offers. Pending actions include local contact details for recovery. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
+| `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
 | `IMAGE_HASH_BIN` | Unset | Absolute path to the reviewed companion `hashdb-cli` executable. |

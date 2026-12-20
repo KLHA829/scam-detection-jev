@@ -942,12 +942,12 @@ function attachHandlers(transport, deps) {
     }
   });
 
-  transport.on('disconnected', (reason) => {
+  transport.on('disconnected', (reason, lastActivityAt) => {
     if (isLogoutDisconnectReason(reason)) {
       clearSessionContextOnLogout();
     } else {
       generation++;
-      screening.disconnect();
+      screening.disconnect(false, lastActivityAt);
     }
     connected = false;
     log.warn('disconnected', { reason });
