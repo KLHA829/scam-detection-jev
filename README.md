@@ -37,6 +37,20 @@ flowchart LR
 
 ---
 
+## 喺香港懷疑受騙，點做？
+
+喺自己嘅 WhatsApp 對話撳「開選單求助（唔改設定）」，再撳「求助（過咗數、畀咗驗證碼或唔肯定）」。舊問卷冇呢個選項？打「選單」。每一步都可以撳「返選單」。唔使傳個人資料、密碼、驗證碼或者相畀助手。
+
+可以印低以下幾點，入唔到 WhatsApp 都睇到。
+
+- **先停一停。** 唔好再過數、撳連結或者畀人驗證碼。緊急情況請打 **999**。
+- **過咗數、畀咗銀行驗證碼，或者有筆錢唔係你畀嘅？** 即刻打提款卡或信用卡背面嘅電話搵銀行。冇卡就開返平時用嘅銀行程式搵客戶服務。唔好打訊息入面嘅號碼。
+- **畀咗 WhatsApp 驗證碼？** 即刻打電話提親友，有人可能扮你借錢。仲用到 WhatsApp 就去「已連結裝置」，撳唔認得嗰部，再撳「登出」。喺「帳戶」開「雙重認證」。
+- **入唔到 WhatsApp？** 自己開返手機嘅 WhatsApp，撳「重新登入」，再撳「繼續」。用返自己嘅電話號碼。驗證碼只喺自己部手機嘅登入畫面輸入，唔好話畀任何人知。
+- **唔肯定？** 打「防騙易」**18222**，24 小時都可以查詢。懷疑受騙，保留訊息同過數紀錄，盡快去就近警署報案。
+
+Devin checked the self-chat guidance against these sources on 2026-12-21 (Hong Kong time). [香港警方防騙易](https://www.adcc.gov.hk/zh-hk/contact-us.html) · [金管局銀行熱線指引](https://www.hkma.gov.hk/chi/news-and-media/press-releases/2017/01/20170124-5/) · [HKMA card guidance](https://www.hkma.gov.hk/eng/smart-consumers/beware-of-fraudsters/) · [WhatsApp 帳戶復原](https://faq.whatsapp.com/1131652977717250/?locale=zh_HK) · [已連結裝置](https://faq.whatsapp.com/834124628020911/?locale=zh_HK) · [雙重認證](https://faq.whatsapp.com/1920866721452534/?locale=zh_HK)
+
 ## Optional image fingerprints / 圖片指紋（預設關閉）
 
 Use [scam-image-hashdb](https://github.com/KLHA829/scam-image-hashdb) to
