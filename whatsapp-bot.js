@@ -39,6 +39,7 @@ const { createImageShadow } = require('./lib/image-shadow');
 const {
   selfWid,
   sendActionNotice,
+  recoverGuidedActions,
   sendSetupPoll,
   sendSetupReminderIfDue,
   resendReviewPolls,
@@ -732,9 +733,15 @@ function attachHandlers(transport, deps) {
 
   /** @param {{ reviewCardsReleased?: boolean }} [options] */
   function runOperatorSetup({ reviewCardsReleased } = {}) {
-    if (setupInFlight === generation || !deps.operator) return;
+    if (!deps.operator) return;
     const { transport: client, isCurrent } = session({ operatorWork: true });
     if (!isCurrent()) return;
+    // An interrupted block needs recovery even when a setup poll is still pending.
+    if (deps.reviewQueue && deps.pacer) {
+      void recoverGuidedActions(client, deps.reviewQueue, deps.pacer, deps.env)
+        .catch((err) => log.error('guided recovery failed', { error: err.message }));
+    }
+    if (setupInFlight === generation) return;
     const started = generation;
     setupInFlight = started;
     (async () => {
