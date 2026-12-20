@@ -397,6 +397,7 @@ const PRE_READY_HOLD_MAX = 200;
  */
 function attachHandlers(transport, deps) {
   const observeImage = createImageShadow(deps.env || process.env);
+  const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
   let loggedOut = false;
@@ -472,9 +473,20 @@ function attachHandlers(transport, deps) {
   async function handleCurrent(msg, options) {
     if (loggedOut) return holdUntilReady(() => handleCurrent(msg, options));
     const id = incomingMessageId(msg);
-    const revision = {};
-    if (id) inFlight.set(id, revision);
+    const prior = id && inFlight.get(id);
+    // Only the first bridge delivery carries the one-shot image hint. Reuse
+    // its pending work, never an edit or another account's delivery.
+    if (observeImage && prior?.hasImage && !options && prior.current() &&
+        prior.msg.from === msg.from && prior.msg.author === msg.author && prior.msg.type === msg.type &&
+        prior.msg.body === msg.body && prior.msg.isForwarded === msg.isForwarded && prior.msg.fromMe === msg.fromMe) {
+      return prior.pending;
+    }
     const event = session();
+    const revision = {
+      msg, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
+    };
+    if (id) inFlight.set(id, revision);
     const isEdited = () => Boolean(id) && inFlight.get(id) !== revision;
     const isCurrent = () => event.isCurrent() && !isEdited();
     const key = msg && msg.from ? String(msg.from) : '';
@@ -485,15 +497,19 @@ function attachHandlers(transport, deps) {
     const queued = before.then(() => mine);
     arrivals.set(key, queued);
     try {
-      const result = await handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
-      if (observeImage && msg.hasImage && id && key && options?.editedFrom === undefined &&
+      revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      const result = await revision.pending;
+      if (observeImage && revision.hasImage && id && key &&
           result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
         const hashImage = event.transport.hashImage;
+        observations.set(id, revision);
         void observeImage(
           () => hashImage(id, key, 'shadow'),
-          event.isCurrent,
+          () => event.isCurrent() && observations.get(id) === revision,
           () => deps.llmCooldownStore?.get(key),
-        );
+        ).finally(() => {
+          if (observations.get(id) === revision) observations.delete(id);
+        });
       }
       return result;
     } finally {
@@ -679,6 +695,7 @@ function attachHandlers(transport, deps) {
    * @returns {Promise<unknown>}
    */
   async function handleEdit(msg, newBody, prevBody) {
+    observations.delete(incomingMessageId(msg));
     if (typeof newBody === 'string') {
       if (newBody === prevBody) return;
       if (msg) msg.body = newBody;

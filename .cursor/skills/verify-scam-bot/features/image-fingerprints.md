@@ -6,7 +6,8 @@ Both features are off unless configured. No real WhatsApp account or GitHub subm
 
 - Owner-selected copies produce only a local untrusted candidate, never a submission.
 - Image documents, direct images and supported headers have separate, short-lived eligibility from captions.
-- Shadow matching has no review or enforcement capability, honors cooldown, and invalidates on store changes.
+- Shadow matching has no review or enforcement capability. Check that a cooldown starting mid-load prevents retrieval, and a cooldown or edit during retrieval prevents reporting.
+- A replay cannot renew an existing ticket; concurrent identical deliveries preserve the first image hint. Self aliases share one ticket, not a second download.
 
 ## How to get to it (user POV)
 
