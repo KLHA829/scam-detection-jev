@@ -34,8 +34,11 @@ caption, URL, PII masking, LLM, archive or block behavior.
 
    即係先將有權處理、冇個人資料嘅圖傳去「傳訊息畀自己」，再引用嗰張圖回覆。
    唔好將指令放喺圖片說明。收到本機確認，**唔代表上傳咗或者已經判定係詐騙**。
-   If the bridge restarted, the copy was edited, the ticket was used, the
-   original media is unavailable, or processing timed out, resend the image.
+   The time limit starts at the original WhatsApp timestamp. A redelivery
+   cannot renew it. Both verified self aliases are supported, but forwarded
+   or nested text never counts as consent. If the bridge restarted, the
+   copy was edited, the ticket was used, the original media is unavailable,
+   or processing timed out, resend the image and quote that new copy.
 4. A successful explicit request creates one `*.candidate.json` in a private,
    account-partitioned subfolder. POSIX directories are created with `0700`
    and files with `0600`; use appropriate ACLs on Windows. Use a local

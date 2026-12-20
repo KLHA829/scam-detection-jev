@@ -47,13 +47,17 @@ type imageMedia interface {
 	whatsmeow.DownloadableMessage
 	GetMimetype() string
 	GetFileLength() uint64
+	GetContextInfo() *waE2E.ContextInfo
 }
 
 // Never traverse quoted messages, carousels, stickers or arbitrary nested
 // content. Only the first directly displayed image header is eligible.
 func directImage(msg *waE2E.Message) imageMedia {
 	if msg == nil || msg.GetViewOnceMessage() != nil || msg.GetViewOnceMessageV2() != nil ||
-		msg.GetViewOnceMessageV2Extension() != nil || msg.GetEphemeralMessage() != nil {
+		msg.GetViewOnceMessageV2Extension() != nil || msg.GetEphemeralMessage() != nil ||
+		msg.GetButtonsMessage().GetContextInfo().GetExpiration() != 0 ||
+		msg.GetTemplateMessage().GetContextInfo().GetExpiration() != 0 ||
+		msg.GetInteractiveMessage().GetContextInfo().GetExpiration() != 0 {
 		return nil
 	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
@@ -77,7 +81,7 @@ func directImage(msg *waE2E.Message) imageMedia {
 }
 
 func supportedMedia(img imageMedia) bool {
-	if img == nil || img.GetFileLength() == 0 || img.GetFileLength() > imageByteLimit ||
+	if img == nil || img.GetContextInfo().GetExpiration() != 0 || img.GetFileLength() == 0 || img.GetFileLength() > imageByteLimit ||
 		len(img.GetFileSHA256()) != 32 || len(img.GetFileEncSHA256()) != 32 ||
 		len(img.GetMediaKey()) != 32 || !strings.HasPrefix(img.GetDirectPath(), "/") {
 		return false
@@ -92,6 +96,7 @@ func supportedMedia(img imageMedia) bool {
 type imageTicket struct {
 	gen     uint64
 	until   time.Time
+	chat    string
 	content [32]byte
 	taken   bool
 }
@@ -117,12 +122,31 @@ func newImageService() *imageService {
 	return &imageService{collect: collect, shadow: shadow, bin: bin, recent: make(map[imageRequest]imageTicket)}
 }
 
+func liveImageEvent(evt *events.Message, now time.Time) bool {
+	return evt.SourceWebMsg == nil && evt.UnavailableRequestID == "" && !evt.IsBotInvoke &&
+		!evt.IsViewOnce && !evt.IsViewOnceV2 && !evt.IsViewOnceV2Extension && !evt.IsEphemeral && !evt.IsEdit &&
+		!evt.IsLottieSticker && !evt.Info.IsGroup && evt.Info.Edit == types.EditAttributeEmpty &&
+		evt.Info.ID != "" && evt.Info.Chat.User != "" && evt.Info.Chat.User != "0" &&
+		(evt.Info.Chat.Server == types.DefaultUserServer || evt.Info.Chat.Server == types.HiddenUserServer) &&
+		!evt.Info.Timestamp.After(now) && now.Before(evt.Info.Timestamp.Add(imageWindow))
+}
+
+// Generic text extraction also unwraps forwarded, nested and edited text.
+// Only a direct self-authored text can grant collection consent.
+func directSelfText(evt *events.Message, wid, lid string, now time.Time) bool {
+	chat := canonicalJID(evt.Info.Chat)
+	if wid == "" || !evt.Info.IsFromMe || (chat != wid && chat != lid) || !liveImageEvent(evt, now) {
+		return false
+	}
+	ext := evt.Message.GetExtendedTextMessage()
+	ci := ext.GetContextInfo()
+	_, forwarded := extractContextMeta(ci)
+	return (ext != nil || evt.Message.GetConversation() != "") && !forwarded &&
+		ci.GetExpiration() == 0 && ci.GetForwardedNewsletterMessageInfo() == nil && ci.GetForwardedAiBotMessageInfo() == nil
+}
+
 func (s *imageService) remember(evt *events.Message, content []byte, wid, lid string, gen uint64, now time.Time) bool {
-	if wid == "" || len(content) == 0 || evt.SourceWebMsg != nil || evt.UnavailableRequestID != "" ||
-		evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension || evt.IsEphemeral || evt.IsEdit ||
-		evt.IsLottieSticker || evt.Info.IsGroup || evt.Info.ID == "" || evt.Info.Chat.User == "" || evt.Info.Chat.User == "0" ||
-		(evt.Info.Chat.Server != types.DefaultUserServer && evt.Info.Chat.Server != types.HiddenUserServer) ||
-		!supportedMedia(directImage(evt.Message)) {
+	if wid == "" || len(content) == 0 || !liveImageEvent(evt, now) || !supportedMedia(directImage(evt.Message)) {
 		return false
 	}
 	chat := canonicalJID(evt.Info.Chat)
@@ -131,22 +155,53 @@ func (s *imageService) remember(evt *events.Message, content []byte, wid, lid st
 	switch {
 	case s.collect && evt.Info.IsFromMe && self:
 		req.Purpose = "collect"
+		req.ChatID = wid
 	case s.shadow && !evt.Info.IsFromMe && !self:
 	default:
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	count := 0
 	for k, t := range s.recent {
-		if t.gen != gen || !t.until.After(now) {
+		if !t.until.After(now) {
+			delete(s.recent, k)
+		} else if k.Purpose == req.Purpose {
+			count++
+		}
+	}
+	if _, ok := s.recent[req]; ok || count >= 256 {
+		return false
+	}
+	s.recent[req] = imageTicket{gen: gen, until: evt.Info.Timestamp.Add(imageWindow), chat: chat, content: sha256.Sum256(content)}
+	return req.Purpose == "shadow"
+}
+
+func (s *imageService) invalidate(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k := range s.recent {
+		if k.MessageID == id {
 			delete(s.recent, k)
 		}
 	}
-	if _, ok := s.recent[req]; ok || len(s.recent) >= 256 {
-		return false
+}
+
+func (s *imageService) current(req imageRequest, t imageTicket, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.Before(t.until) && s.recent[req] == t
+}
+
+func (b *WhatsmeowBridge) resolveImageRequest(req imageRequest) (imageRequest, bool) {
+	if req.Purpose == "collect" {
+		wid, lid := b.selfJIDs()
+		if wid == "" || req.ChatID == "" || (req.ChatID != wid && req.ChatID != lid) {
+			return imageRequest{}, false
+		}
+		req.ChatID = wid
 	}
-	s.recent[req] = imageTicket{gen: gen, until: now.Add(imageWindow), content: sha256.Sum256(content)}
-	return req.Purpose == "shadow"
+	return req, true
 }
 
 func (s *imageService) take(req imageRequest, now time.Time) (imageTicket, bool) {
@@ -170,6 +225,10 @@ func (b *WhatsmeowBridge) hashImage(ctx context.Context, req imageRequest) (imag
 		return empty, errImageUnavailable
 	}
 	defer s.busy.Unlock()
+	req, ok := b.resolveImageRequest(req)
+	if !ok {
+		return empty, errImageUnavailable
+	}
 	t, ok := s.take(req, time.Now())
 	if !ok || !b.isGenActive(t.gen) {
 		return empty, errImageUnavailable
@@ -180,8 +239,9 @@ func (b *WhatsmeowBridge) hashImage(ctx context.Context, req imageRequest) (imag
 	}
 	load := func() ([]byte, bool) {
 		stored, found, err := b.store.GetMessage(ctx, req.MessageID)
-		return stored.Content, err == nil && found && !stored.Edited && stored.ChatJID == req.ChatID &&
-			stored.FromMe == (req.Purpose == "collect") && sha256.Sum256(stored.Content) == t.content
+		return stored.Content, err == nil && found && !stored.Edited && stored.ChatJID == t.chat &&
+			stored.FromMe == (req.Purpose == "collect") && sha256.Sum256(stored.Content) == t.content &&
+			s.current(req, t, time.Now())
 	}
 	raw, ok := load()
 	msg := new(waE2E.Message)

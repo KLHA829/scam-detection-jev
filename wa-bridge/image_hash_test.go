@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -42,7 +43,7 @@ func TestImageEligibility(t *testing.T) {
 	msg := &waE2E.Message{ImageMessage: img}
 	owner := types.NewJID("77", types.DefaultUserServer)
 	other := types.NewJID("88", types.DefaultUserServer)
-	event := &events.Message{Message: msg, Info: types.MessageInfo{ID: "m1", MessageSource: types.MessageSource{Chat: other, Sender: other}}}
+	event := &events.Message{Message: msg, Info: types.MessageInfo{ID: "m1", Timestamp: now, MessageSource: types.MessageSource{Chat: other, Sender: other}}}
 	remember := func(e *events.Message) bool {
 		return service.remember(e, []byte("cached"), canonicalJID(owner), "99@lid", 1, now)
 	}
@@ -52,6 +53,9 @@ func TestImageEligibility(t *testing.T) {
 		func(e *events.Message) { e.IsEphemeral = true },
 		func(e *events.Message) { e.IsLottieSticker = true },
 		func(e *events.Message) { e.IsEdit = true },
+		func(e *events.Message) { e.Info.Edit = types.EditAttributeMessageEdit },
+		func(e *events.Message) { e.Info.Timestamp = now.Add(-imageWindow) },
+		func(e *events.Message) { e.Info.Timestamp = now.Add(time.Minute) },
 		func(e *events.Message) { e.Info.IsGroup = true },
 		func(e *events.Message) { e.Info.IsFromMe = true },
 		func(e *events.Message) { e.Info.Chat = owner },
@@ -84,6 +88,11 @@ func TestImageEligibility(t *testing.T) {
 	if _, ok := service.take(req, now); ok {
 		t.Fatal("second read")
 	}
+	for _, delay := range []time.Duration{2 * time.Minute, 13 * time.Minute} {
+		if service.remember(event, []byte("cached"), canonicalJID(owner), "99@lid", 2, now.Add(delay)) {
+			t.Fatal("redelivery granted a fresh ticket")
+		}
+	}
 	event.Info.IsFromMe = true
 	event.Info.Chat = owner
 	if remember(event) {
@@ -95,6 +104,96 @@ func TestImageEligibility(t *testing.T) {
 	}
 	if _, ok := service.take(self, now.Add(imageWindow)); ok {
 		t.Fatal("expired ticket")
+	}
+}
+
+func TestImageCollectionRequiresDirectLiveSelfText(t *testing.T) {
+	b, _ := newForwardTestBridge(t)
+	me := types.NewJID("77", types.DefaultUserServer)
+	b.client.Store.ID = &me
+	b.images = &imageService{collect: true, recent: make(map[imageRequest]imageTicket)}
+	ch, cancel := b.hub.SubscribeWithCursor(10, "")
+	defer cancel()
+	text := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text: proto.String("收錄詐騙圖"), ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("image")},
+	}}
+	for i, evt := range []*events.Message{
+		{Message: &waE2E.Message{BotForwardedMessage: &waE2E.FutureProofMessage{Message: text}}},
+		{Message: &waE2E.Message{RequestPaymentMessage: &waE2E.RequestPaymentMessage{NoteMessage: text}}},
+		{Message: text, UnavailableRequestID: "backfill"},
+		{Message: text, IsEphemeral: true},
+		{Message: text, IsEdit: true},
+		{Message: text},
+	} {
+		evt.Info = types.MessageInfo{ID: fmt.Sprint(i), Timestamp: time.Now(),
+			MessageSource: types.MessageSource{Chat: me, Sender: me, IsFromMe: true}}
+		b.handleIncomingMessage(evt)
+		data, _ := json.Marshal(<-ch)
+		if i == 0 && !bytes.Contains(data, []byte(`"isForwarded":true`)) {
+			t.Fatal("forwarding marker lost on the way to self-chat")
+		}
+		if bytes.Contains(data, []byte(`"canCollectImage":true`)) != (i == 5) {
+			t.Fatalf("incorrect consent metadata for event %d", i)
+		}
+	}
+}
+
+func TestImageTicketsIsolatePurposesAndResolveOnlyVerifiedSelfAliases(t *testing.T) {
+	b, _ := newForwardTestBridge(t)
+	me, hidden := types.NewJID("77", types.DefaultUserServer), types.NewJID("99", types.HiddenUserServer)
+	b.client.Store.ID, b.client.Store.LID = &me, hidden
+	wid, lid := b.selfJIDs()
+	s := &imageService{collect: true, shadow: true, recent: make(map[imageRequest]imageTicket)}
+	now := time.Now()
+	evt := &events.Message{Message: &waE2E.Message{ImageMessage: testImage([]byte("data"))}}
+	evt.Info.Chat, evt.Info.Timestamp = types.NewJID("88", types.DefaultUserServer), now
+	for i := range 256 {
+		evt.Info.ID = fmt.Sprint(i)
+		if !s.remember(evt, []byte("image"), wid, lid, 1, now) {
+			t.Fatal("missing shadow ticket")
+		}
+	}
+	evt.Info.IsFromMe = true
+	for _, pair := range []struct{ sent, replied types.JID }{{me, hidden}, {hidden, me}} {
+		evt.Info.Chat, evt.Info.ID = pair.sent, pair.sent.User
+		s.remember(evt, []byte("image"), wid, lid, 1, now)
+		req := imageRequest{evt.Info.ID, "88@c.us", "collect"}
+		if _, ok := b.resolveImageRequest(req); ok {
+			t.Fatal("other account eligible")
+		}
+		req.ChatID = canonicalJID(pair.replied)
+		key, ok := b.resolveImageRequest(req)
+		ticket, taken := s.take(key, now)
+		if !ok || !taken || ticket.chat != canonicalJID(pair.sent) || !s.current(key, ticket, now) {
+			t.Fatal("valid self alias rejected or original chat binding lost")
+		}
+	}
+}
+
+func TestImageTicketInvalidatedEvenIfEditStorageFails(t *testing.T) {
+	b, _ := newForwardTestBridge(t)
+	me := types.NewJID("77", types.DefaultUserServer)
+	b.client.Store.ID = &me
+	b.images = &imageService{shadow: true, recent: make(map[imageRequest]imageTicket)}
+	msg := &waE2E.Message{ImageMessage: testImage([]byte("data"))}
+	receive(b, "original", msg)
+	req := imageRequest{"original", "85261114444@c.us", "shadow"}
+	ticket, ok := b.images.take(req, time.Now())
+	if !ok {
+		t.Fatal("missing first image ticket")
+	}
+	if _, err := b.db.Exec(`CREATE TRIGGER fail_edit BEFORE UPDATE ON bridge_messages
+		WHEN NEW.edited = 1 BEGIN SELECT RAISE(FAIL, 'test write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	receive(b, "edit", editOf("original", &waE2E.Message{Conversation: proto.String("new")}))
+	stored, found, err := b.store.GetMessage(t.Context(), "original")
+	if err != nil || !found || stored.Edited || b.images.current(req, ticket, time.Now()) {
+		t.Fatal("edit did not invalidate the in-flight ticket independently of SQLite")
+	}
+	receive(b, "original", msg)
+	if _, ok := b.images.take(req, time.Now()); ok {
+		t.Fatal("stored duplicate reissued a ticket")
 	}
 }
 
@@ -124,6 +223,12 @@ func TestDirectHeadersAndImageDocuments(t *testing.T) {
 	if directImage(&waE2E.Message{ImageMessage: img}) != nil {
 		t.Fatal("inline view-once admitted")
 	}
+	img.ViewOnce = nil
+	img.ContextInfo = &waE2E.ContextInfo{Expiration: proto.Uint32(600)}
+	if supportedMedia(img) {
+		t.Fatal("disappearing image admitted")
+	}
+	img.ContextInfo = nil
 	img.FileLength = proto.Uint64(imageByteLimit + 1)
 	if supportedMedia(img) {
 		t.Fatal("oversize")
@@ -247,5 +352,10 @@ func TestImageHashRouteAndReplayPrivacy(t *testing.T) {
 	bridge.mu.Unlock()
 	if _, err := bridge.hashImage(t.Context(), imageRequest{"msg", "85261114444@c.us", "shadow"}); err == nil {
 		t.Fatal("old session")
+	}
+	bridge.images = &imageService{shadow: true, recent: make(map[imageRequest]imageTicket)}
+	receive(bridge, "msg", &waE2E.Message{ImageMessage: img})
+	if len(bridge.images.recent) != 0 {
+		t.Fatal("a redelivery after reconnect must not renew an old ticket")
 	}
 }

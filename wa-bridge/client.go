@@ -1387,31 +1387,31 @@ type extractedMessage struct {
 // unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
 // message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	content, _ := unwrapE2EEnvelopes(msg)
+	content, _, _ := unwrapE2EEnvelopes(msg)
 	return content
 }
 
-// unwrapE2EEnvelopes returns the content inside every envelope and whether one
-// of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
+// unwrapE2EEnvelopes preserves view-once and forwarded markers across layers.
+// UnwrapRaw makes one pass in a fixed order over the
 // envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
 // finds nothing is any other FutureProofMessage envelope (album children,
 // spoilers, polls V4, …) stripped by type, so every envelope UnwrapRaw exposes,
 // view-once included, still goes through UnwrapRaw.
-func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
-	viewOnce := false
+func unwrapE2EEnvelopes(msg *waE2E.Message) (content *waE2E.Message, viewOnce, forwarded bool) {
 	for msg != nil {
+		forwarded = forwarded || msg.GetBotForwardedMessage() != nil
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
 		inner := evt.Message
 		if inner == msg {
 			inner = futureProofContent(msg)
 			if inner == nil {
-				return msg, viewOnce
+				return msg, viewOnce, forwarded
 			}
 		}
 		msg = inner
 	}
-	return nil, viewOnce
+	return nil, viewOnce, forwarded
 }
 
 var futureProofMessageName = (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
@@ -1493,11 +1493,12 @@ func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded boo
 }
 
 func extractMessageContent(raw *waE2E.Message) extractedMessage {
-	msg, viewOnce := unwrapE2EEnvelopes(raw)
+	msg, viewOnce, forwarded := unwrapE2EEnvelopes(raw)
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
 	out := extractContent(msg)
+	out.isForwarded = out.isForwarded || forwarded
 	switch {
 	case out.isEdit:
 	case viewOnce:
@@ -1579,11 +1580,17 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
+		b.images.invalidate(string(evt.Info.ID))
+	}
 	if extracted.isPollVote {
 		b.handlePollVote(ctx, evt)
 		return
 	}
 	if extracted.msgType == "protocol" {
+		if pm := evt.Message.GetProtocolMessage(); b.images != nil && pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			b.images.invalidate(pm.GetKey().GetID())
+		}
 		return
 	}
 
@@ -1602,6 +1609,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		targetID := extracted.editedTargetID
 		if targetID == "" {
 			targetID = string(evt.Info.ID)
+		}
+		if b.images != nil {
+			b.images.invalidate(targetID)
 		}
 		var prevBody any
 		var prevContent []byte
@@ -1647,7 +1657,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	// Once an edit has arrived (in either order), a redelivered original never overwrites or republishes it,
 	// even when the edit restored the original text. Only an unedited cached copy (e.g. a body an older
 	// bridge could not read) is replaced.
-	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Edited {
+	prev, found, lookupErr := b.store.GetMessage(ctx, msgID)
+	if lookupErr == nil && found && prev.Edited {
 		content := prev.Content
 		if len(prev.Content) == 0 {
 			// A legacy row cached only its text. Keep this original's payload so it stays forwardable,
@@ -1699,11 +1710,18 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
 	}
-	if b.images != nil && saveErr == nil && (extracted.msgType == "image" || extracted.msgType == "document" ||
-		extracted.msgType == "interactive" || extracted.msgType == "buttons" || extracted.msgType == "template") {
+	if b.images != nil && lookupErr == nil && !found && saveErr == nil && b.isGenActive(imageGen) {
 		wid, lid := b.selfJIDs()
-		if b.isGenActive(imageGen) && b.images.remember(evt, content, wid, lid, imageGen, time.Now()) {
-			payload["hasImage"] = true
+		now := time.Now()
+		switch extracted.msgType {
+		case "chat":
+			if b.images.collect && directSelfText(evt, wid, lid, now) {
+				payload["canCollectImage"] = true
+			}
+		case "image", "document", "interactive", "buttons", "template":
+			if b.images.remember(evt, content, wid, lid, imageGen, now) {
+				payload["hasImage"] = true
+			}
 		}
 	}
 	if evt.Info.IsFromMe {
