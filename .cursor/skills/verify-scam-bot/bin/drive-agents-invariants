@@ -74,6 +74,7 @@ const TEST_NAMES = [
   'invariant: applyBlockPolicy never upgrades a saved contact recommendation to block',
   'invariant: applyBlockPolicy keeps archive without a malicious_host match',
   'invariant: ignore decision never promotes to block via applyBlockPolicy',
+  'warns the owner about a confident first-contact risk without a poll, write or cooldown',
   'invariant: mask failure alone never archives in the live decision path',
   'invariant: LLM scam archives unsaved contact and never calls blockContact',
   'invariant: saved contact LLM scam is deferred without archiving or blocking',

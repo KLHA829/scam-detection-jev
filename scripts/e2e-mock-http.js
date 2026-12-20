@@ -340,6 +340,7 @@ async function executeScenario({
   const actual = {
     ignored: Boolean(result && result.ignored),
     action: result && result.decision ? result.decision.action : null,
+    warnFirstContact: Boolean(result?.decision?.warnFirstContact),
     archiveReason:
       result && result.decision ? result.decision.archiveReason : null,
     blockReason:
@@ -543,6 +544,7 @@ async function main() {
         expected: {
           ignored: false,
           action: 'ignore',
+          warnFirstContact: true,
           archiveReason: null,
           archived: false,
           blocked: false,

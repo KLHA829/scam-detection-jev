@@ -333,6 +333,7 @@ async function handleWaMessage(msg, {
   ).finally(releaseTurn);
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
     await sendActionNotice(transport, result, {
+      isCurrent,
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,

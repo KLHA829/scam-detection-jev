@@ -23,7 +23,8 @@ flowchart LR
     Mask -->|"Mask Error / Missing Head"| FailClosed["Fail Closed (No Action)"]
     Mask -->|"Typed Placeholders (<PHONE_1>, <NAME_1>)"| LLM["OpenAI-Compatible LLM (Context Review)"]
     LLM -->|"Scam Confirmed + Unsaved + Malicious Host"| Block["Auto-Block + Mute + Receipt"]
-    LLM -->|"Scam Confirmed (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
+    LLM -->|"First-contact archive held despite confident verdict"| Warn["Local safety advice in self-chat"]
+    LLM -->|"Archive eligible (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
     LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Self-Chat Review Card (Poll)"]
 ```
 
