@@ -59,7 +59,7 @@ Read `features/README.md`, then the feature file.
 .cursor/skills/verify-scam-bot/bin/drive-mask-before-llm
 ```
 
-Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive and mask fail-closed behavior. See `features/mask-before-llm.md`.
+Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive, mask fail-closed behavior and owner-visible screening status through setup, outage and recovery. See `features/mask-before-llm.md`.
 
 **Offline invariant drives (no stub required):**
 

@@ -29,6 +29,7 @@ const { deliverInboundRecovery } = require('./lib/inbound-recovery');
 const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
+const { createScreeningStatus } = require('./lib/screening-status');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
@@ -93,6 +94,7 @@ const {
  * @property {import('./lib/operator-handlers').ActionPacer} pacer
  * @property {any} [recentContext]
  * @property {ReturnType<typeof createOperatorState>} operator
+ * @property {ReturnType<typeof createScreeningStatus>} [screening]
  * @property {BotReviewQueue} reviewQueue
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
@@ -190,6 +192,7 @@ async function loadMessageContact(msg) {
  */
 async function handleWaMessage(msg, {
   transport,
+  screening,
   pacer,
   recentContext,
   maskClient,
@@ -268,6 +271,7 @@ async function handleWaMessage(msg, {
 
   // Contact lookups finish in any order; the chat still sees messages in arrival order.
   await waitTurn();
+  const finishCheck = screening?.beginCheck();
   const result = await processIncomingMessage(
     {
       fromMe: Boolean(msg.fromMe),
@@ -370,6 +374,7 @@ async function handleWaMessage(msg, {
     },
   ).finally(releaseTurn);
   if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
+  if (isCurrent()) finishCheck?.(result);
   // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
   if (inbound?.attempt?.attempting) return result;
   if (inbound && !inbound.writable && !inbound.attempt && ['archive', 'block'].includes(result?.decision?.action)) {
@@ -446,6 +451,8 @@ const PRE_READY_HOLD_MAX = 200;
  * @returns {void}
  */
 function attachHandlers(transport, deps) {
+  const screening = createScreeningStatus(transport, deps);
+  deps = { ...deps, screening };
   const observeImage = createImageShadow(deps.env || process.env);
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
   const recovering = new Set();
@@ -616,6 +623,7 @@ function attachHandlers(transport, deps) {
         await deps.pacer.exclusive(() => status.transport.sendText(accountId,
           '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
       }
+      if (isCurrent()) await screening.flush();
       if (observeImage && revision.hasImage && id && key &&
           result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
         const hashImage = event.transport.hashImage;
@@ -714,6 +722,7 @@ function attachHandlers(transport, deps) {
   }
 
   function clearSessionContextOnLogout() {
+    screening.disconnect(true);
     generation++;
     loggedOut = true;
     for (const held of heldBeforeReady.splice(0)) held.done();
@@ -745,7 +754,7 @@ function attachHandlers(transport, deps) {
     const started = generation;
     setupInFlight = started;
     (async () => {
-      if (deps.operator.needsSetup()) await sendSetupPoll(client, deps.operator);
+      if (deps.operator.needsSetup()) await sendSetupPoll(client, deps.operator, { screening });
       else await sendSetupReminderIfDue(client, deps.operator);
       if (!isCurrent()) return;
       const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
@@ -783,6 +792,7 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('auth_failure', (m) => {
+    screening.disconnect();
     log.error('auth failure', m);
   });
 
@@ -808,6 +818,7 @@ function attachHandlers(transport, deps) {
     const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
     connected = Boolean(currentAccountId);
+    screening.ready(currentAccountId);
     runOperatorSetup({ reviewCardsReleased });
     void recoverInterrupted();
     const held = heldBeforeReady.splice(0);
@@ -936,6 +947,7 @@ function attachHandlers(transport, deps) {
       clearSessionContextOnLogout();
     } else {
       generation++;
+      screening.disconnect();
     }
     connected = false;
     log.warn('disconnected', { reason });
