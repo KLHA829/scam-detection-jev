@@ -86,7 +86,7 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
    unknown saved status (unresolved `@lid`, failed contact sync),
    user-restored chats (`USER_RESTORED_CHATS_PATH`), and guided mode all
-   defer to the self-chat review card (封鎖佢 / 收埋先，唔封鎖 / 冇問題，唔使理). The
+   defer to the self-chat review card (唔處理 / 收埋對話（唔封鎖） / 封鎖同收埋對話). The
    restored-chat deferral covers ordinary verdicts only: for an unsaved
    sender, a current-message curated malicious-host match clears it after
    AI confirmation, while guided mode still asks first.
@@ -115,6 +115,24 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
 `blocks.jsonl`, `bot-contact-names.json`, `user-restored-chats.json`,
 `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`,
 `.env`. Relative paths resolve from the bot's working directory.
+
+## Optional local image boundary
+
+The [image collection and shadow paths](IMAGE_HASHES.md) are disabled separately
+by default. After eligibility checks `wa-bridge` keeps a short-lived in-memory
+ticket bound to the current connection, message, purpose and cached content.
+The only extra SSE field is a boolean `hasImage` for shadow-eligible messages.
+The authenticated loopback `POST /v1/media/hash` accepts identifiers, not media
+URLs. It downloads through `whatsmeow` into a bounded memory file, verifies
+file length, type and SHA-256, then pipes bytes to `hashdb-cli hash -` without
+exposing the bridge environment. No new image data enters the event journal.
+
+Only the explicit self-chat workflow writes a private candidate. Incoming
+shadow evaluation runs separately after the ordinary message decision. The
+CLI verifies a local signed store before exporting SIHDB001 rows to Node.
+The observer cannot add prompts, change decisions, issue WhatsApp writes
+or submit reports. The CLI's manual GitHub report and sync commands are
+outside the running bot.
 
 ## Offline test harness
 
