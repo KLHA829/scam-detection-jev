@@ -35,6 +35,15 @@ flowchart LR
 
 ---
 
+## Optional image fingerprints / 圖片指紋（預設關閉）
+
+Use [scam-image-hashdb](https://github.com/KLHA829/scam-image-hashdb) to
+collect individual image fingerprints **locally, from an empty database**.
+See the [setup, reporting and privacy guide](IMAGE_HASHES.md) before enabling.
+The bot does not submit reports, send image evidence to an LLM or use image
+matches to trigger an action. Signed snapshot matching is separately opt-in,
+shadow only. The existing caption review and host-only auto-block policy remain unchanged.
+
 ## Evaluation, Benchmarks & CI Rigor
 
 All core tests, static gates, and false-positive checks run **100% offline** against local mocks (no live WhatsApp session, external LLM, or encoder download required in CI).
@@ -219,6 +228,12 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
+| `IMAGE_HASH_BIN` | Unset | Absolute path to the reviewed companion `hashdb-cli` executable. |
+| `IMAGE_HASH_COLLECT` | Off | Only `1` permits private collection by explicitly replying to a self-chat image. |
+| `IMAGE_HASH_INBOX` | Unset | Absolute path to the local private candidate directory, required for collection. |
+| `IMAGE_HASH_MODE` | Off | Only `shadow` permits opt-in inbound downloads and local match metrics. |
+| `IMAGE_HASH_PUBKEY` | Unset | Absolute path to the independently pinned minisign public key file. |
+| `IMAGE_HASH_STORE` | Unset | Absolute path to a separately synchronized signed snapshot store. |
 
 #### PII mask checkpoint download helper settings (`scripts/download_pii_mask_ckpt.sh`)
 
