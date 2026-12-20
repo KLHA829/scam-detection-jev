@@ -49,7 +49,7 @@ flowchart LR
 - **入唔到 WhatsApp？** 自己開返手機嘅 WhatsApp，撳「重新登入」，再撳「繼續」。用返自己嘅電話號碼。驗證碼只喺自己部手機嘅登入畫面輸入，唔好話畀任何人知。
 - **唔肯定？** 打「防騙易」**18222**，24 小時都可以查詢。懷疑受騙，保留訊息同過數紀錄，盡快去就近警署報案。
 
-Devin checked the self-chat guidance against these sources on 2026-12-21 (Hong Kong time). [香港警方防騙易](https://www.adcc.gov.hk/zh-hk/contact-us.html) · [金管局銀行熱線指引](https://www.hkma.gov.hk/chi/news-and-media/press-releases/2017/01/20170124-5/) · [HKMA card guidance](https://www.hkma.gov.hk/eng/smart-consumers/beware-of-fraudsters/) · [WhatsApp 帳戶復原](https://faq.whatsapp.com/1131652977717250/?locale=zh_HK) · [已連結裝置](https://faq.whatsapp.com/834124628020911/?locale=zh_HK) · [雙重認證](https://faq.whatsapp.com/1920866721452534/?locale=zh_HK)
+參考資料（2026 年 12 月 21 日核對） [香港警方防騙易](https://www.adcc.gov.hk/zh-hk/contact-us.html) · [金管局銀行熱線指引](https://www.hkma.gov.hk/chi/news-and-media/press-releases/2017/01/20170124-5/) · [HKMA card guidance](https://www.hkma.gov.hk/eng/smart-consumers/beware-of-fraudsters/) · [WhatsApp 帳戶復原](https://faq.whatsapp.com/1131652977717250/?locale=zh_HK) · [已連結裝置](https://faq.whatsapp.com/834124628020911/?locale=zh_HK) · [雙重認證](https://faq.whatsapp.com/1920866721452534/?locale=zh_HK)
 
 ## Optional image fingerprints / 圖片指紋（預設關閉）
 
