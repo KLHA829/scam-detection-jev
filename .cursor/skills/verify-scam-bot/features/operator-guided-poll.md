@@ -16,7 +16,7 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 - `rename-pacing` rechecks the live contact after the wait before rename; newly saved contacts still block but keep their names and saved-contact unblock metadata. `guided block preserves a contact saved during rename pacing` in `lib/guided-block-name.test.js` runs in `bin/drive-agents-invariants` (already in TEST_FILES).
 - `self-chat-only` accepts operator commands and quoted poll replies only in the operator's own phone/LID chat, never another chat just because the sender is me. `handles operator text commands only in self chat` and `checks self-chat identity:` in `lib/wa-handlers.test.js` cover cross-chat unblock rejection, own-LID mapping, unrelated/empty mappings, and lookup failure; both run in `bin/drive-agents-invariants`.
 - `setup-poll` asks `見到可疑訊息，你想我點做？` with 幫我自動處理（建議） and 每次問我先 (the earlier labels 自動封鎖同封存 / 逐條問我 are still accepted on old polls). Until that poll is answered, only unsaved contacts can be auto-archived, and nobody is auto-blocked. `OPERATOR_MODE=auto` or `OPERATOR_MODE=guided` skips the question. Sending `設定` in the operator's own chat asks again.
-- `review-poll` asks `呢個人點處理？` with 唔處理, 收埋對話（唔封鎖）, and 封鎖同收埋對話. Numeric replies follow the order of the quoted poll or fallback, including older messages.
+- Review polls and fallbacks identify the chat and offer 唔處理, 收埋對話（唔封鎖）, and 封鎖同收埋對話. Numeric replies follow the order of the quoted poll or fallback, including older messages. With no name or phone, send only safety advice and leave the chat open.
 - `review-poll-save` does not register a poll when its queue write fails. If delivery is retried after storage recovers, the new poll is saved and recognised after restart. `retries guided delivery after a failed queue save and keeps the retry after restart` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `unblock-poll-save` keeps an already-sent unblock poll in memory if its registration fails, so a vote still works in the same process once storage recovers. `accepts an unblock poll vote after a failed registration save and storage recovery` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `current-setup-poll` accepts mode changes only from the most recently sent setup poll, including after a choice or restart. Superseded setup polls are void.
@@ -33,7 +33,7 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 ## How to get to it (user POV)
 
 - On the first ready session the bot posts the setup poll to your own chat. Pick 每次問我先, or set `OPERATOR_MODE=guided` before `npm start`.
-- When a suspicious 1:1 DM arrives, your own chat receives a warning beginning with `先停一停`, how to check using an old saved number, `邊個`, one `點解`, then the poll `呢個人點處理？`. A later `AI 點睇` message can give one reason within `REVIEW_GUIDE_MAX_CHARS` (default 80).
+- When a suspicious 1:1 DM arrives, your own chat receives a warning beginning with `先停一停`, how to check using an old saved number, `邊個`, one `點解`, then a named poll recommending `唔處理` when unsure. A later `AI 點睇` message can give one reason within `REVIEW_GUIDE_MAX_CHARS` (default 80).
 - Pick one option, or reply `1` / `2` / `3` while quoting the poll. The first answer is the one that runs.
 - Smoke path: `node --test` on `lib/operator-review.test.js`. The tests call `deliverGuidedReview`, `parseReviewChoice`, and `processIncomingMessage` with `operatorMode: 'guided'`. They do not open WhatsApp.
 

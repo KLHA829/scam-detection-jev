@@ -408,7 +408,7 @@ async function handleWaMessage(msg, {
       exclusive: (fn) => pacer.exclusive(fn),
       sendText: async (text) => {
         const sent = await transport.sendText(wid, text);
-        if (text === POLL_FALLBACK) inbound?.noteReview(messageIdOf(sent));
+        if (text.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
         return sent;
       },
       sendPoll: async (name, options) => {
@@ -417,6 +417,7 @@ async function handleWaMessage(msg, {
         return sent;
       },
     });
+    if (inbound && delivered?.warningOnly && isCurrent()) inbound.receiptSent = true;
     if (delivered && delivered.pollId && isCurrent()) {
       if (inbound) inbound.receiptSent = true;
       if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
