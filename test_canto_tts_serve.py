@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import sys
 import unittest
 import wave
 from http.client import HTTPConnection
@@ -7,8 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from canto_tts_serve import FrameLimitReached, bounded_acoustic, make_server, wav_synthesizer
+from canto_tts_serve import FrameLimitReached, bounded_acoustic, main, make_server, wav_synthesizer
 
 
 class CantoneseWorkerTest(unittest.TestCase):
@@ -110,3 +113,44 @@ class WavSynthesizerTest(unittest.TestCase):
     def test_missing_model_fails_without_importing_runtime(self):
         with TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, "local JyutVoice setup missing"):
             wav_synthesizer(Path(directory), threads=1, max_frames=4)
+
+    def test_startup_does_not_open_health_when_cantonese_preparation_fails(self):
+        prepare_text = Mock(side_effect=OSError("incompatible segmenter binary"))
+        infer = SimpleNamespace(
+            OUTPUT_SAMPLE_RATE=24000,
+            extract_spk_embedding=None,
+            load_decoder_and_vocoder=None,
+            prepare_text=prepare_text,
+            synthesise_wave=None,
+            to_16k_mono=None,
+        )
+        modules = {
+            "nltk": SimpleNamespace(data=SimpleNamespace(find=Mock())),
+            "soundfile": SimpleNamespace(),
+            "torch": SimpleNamespace(),
+            "torchaudio": SimpleNamespace(),
+            "jyutvoice.utils.onnx_infer": infer,
+            "jyutvoice.utils.onnx_synth": SimpleNamespace(OnnxAcousticModel=None, load_session=None, text_tokens=None),
+        }
+        with TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            (model_dir / "runtime/jyutvoice").mkdir(parents=True)
+            (model_dir / "onnx_models").mkdir()
+            (model_dir / "onnx_models/manifest.json").touch()
+            env = {"OPERATOR_TTS_ENABLED": "1", "OPERATOR_TTS_MODEL_DIR": directory}
+            stderr = io.StringIO()
+            with (
+                patch.dict(os.environ, env),
+                patch.dict(sys.modules, modules),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.object(sys, "stderr", stderr),
+                patch("canto_tts_serve.platform.system", return_value="Linux"),
+                patch("canto_tts_serve.platform.machine", return_value="aarch64"),
+                patch("canto_tts_serve.make_server") as server,
+                self.assertRaises(SystemExit) as failure,
+            ):
+                main()
+            self.assertEqual(failure.exception.code, 1)
+            self.assertIn("JyutVoice Cantonese text preparation failed on Linux aarch64", stderr.getvalue())
+            prepare_text.assert_called_once_with("你好。")
+            server.assert_not_called()
