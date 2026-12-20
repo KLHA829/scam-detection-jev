@@ -114,7 +114,6 @@ const {
  * @property {boolean} [isForwarded]
  * @property {() => Promise<any>} getChat
  * @property {() => Promise<any>} getContact
- * @property {(wid: string) => Promise<any>} forward
  */
 
 /**
@@ -332,8 +331,9 @@ async function handleWaMessage(msg, {
     },
   ).finally(releaseTurn);
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
-    await sendActionNotice(transport, result, {
+    const notice = await sendActionNotice(transport, result, {
       isCurrent,
+      env,
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
@@ -341,6 +341,7 @@ async function handleWaMessage(msg, {
       pacer,
       reviewQueue,
     });
+    if (notice?.explanation) result.explanation = notice.explanation;
   }
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
@@ -357,17 +358,9 @@ async function handleWaMessage(msg, {
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
-      env: process.env,
+      env,
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
-      // Through the session-bound transport, so a forward never reaches the next session.
-      forward: () => {
-        if (typeof transport.forwardMessage === 'function') {
-          return transport.forwardMessage(incomingMessageId(msg), wid);
-        }
-        if (!isCurrent()) throw new Error('WhatsApp account changed');
-        return msg.forward(wid);
-      },
       sendText: (text) => transport.sendText(wid, text),
       sendPoll: (name, options) =>
         transport.sendPoll(wid, { name, options, allowMultipleAnswers: false }),
@@ -375,10 +368,11 @@ async function handleWaMessage(msg, {
     if (delivered && delivered.pollId && result.cooldownEligible && isCurrent()) {
       recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
-    if (delivered && delivered.forwardError) {
-      log.warn('guided forward or poll failed', {
+    if (delivered?.explanation) result.explanation = delivered.explanation;
+    if (delivered && delivered.deliveryError) {
+      log.warn('guided card or poll failed', {
         chatId,
-        error: delivered.forwardError,
+        error: delivered.deliveryError,
       });
     }
   } catch (err) {
@@ -477,7 +471,7 @@ function attachHandlers(transport, deps) {
     const prior = id && inFlight.get(id);
     // Only the first bridge delivery carries the one-shot image hint. Reuse
     // its pending work, never an edit or another account's delivery.
-    if (observeImage && prior?.hasImage && !options && prior.current() &&
+    if (observeImage && prior?.pending && prior.hasImage && !options && prior.current() &&
         prior.msg.from === msg.from && prior.msg.author === msg.author && prior.msg.type === msg.type &&
         prior.msg.body === msg.body && prior.msg.isForwarded === msg.isForwarded && prior.msg.fromMe === msg.fromMe) {
       return prior.pending;
@@ -497,9 +491,11 @@ function attachHandlers(transport, deps) {
     const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
     const queued = before.then(() => mine);
     arrivals.set(key, queued);
+    let explanation;
     try {
       revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
       const result = await revision.pending;
+      explanation = result?.explanation;
       if (observeImage && revision.hasImage && id && key &&
           result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
         const hashImage = event.transport.hashImage;
@@ -518,7 +514,14 @@ function attachHandlers(transport, deps) {
       if (arrivals.get(key) === queued) arrivals.delete(key);
       // A card held for a relink that already happened is released (or closed) now.
       if (event.sentLate() && connected && releaseReviewCards()) runOperatorSetup();
-      if (id && inFlight.get(id) === revision) inFlight.delete(id);
+      // Keep edit checks live for the optional note. It is no longer a
+      // pending inbound review, so it cannot bypass the edit cooldown.
+      revision.pending = null;
+      const releaseRevision = () => {
+        if (id && inFlight.get(id) === revision) inFlight.delete(id);
+      };
+      if (explanation) void explanation.then(releaseRevision, releaseRevision);
+      else releaseRevision();
     }
   }
 
@@ -729,7 +732,7 @@ function attachHandlers(transport, deps) {
     }
     return handleCurrent(msg, {
       // An edit of a message whose card was voided by an edit is reviewed again even after recovery.
-      bypassLlmCooldown: hadVoid || invalidated > 0 || inFlight.has(id) ||
+      bypassLlmCooldown: hadVoid || invalidated > 0 || Boolean(inFlight.get(id)?.pending) ||
         Boolean(deps.reviewQueue?.hasEditVoid?.(id)),
       editedFrom: typeof prevBody === 'string' ? prevBody : null,
     });

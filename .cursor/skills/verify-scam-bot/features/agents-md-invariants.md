@@ -6,6 +6,7 @@ The bot must never auto-block a saved contact. An unsaved contact auto-blocks **
 
 - `saved-alert-only` requires manual review instead of auto-archive or auto-block for saved contacts.
 - `first-contact-warning` checks that a confident context verdict held by the first-message guard gives the owner independent verification advice without an archive, block, decision poll or cooldown. The separate pitch-label rule still applies.
+- `warnings while the optional explanation is pending` covers local advice and recorded controls before optional model work, no automatic forwarding, and suppression of unsafe, failed or late explanations in both modes.
 - `lookalike-no-block` lookalike heuristics do not pass `blockEligibility`.
 - `malicious-host-block` blocks unsaved contacts when `heuristic.id === 'malicious_host'`.
 - `context-archive-only` context model `block` archives only; no `blockContact`.

@@ -357,13 +357,15 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
   function reviewAndGuideFetch(prompts) {
     return async (_url, options) => {
       prompts.push(JSON.parse(options.body));
+      if (prompts.at(-1).messages[0].content.includes('Cantonese')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"guide":"verification_code"}' } }] }));
+      }
       return llmChatResponse({
         action: 'archive',
         pitch: false,
         strong: true,
         confidence: 0.95,
         reason: 'otp request',
-        guide: '呢句催你交驗證碼。用官方渠道核實。',
       })();
     };
   }
@@ -460,9 +462,11 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     assert.equal(out.decision.action, 'archive');
     assert.equal(out.archived, true);
     assert.deepEqual(events, ['archive']);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 2);
     assert.match(String(sent[0]), /已封存，未封鎖/);
+    assert.match(sent[1], /AI 點睇.*可能.*驗證碼/);
   });
 
   it('masks each body once across context review and the guided review card', async (t) => {
@@ -483,10 +487,13 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     });
     assert.equal(out.deferred, true);
     assert.equal(out.decision.action, 'archive');
-    assert.deepEqual(events, ['forward']);
+    assert.deepEqual(events, []);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /AI 點睇/);
+    assert.equal(sent.length, 3);
+    assert.match(sent[0], /^先停一停/);
+    assert.match(sent[1].name, /點處理/);
+    assert.match(sent[2], /AI 點睇.*可能.*驗證碼/);
   });
 });
 

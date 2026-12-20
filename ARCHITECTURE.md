@@ -92,8 +92,14 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    restored-chat deferral covers ordinary verdicts only: for an unsaved
    sender, a current-message curated malicious-host match clears it after
    AI confirmation, while guided mode still asks first.
-   Guided-mode Cantonese explanations are masked before their LLM call and
-   can never act. Automatic mode executes the decision and sends a receipt.
+   Guided delivery sends a local Cantonese warning, then the decision poll.
+   The original message stays in the sender's chat. Automatic mode sends
+   a local receipt with the same safety advice and offers recovery after a block.
+   Only after these sends and queue registration does `lib/review-guide.js`
+   mask the inbound history for a separate model call. The handler can return
+   while the call runs. The model can select one locally worded reason and
+   has no action authority. A new warning, edit, session change or resolved
+   poll suppresses a late explanation before the final serialized send.
    All WhatsApp writes are paced serially (`lib/wa-actions.js`,
    `lib/action-pacer.js`, `WA_ACTION_GAP_MS` default 3 s).
    `lib/llm-review-cooldown.js` skips ordinary re-review for

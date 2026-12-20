@@ -60,7 +60,7 @@ const TEST_NAMES = [
   'does not count a brand domain inside a login, an email, another link or a longer name',
   ...[
     'requestMaskedChat', 'reviewRedactedMessage', 'reviewMaskedTranscript', 'reviewOpeningMessages',
-    'explainSuspicion', 'composeActionNotice', 'deliverGuidedReview',
+    'explainSuspicion', 'sendActionNotice', 'deliverGuidedReview',
     'processIncomingMessage (context)', 'processIncomingMessage (single-message)',
   ].map((entry) => `${entry} sends nothing when LLM_REVIEW_ENABLED=false`),
   'explainSuspicion keeps an inbound line break from forging another transcript line',

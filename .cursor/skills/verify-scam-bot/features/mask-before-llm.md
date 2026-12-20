@@ -20,7 +20,7 @@ Before any chat-API call, the bot asks jevlike `POST /v1/mask` which characters 
 
 ## How to get to it (user POV)
 
-- Context review is on by default (`CONTEXT_LLM_ENABLED`; set `0` or `false` for single-message primary LLM only). Optional `LLM_REVIEW_API_URL` drives the Cantonese note on a receipt or a guided card. The bot masks first, then calls that API.
+- Context review is on by default (`CONTEXT_LLM_ENABLED`; set `0` or `false` for single-message primary LLM only). After sending a local receipt or guided card and any controls, the bot masks the recent messages before asking the optional model to select a Cantonese reason.
 - Live worker: `POST http://127.0.0.1:8766/v1/mask` with `{"messages":["..."]}` (at most 10 strings). Without `models/jevlike_hf_pii_mask.pt` the worker returns 503 `{"error":"pii mask head is not loaded"}` and the bot sends nothing.
 - Smoke path: the same POST against the stub from `bin/launch-stub`. The stub fills spans with the offline helper `find_mask_spans` so the tests do not load the encoder. That 200 is the stub contract, not proof that the PII head is loaded.
 
@@ -74,5 +74,5 @@ Exit code `0`. The context-LLM case ends `action` `ignore` and `skipped` `mask_f
 - Empty `spans` arrays are success.
 - The stub's 200 uses the offline span helper. Live `/v1/mask` returns only the PII head. A missing head is 503, and the bot skips the LLM call the same way.
 - Lure words such as 驗證碼 are cleared from the mask so the later model still sees them.
-- The receipt and the guided card attach the chat-list name and phone locally after the mask. They are not added to the prompt.
+- The receipt and the guided card attach the chat-list name and phone locally before the optional explanation. They are not added to the prompt.
 - Curated malicious-host hits also go through mask → LLM with a device-checked system prompt note (never leaking the raw hostname) so the model distinguishes lures from anti-scam warnings. Guided mode may still ask for a Cantonese explanation after the same mask, and that reply cannot archive, block, or hide the card.

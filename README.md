@@ -25,12 +25,13 @@ flowchart LR
     LLM -->|"Scam Confirmed + Unsaved + Malicious Host"| Block["Auto-Block + Mute + Receipt"]
     LLM -->|"First-contact archive held despite confident verdict"| Warn["Local safety advice in self-chat"]
     LLM -->|"Archive eligible (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
-    LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Self-Chat Review Card (Poll)"]
+    LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Local Safety Advice + Review Poll"]
 ```
 
 - **Filters & Structural Link Rules ([`lib/filters.js`](lib/filters.js), [`lib/link-rules.js`](lib/link-rules.js)):** Drops `fromMe`, groups, channels, and official WhatsApp chats. Checks current-message URLs/emails against [`data/malicious-hosts.json`](data/malicious-hosts.json) and brand lookalikes without natural-language intent regexes.
 - **Local PII Masking ([`jevlike_serve.py`](jevlike_serve.py), [`lib/jevlike-client.js`](lib/jevlike-client.js)):** Runs `hfl/chinese-roberta-wwm-ext` + `models/jevlike_hf_pii_mask.pt` (`AttentionHead`) locally; only allowlisted `officialHosts` remain readable in prompts.
 - **Context LLM & Decision Engine ([`lib/context-llm.js`](lib/context-llm.js), [`lib/block-policy.js`](lib/block-policy.js)):** Reviews masked recent 1:1 transcripts (`CONTEXT_LLM_ENABLED` defaults on). On user-restored chats (`USER_RESTORED_CHATS_PATH`), ordinary model verdicts defer to the review card, while for unsaved senders a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation (guided mode still asks first).
+- **Owner warnings** start with local Cantonese advice to pause and check through a previously saved number. The original DM stays in its chat. The bot sends the review poll or automatic receipt and any unblock poll before requesting an optional explanation. The model sees a masked transcript and selects a reason from a fixed list. Only the corresponding locally written Cantonese sentence can appear in self-chat.
 
 <!-- TODO: Add redacted WhatsApp Review Card screenshot & live LLM latency -->
 
@@ -204,7 +205,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice or ask on first run. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
-| `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum visible characters for the guided review card's AI explanation. The card shows at most two sentences. |
+| `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |

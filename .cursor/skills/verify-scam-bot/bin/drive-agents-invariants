@@ -75,6 +75,13 @@ const TEST_NAMES = [
   'invariant: applyBlockPolicy keeps archive without a malicious_host match',
   'invariant: ignore decision never promotes to block via applyBlockPolicy',
   'warns the owner about a confident first-contact risk without a poll, write or cooldown',
+  'never forwards a lure when the guided warning, poll and fallback all fail',
+  'explains a family payment only when the masked guide selects that reason',
+  ...['guided', 'auto'].flatMap((mode) => [
+    `${mode} keeps a complete warning and controls on invalid, unsafe or failed explanations`,
+    ...['delivered', 'edited', 'answered', 'relinked', 'new warning'].map((outcome) =>
+      `${mode} sends safety advice and saves controls before the guide (${outcome})`),
+  ]),
   'invariant: mask failure alone never archives in the live decision path',
   'invariant: LLM scam archives unsaved contact and never calls blockContact',
   'invariant: saved contact LLM scam is deferred without archiving or blocking',
