@@ -84,6 +84,11 @@ review cards or actions are added, including for captionless images.
 An active review cooldown suppresses observation. Overlapping queries may
 be dropped. Stop shadow matching by unsetting `IMAGE_HASH_MODE` and restarting.
 
+Run `node --max-old-space-size=256 scripts/image-hash-bench.js` on the target
+machine for 50 warm synthetic lookups per size. It reports process RSS, not
+the memory of the full bot; measure the real deployment separately. No image
+files, bridge, user messages or signed data are needed for this benchmark.
+
 ## Scope and limits
 
 - Direct images, instant images, the first direct supported template/button
