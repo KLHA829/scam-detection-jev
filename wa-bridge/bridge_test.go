@@ -3253,6 +3253,10 @@ func (f *fakeBackend) SendText(_ context.Context, chatID, text string) (string, 
 	f.lastCall = "text:" + chatID + ":" + text
 	return "msg-text-1", nil
 }
+func (f *fakeBackend) SendVoiceNote(_ context.Context, chatID string, wav []byte) (string, error) {
+	f.lastCall = fmt.Sprintf("voice-note:%s:%d", chatID, len(wav))
+	return "msg-voice-1", nil
+}
 func (f *fakeBackend) SendPoll(_ context.Context, chatID, name string, options []string, _ bool) (string, error) {
 	f.lastCall = "poll:" + chatID + ":" + name + ":" + strings.Join(options, "|")
 	return "msg-poll-1", nil

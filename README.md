@@ -122,8 +122,8 @@ python -m pip install canto-tts==0.1.4
 OPERATOR_TTS_PYTHON=python bash scripts/download_canto_tts_model.sh
 OPERATOR_TTS_ENABLED=1 python canto_tts_serve.py
 # In another terminal:
-curl http://127.0.0.1:8767/health
-curl --fail http://127.0.0.1:8767/v1/synthesize \
+curl http://127.0.0.1:8768/health
+curl --fail http://127.0.0.1:8768/v1/synthesize \
   -H 'Content-Type: application/json' -d '{"text":"請用 18222 核實。"}' -o sample.wav
 ```
 
@@ -132,7 +132,7 @@ Export these settings in the worker shell; the worker does not read `.env`. The 
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `OPERATOR_TTS_ENABLED` | `0` | Set to `1` to opt in to both the worker and the client. |
-| `OPERATOR_TTS_PORT` | `8767` | Loopback port for both the worker and the client. |
+| `OPERATOR_TTS_PORT` | `8768` | Loopback port for both the worker and the client; separate from the standalone WhatsApp bridge on 8767. |
 | `OPERATOR_TTS_MODEL_DIR` | `models/canto-tts-nano` | Local model directory (relative to the repository root or absolute). |
 | `OPERATOR_TTS_THREADS` | `4` | ONNX CPU thread count. |
 | `OPERATOR_TTS_MAX_CHARS` | `160` | Maximum Unicode code points before number expansion. |
@@ -141,6 +141,8 @@ Export these settings in the worker shell; the worker does not read `.env`. The 
 | `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
 | `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS client timeout for the request and WAV body. |
 | `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |
+
+The WhatsApp transport exposes `sendVoiceNote(chatId, wav)` as a separate primitive. The bridge accepts raw `audio/wav` on authenticated loopback `POST /v1/send/voice-note?chatId=…` and verifies the destination against the paired account before encoding or uploading. It accepts at most 6 MiB and 30 seconds of audio, converts to mono Ogg/Opus using FFmpeg with libopus, and sends an actual WhatsApp voice note. Install FFmpeg in the bridge environment to use this method; it is not required for other bridge operations. No operator text is read or sent automatically by this transport.
 
 <details>
 <summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
@@ -250,6 +252,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
 | `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically. |
 | `WA_BRIDGE_BIN` | `wa-bridge/wa-bridge` (`.exe` on Windows) | Path to the compiled `wa-bridge` binary for `WA_BRIDGE_AUTO_START=1`. |
+| `WA_BRIDGE_FFMPEG_BIN` | `ffmpeg` on PATH | Optional FFmpeg executable with libopus for self-chat voice notes; set in the bridge process environment. |
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
 | `WA_BRIDGE_TOKEN` | Empty | Required bearer token when connecting to an external `wa-bridge`; auto-generated when `WA_BRIDGE_AUTO_START=1` leaves it unset. |
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |

@@ -48,6 +48,7 @@ type BridgeBackend interface {
 	GetContact(ctx context.Context, rawID string) (*ContactResponse, error)
 	ResolveLidMappings(ctx context.Context, ids []string) ([]LidMapping, error)
 	SendText(ctx context.Context, chatID, text string) (string, error)
+	SendVoiceNote(ctx context.Context, chatID string, wav []byte) (string, error)
 	SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error)
 	ForwardMessage(ctx context.Context, messageID, targetChatID string) (string, error)
 	ArchiveChat(ctx context.Context, chatID string, archived bool) error
@@ -230,6 +231,45 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"id": id})
 	}))
 
+	mux.HandleFunc("POST /v1/send/voice-note", authed(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "voice notes require a loopback connection"})
+			return
+		}
+		chatID := r.URL.Query().Get("chatId")
+		if strings.TrimSpace(chatID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "chatId is required"})
+			return
+		}
+		if r.Header.Get("Content-Type") != "audio/wav" {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "expected audio/wav"})
+			return
+		}
+		defer r.Body.Close()
+		r.Body = http.MaxBytesReader(w, r.Body, maxVoiceNoteWAVBytes)
+		wav, err := io.ReadAll(r.Body)
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "voice note WAV too large"})
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not read voice note WAV"})
+			}
+			return
+		}
+		if !isVoiceNoteWAV(wav) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid voice note WAV"})
+			return
+		}
+		id, err := backend.SendVoiceNote(r.Context(), chatID, wav)
+		if err != nil {
+			writeJSON(w, statusForError(err), map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"id": id})
+	}))
+
 	mux.HandleFunc("POST /v1/send/poll", authed(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ChatID               string   `json:"chatId"`
@@ -400,6 +440,10 @@ func statusForError(err error) int {
 	case errors.Is(err, errNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, errNotForwardable):
+		return http.StatusUnprocessableEntity
+	case errors.Is(err, errVoiceNoteNotSelf):
+		return http.StatusForbidden
+	case errors.Is(err, errVoiceNoteAudio):
 		return http.StatusUnprocessableEntity
 	case errors.Is(err, errNotReady):
 		return http.StatusServiceUnavailable

@@ -119,6 +119,7 @@ func main() {
 		log.Fatalf("init wa-bridge: %v", err)
 	}
 	defer func() { _ = bridge.Close() }()
+	bridge.voiceNoteFFmpeg = envOr("WA_BRIDGE_FFMPEG_BIN", "ffmpeg")
 
 	addr := net.JoinHostPort(normalizeBindHost(host), port)
 	ln, err := net.Listen("tcp", addr)
