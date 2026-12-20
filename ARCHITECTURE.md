@@ -151,8 +151,9 @@ These pin product behavior; editing them changes what the product accepts or
 rejects and requires owner approval (see `factory-policy.yaml`):
 
 - `fixtures/legit-messages.json` + `fixtures/legit-fpr-baseline.json` —
-  ~300-message false-positive corpus; `npm test` (`lib/legit-fpr.test.js`)
-  fails when the FP set changes.
+  `lib/legit-fpr.test.js` checks isolated automatic actions under a fixed
+  `no_action` stub. `lib/legit-conversation.test.js` replays prior turns
+  and checks policy under incorrect verdicts and unavailable reviews.
 - `fixtures/review-eval-smoke.json` — mask→LLM transport smoke run in CI
   (`node scripts/review-eval.js --llm dry --mode all`).
 - PII mask training, `fixtures/pii-mask-eval.json`, `scripts/eval_pii_mask.py`,

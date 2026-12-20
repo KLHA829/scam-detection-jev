@@ -88,18 +88,17 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   closed); on the default context-LLM path, however, an unsaved sender with
   `pitch: true` can still receive a non-archiving `（可疑推銷）` label
   without meeting the archive confidence threshold (`lib/context-llm.js`).
-- Measured today by `node scripts/legit-fpr.js`: ~300 legitimate messages
-  (family, banks, delivery, clinics, government, forwarded anti-scam
-  warnings; Chinese, English, and mixed) run through the real inbound
-  handler with the model forced to `not_scam`, so every hit comes from the
-  bot's own rules. The resulting false-positive list is locked to
-  `fixtures/legit-fpr-baseline.json` in `npm test`.
-- **OWNER TODO:** no numeric FPR/FN budget or recall target is documented.
-  The baseline fixture gates *changes* in the false-positive set, not an
-  absolute rate. `scripts/eval_pii_mask.py` (lab repo) measures PII-mask
-  recall/overmasking against the real checkpoint (lab only); scam/LLM
-  judgment is evaluated by the `scripts/review-eval.js --llm live`
-  harness, which is also outside offline CI.
+- `node scripts/legit-fpr.js` checks each legitimate message in isolation for
+  saved and unsaved senders. A stub always returns `no_action`. The baseline
+  records automatic archives and blocks. An incomplete review fails the run.
+- Conversation tests replay the user's previous turns. A mistaken, confident
+  `archive` verdict with `strong: false` can archive an unsaved merchant's
+  reply to the user. On the same message in a new chat, the first-contact
+  guard prevents archiving unless the message contains a curated match.
+- **Evidence gap.** The fixtures are selected examples. The dry evaluation
+  checks request construction. We lack representative deployment data on
+  model false positives, missed scams and outcomes for older users.
+  No numeric error budget or recall target is documented.
 
 ## Non-goals (documented)
 

@@ -44,16 +44,17 @@ The bot does not submit reports, send image evidence to an LLM or use image
 matches to trigger an action. Signed snapshot matching is separately opt-in,
 shadow only. The existing caption review and host-only auto-block policy remain unchanged.
 
-## Evaluation, Benchmarks & CI Rigor
+## Offline evaluation and CI
 
-All core tests, static gates, and false-positive checks run **100% offline** against local mocks (no live WhatsApp session, external LLM, or encoder download required in CI).
+The offline tests use local stubs to check how the bot acts on a given verdict. **Real-model false-positive rates, scam recall and outcomes for older users remain unmeasured.**
 
-| Dimension | Verified Metric / Gate | Scope & Source |
+| Check | What it covers | Source |
 |---|---|---|
-| **Legitimate Message FPR** | **0 / 322 (0.0%)** false blocks & **0 / 322 (0.0%)** false archives (both unsaved & saved; 644 total runs) | [`scripts/legit-fpr.js`](scripts/legit-fpr.js), [`fixtures/legit-fpr-baseline.json`](fixtures/legit-fpr-baseline.json) |
-| **Offline Test Suite** | **807** JS tests across **106** suites (806 pass, 1 platform-specific skip) + **72** Python `unittest` cases | `npm test` (CI `python-torch` job enforces 0 skipped Python tests) |
-| **Static Invariant Gates** | **7 / 7** gates passing (policy validation, fail-closed doc/code locks, no circular JS deps) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
-| **Normalized Corpus** | **6,044** train / **559** dev / **30** public holdout (`uci_sms`: 5,574; `vanila434_elder_safety`: 1,059 incl. 401 Cantonese) | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) (lab repo) |
+| **Legitimate-message policy** | Each fixture runs in isolation for saved and unsaved senders. The stub always returns `no_action`. The baseline tracks automatic archives and blocks. | [Report](scripts/legit-fpr.js), [baseline](fixtures/legit-fpr-baseline.json) |
+| **Conversation risks** | Tests replay prior turns and force incorrect verdicts, skipped reviews and service failures. | [Conversation tests](lib/legit-conversation.test.js) |
+| **Offline test suite** | JavaScript and Python unit and integration tests. The runner reports current totals and skips. | `npm test` |
+| **Static invariant gates** | Policy validation, fail-closed checks and circular dependencies | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Lab corpus** | Training, development and holdout splits in the separate lab repository | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) |
 | **CI Pipeline** | Static gates, `eslint` + `ruff`, `tsc --noEmit`, HTTP & Mini-WA E2E, `go test -race` + 4-OS cross-build, Docker smoke, `npm audit` + `govulncheck` | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
 | **Container Memory Caps** | Node.js heap `--max-old-space-size=256`; Go `wa-bridge` `WA_BRIDGE_MEM_LIMIT=64MiB`; Python `JEVLIKE_THREADS=min(4, cpu_count)` | [`Dockerfile`](Dockerfile), [`wa-bridge/main.go`](wa-bridge/main.go), [`jevlike_serve.py`](jevlike_serve.py) |
 
@@ -63,7 +64,7 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 ```bash
 node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
 npm test                          # Offline JS + Python unit/integration suite
-node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
+node scripts/legit-fpr.js         # Isolated policy check with a benign stub
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
 npm run lint                      # ESLint
 ruff check .                      # Python Ruff lint

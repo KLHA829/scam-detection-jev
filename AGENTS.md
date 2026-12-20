@@ -40,7 +40,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 - `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.
-- `node scripts/legit-fpr.js` — false-positive report on `fixtures/legit-messages.json` (`lib/legit-fpr.test.js` in `npm test` compares vs `fixtures/legit-fpr-baseline.json`; `--update-baseline` only for intended changes).
+- `node scripts/legit-fpr.js` — isolated policy regression with a benign `no_action` stub. `npm test` compares automatic actions with `fixtures/legit-fpr-baseline.json` and separately replays conversations in `lib/legit-conversation.test.js`. Use `--update-baseline` only for intended changes.
 - PII mask training, corpus ingest, and lab eval live in [scam-detection-jev-lab](https://github.com/KLHA829/scam-detection-jev-lab).
 - `npm run wa-bridge:build` — build pure-Go `wa-bridge/` (`CGO_ENABLED=0`; supports `--goos`/`--goarch`); run before `npm start`.
 - `(cd wa-bridge && go vet ./... && go test ./...)` — verify Go `whatsmeow` sidecar.
