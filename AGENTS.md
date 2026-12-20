@@ -51,7 +51,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 
 - Never commit `.env`, `wa-bridge.db*`, `*.pt`, or HF encoder weights.
 - Do not launch `npm start` for routine verification — WhatsApp Web needs interactive QR login and automation can log the session out (keep `wa-bridge.db`).
-- `jevlike_serve.py` does not read `.env` (export `JEVLIKE_MASK_CKPT` in the worker shell).
+- `jevlike_serve.py` reads worker settings from the repo's `.env` at startup. Exported values take precedence. The checkpoint download helper uses exported settings only.
 - **Root-cause fixes:** Trace callers and state transitions; fix the root cause and add regression coverage—no symptom workarounds, silent fallbacks, or weakened tests.
 - **Gardener:** Encode behavior fixes and doc corrections in tests, CI, or `.cursor/skills/verify-scam-bot/` — not only in this file.
 - **Autopilot & verification:** Follow [`.cursor/skills/full-autopilot/SKILL.md`](.cursor/skills/full-autopilot/SKILL.md) and [`.cursor/skills/verify-scam-bot/SKILL.md`](.cursor/skills/verify-scam-bot/SKILL.md) (`bin/doctor`, `bin/drive-*`, `npm test`). Do not reopen settled invariants above.

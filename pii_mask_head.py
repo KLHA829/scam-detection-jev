@@ -9,9 +9,17 @@ import hashlib
 import json
 import math
 import os
+import pickle
 from pathlib import Path
 
 ONNX_CACHE_FORMAT_VERSION = 1
+DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
+DEFAULT_ENCODER_REVISION = "5c58d0b8ec1d9014354d691c538661bf00bfdb44"
+INSTALL_WORKER = (
+    "In the worker venv run: python -m pip install --upgrade pip && "
+    "python -m pip install --index-url https://download.pytorch.org/whl/cpu "
+    "-r requirements-torch.txt && python -m pip install -r requirements-onnx.txt"
+)
 
 MASK_OPTION = "個人資料要遮"
 KEEP_OPTION = "普通用字留低"
@@ -187,6 +195,78 @@ def head_state_from_checkpoint(state: dict) -> dict:
     return filtered
 
 
+class MaskStartupError(ValueError):
+    """An actionable startup error safe to display to the operator."""
+
+
+def validate_checkpoint(checkpoint: Path):
+    """Validate the head before loading the encoder in either backend."""
+    import torch
+
+    try:
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict):
+            raise ValueError("expected a PII mask checkpoint dictionary")
+        config = dict(payload["config"])
+        if config.get("task") != "pii_mask":
+            raise ValueError("expected a pii_mask checkpoint")
+        head_state = head_state_from_checkpoint(payload["state_dict"])
+    except (OSError, EOFError, pickle.UnpicklingError, RuntimeError, AttributeError, LookupError, TypeError, ValueError):
+        raise MaskStartupError(
+            "Cannot read a valid PII mask head. Check JEVLIKE_MASK_CKPT or restore the published head "
+            "with JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh (see models/README.md)."
+        ) from None
+    return payload, config, head_state
+
+
+def resolve_encoder_id(config: dict, override: str | None = None) -> str:
+    return (
+        override
+        or os.environ.get("JEVLIKE_ENCODER")
+        or os.environ.get("JEVLIKE_HF_MODEL")
+        or config.get("hf_model")
+        or DEFAULT_ENCODER
+    )
+
+
+def encoder_revision(encoder_id: str) -> str | None:
+    return DEFAULT_ENCODER_REVISION if encoder_id == DEFAULT_ENCODER else None
+
+
+def load_mask_encoder(encoder_id: str):
+    """Use the same tokenizer and safely loaded weights for Torch and cold ONNX."""
+    import torch
+
+    if encoder_id == DEFAULT_ENCODER and torch.__version__.startswith("2.16."):
+        raise MaskStartupError(
+            f"Torch {torch.__version__} cannot safely load the published encoder's legacy .bin. {INSTALL_WORKER}"
+        )
+
+    from transformers import AutoModel, AutoTokenizer
+
+    source = {"trust_remote_code": False}
+    if revision := encoder_revision(encoder_id):
+        source["revision"] = revision
+        # The pinned release contains a .bin. Avoid starting a remote conversion job.
+        os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(encoder_id, use_fast=True, **source)
+        try:
+            model = AutoModel.from_pretrained(encoder_id, add_pooling_layer=False, weights_only=True, **source)
+        except TypeError as exc:
+            if "add_pooling_layer" not in str(exc):
+                raise
+            model = AutoModel.from_pretrained(encoder_id, weights_only=True, **source)
+    except pickle.UnpicklingError:
+        raise MaskStartupError(f"Torch {torch.__version__} rejected the encoder weights. {INSTALL_WORKER}") from None
+    except OSError:
+        raise MaskStartupError(
+            "Cannot load the mask encoder. Check JEVLIKE_ENCODER or allow the first Hugging Face "
+            "download (~400 MB). Offline, use a complete cached snapshot or a local encoder directory."
+        ) from None
+    return tokenizer, model
+
+
 _SMALL_FINGERPRINT_BYTES = 16 * 1024 * 1024
 _SAMPLE_BYTES = 64 * 1024
 
@@ -277,6 +357,9 @@ def encoder_source_identity(encoder_id: str) -> tuple[str | None, bool]:
     repo_dir = _hf_hub_cache_dir() / ("models--" + encoder_id.replace("/", "--"))
     if not repo_dir.is_dir():
         return None, False
+    if revision := encoder_revision(encoder_id):
+        digest = _hash_directory_tree(repo_dir / "snapshots" / revision)
+        return (f"hf:{revision}:{digest}" if digest else None), False
     refs_main = repo_dir / "refs" / "main"
     if refs_main.is_file():
         try:
@@ -309,7 +392,7 @@ def onnx_encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
         return False
     if meta.get("format_version") != ONNX_CACHE_FORMAT_VERSION:
         return False
-    if meta.get("encoder_id") != encoder_id:
+    if meta.get("encoder_id") != encoder_id or meta.get("encoder_revision") != encoder_revision(encoder_id):
         return False
     if "encoder_fingerprint" not in meta:
         return False

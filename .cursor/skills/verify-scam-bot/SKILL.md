@@ -29,7 +29,7 @@ Full offline suite (after `npm ci`):
 npm test
 ```
 
-Live worker (human QR path only): export `JEVLIKE_MASK_CKPT` for `POST /v1/mask`. `jevlike_serve.py` does not read `.env`.
+For real `POST /v1/mask` checks, follow the [CPU install steps](../../../README.md#run-the-worker-and-the-bot). `jevlike_serve.py` reads `JEVLIKE_MASK_CKPT` from the repo's `.env` at startup. An exported value takes precedence.
 
 Stop the smoke stub with cleanup below. Do not delete `wa-bridge.db`.
 

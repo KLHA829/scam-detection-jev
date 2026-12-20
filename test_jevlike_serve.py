@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Mapping helpers for jevlike_serve.py (no torch / no encoder download)."""
 
+import io
 import json
 import os
+import pickle
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import jevlike_serve as serve
 from test_url_parity_invariants import UrlParityInvariantsTests  # noqa: F401
@@ -362,30 +364,163 @@ class EnvDefaultTests(unittest.TestCase):
         self.assertEqual(serve.env_int("JEVLIKE_PORT_UNSET_FOR_TEST", 8766), 8766)
 
 
-class UnloadedEnvFileTests(unittest.TestCase):
-    def test_lists_jevlike_keys_set_in_env_file_but_not_exported(self):
+class WorkerStartupTests(unittest.TestCase):
+    def test_main_uses_only_worker_settings_before_loading_and_binding(self):
+        try:
+            import dotenv  # noqa: F401
+        except ImportError:
+            self.skipTest("python-dotenv is not installed")
         with tempfile.TemporaryDirectory() as tmp:
-            env_file = Path(tmp) / ".env"
-            env_file.write_text(
-                "# JEVLIKE_COMMENTED=1\n"
-                "JEVLIKE_MASK_CKPT=./models/x.pt\n"
-                "export JEVLIKE_DEVICE=cuda\n"
-                "JEVLIKE_EMPTY=\n"
+            root = Path(tmp)
+            (root / ".env").write_text(
+                "# JEVLIKE_THREADS=17\n"
+                "JEVLIKE_MASK_CKPT='models/my head.pt'\n"
+                "JEVLIKE_ENCODER=./local-encoder\n"
+                "JEVLIKE_ONNX_CACHE_DIR=cache\n"
+                "export JEVLIKE_BACKEND=torch\n"
+                "JEVLIKE_HOST=0.0.0.0\n"
+                "JEVLIKE_API_KEY='example#${LITERAL}'\n"
                 "JEVLIKE_PORT=9001\n"
-                "LLM_REVIEW_API_KEY=secret\n",
+                "JEVLIKE_MAX_BODY=12345\n"
+                "JEVLIKE_TIMEOUT_MS=10\n"
+                "LLM_REVIEW_API_KEY=bot-only\n",
                 encoding="utf-8",
             )
-            with patch.dict(os.environ, {"JEVLIKE_PORT": "9001"}):
-                os.environ.pop("JEVLIKE_MASK_CKPT", None)
-                os.environ.pop("JEVLIKE_DEVICE", None)
-                self.assertEqual(
-                    serve.unloaded_env_file_keys(env_file),
-                    ["JEVLIKE_MASK_CKPT", "JEVLIKE_DEVICE"],
-                )
 
-    def test_missing_env_file_needs_no_hint(self):
+            def check_settings():
+                self.assertEqual(serve.API_KEY, "example#${LITERAL}")
+                self.assertEqual(serve.MAX_BODY, 12345)
+                self.assertEqual(serve.resolve_backend(), "torch")
+                self.assertEqual(Path(os.environ["JEVLIKE_MASK_CKPT"]), root / "models" / "my head.pt")
+                self.assertEqual(Path(serve.resolve_encoder_id({})), root / "local-encoder")
+                self.assertEqual(serve.resolve_onnx_cache_dir(), root / "cache")
+                for key in ("LLM_REVIEW_API_KEY", "JEVLIKE_TIMEOUT_MS", "JEVLIKE_THREADS"):
+                    self.assertNotIn(key, os.environ)
+
+            with (
+                patch.dict(os.environ, {"JEVLIKE_PORT": "9010"}, clear=True),
+                patch.multiple(serve, ROOT=root, API_KEY="", MAX_BODY=65536),
+                patch.object(serve, "load_runtime", side_effect=check_settings) as load,
+                patch.object(serve, "ThreadingHTTPServer") as server,
+                patch.object(sys, "stdout", io.StringIO()) as stdout,
+                patch.object(sys, "stderr", io.StringIO()) as stderr,
+            ):
+                serve.main()
+                load.assert_called_once()
+                server.assert_called_once_with(("0.0.0.0", 9010), serve.Handler)
+                self.assertNotIn("example#", stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn("bot-only", stdout.getvalue() + stderr.getvalue())
+                os.environ["JEVLIKE_API_KEY"] = ""
+                with self.assertRaises(SystemExit):
+                    serve.main()
+                self.assertIn("JEVLIKE_API_KEY", stderr.getvalue())
+                load.assert_called_once()
+                server.assert_called_once()
+
+    def test_missing_env_file_preserves_exported_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"JEVLIKE_BACKEND": "torch"}):
+            serve.load_worker_env(Path(tmp) / ".env")
+            self.assertEqual(serve.resolve_backend(), "torch")
+
+    def test_missing_dotenv_with_an_env_file_stops_before_loading(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(serve, "ROOT", Path(tmp)),
+            patch.dict(sys.modules, {"dotenv": None}),
+            patch.object(serve, "load_runtime") as load,
+            patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            (Path(tmp) / ".env").write_text("JEVLIKE_API_KEY=private-example\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                serve.main()
+            load.assert_not_called()
+            self.assertIn("dotenv", stderr.getvalue())
+            self.assertIn("requirements-onnx.txt", stderr.getvalue())
+            self.assertNotIn("private-example", stderr.getvalue())
+
+    def test_invalid_settings_fail_before_listen_with_the_setting_name(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.multiple(serve, ROOT=Path(tmp), API_KEY="", MAX_BODY=65536),
+            patch.object(serve, "resolve_mask_checkpoint", return_value=Path("head.pt")),
+            patch.object(serve, "ThreadingHTTPServer") as server,
+        ):
+            for key, value in (
+                ("JEVLIKE_PORT", "not-a-number"),
+                ("JEVLIKE_PORT", "65536"),
+                ("JEVLIKE_MAX_BODY", "0"),
+                ("JEVLIKE_THREADS", "many"),
+                ("JEVLIKE_THREADS", "-1"),
+                ("JEVLIKE_BACKEND", "unknown"),
+            ):
+                with (
+                    self.subTest(key=key, value=value),
+                    patch.dict(os.environ, {key: value}, clear=True),
+                    patch.object(sys, "stderr", io.StringIO()) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    serve.main()
+                self.assertIn(key, stderr.getvalue())
+                self.assertNotIn(value, stderr.getvalue())
+            server.assert_not_called()
+
+    def test_dependency_and_runtime_errors_fail_before_listen_without_raw_diagnostics(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.multiple(serve, ROOT=Path(tmp), API_KEY="", MAX_BODY=65536),
+            patch.dict(os.environ, {"JEVLIKE_BACKEND": "onnx"}, clear=True),
+            patch.object(serve, "ThreadingHTTPServer") as server,
+        ):
+            for error, hint in (
+                (ModuleNotFoundError("private detail", name="torch"), "requirements-torch.txt"),
+                (RuntimeError("private detail"), "JEVLIKE_ONNX_CACHE_DIR"),
+            ):
+                with (
+                    self.subTest(error=type(error).__name__),
+                    patch.object(serve, "load_runtime", side_effect=error),
+                    patch.object(sys, "stderr", io.StringIO()) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    serve.main()
+                self.assertIn(hint, stderr.getvalue())
+                self.assertNotIn("private detail", stderr.getvalue())
+            server.assert_not_called()
+
+    def test_published_encoder_rejects_incompatible_torch_before_fetch(self):
+        with (
+            patch.dict(sys.modules, {"torch": SimpleNamespace(__version__="2.16.0+cpu"), "transformers": None}),
+            self.assertRaisesRegex(serve.MaskStartupError, r"2\.16\..+requirements-torch.txt"),
+        ):
+            serve.load_mask_encoder(serve.DEFAULT_ENCODER)
+
+    def test_checkpoint_rejection_never_retries_unsafe_loading(self):
+        load = Mock(side_effect=pickle.UnpicklingError("unsafe recovery advice"))
+        with (
+            patch.dict(sys.modules, {"torch": SimpleNamespace(load=load)}),
+            self.assertRaises(serve.MaskStartupError) as error,
+        ):
+            serve.validate_checkpoint(Path("head.pt"))
+        load.assert_called_once_with(Path("head.pt"), map_location="cpu", weights_only=True)
+        self.assertNotIn("unsafe recovery advice", str(error.exception))
+        self.assertIn("JEVLIKE_MASK_CKPT", str(error.exception))
+
+    def test_default_onnx_cache_requires_the_pinned_encoder_revision(self):
+        from pii_mask_head import DEFAULT_ENCODER_REVISION
+
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(serve.unloaded_env_file_keys(Path(tmp) / ".env"), [])
+            root = Path(tmp)
+            for name in ("encoder.onnx", "encoder.onnx.data", "tokenizer.json"):
+                (root / name).touch()
+            meta = {"format_version": 1, "encoder_id": serve.DEFAULT_ENCODER, "encoder_fingerprint": None}
+            with patch.dict(os.environ, {"HF_HUB_CACHE": str(root)}):
+                for revision in (None, "different", DEFAULT_ENCODER_REVISION):
+                    if revision:
+                        meta["encoder_revision"] = revision
+                    (root / "tokenizer_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                    self.assertEqual(
+                        serve._onnx_encoder_cache_valid(root, serve.DEFAULT_ENCODER),
+                        revision == DEFAULT_ENCODER_REVISION,
+                    )
 
 
 class PiiMaskLabelTests(unittest.TestCase):
@@ -596,14 +731,20 @@ class LabelMetricTests(unittest.TestCase):
             serve.validate_bind_auth(host, "secret")
 
     def test_main_refuses_non_loopback_bind_before_loading_runtime(self):
-        import io
+        import shutil
         import subprocess
-        import sys
 
         stderr_buf = io.StringIO()
+        # Run both entry points away from the operator's .env, including in the dependency-free suite.
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        root = Path(workdir.name)
+        for filename in ("jevlike_serve.py", "mask_spans.py", "pii_mask_head.py"):
+            shutil.copyfile(serve.ROOT / filename, root / filename)
+        settings = {"JEVLIKE_HOST": "0.0.0.0", "JEVLIKE_API_KEY": "", "JEVLIKE_PORT": "", "JEVLIKE_MAX_BODY": ""}
         with (
-            patch.object(serve, "HOST", "0.0.0.0"),
-            patch.object(serve, "API_KEY", ""),
+            patch.dict(os.environ, settings),
+            patch.multiple(serve, ROOT=root, API_KEY="", MAX_BODY=65536),
             patch.object(serve, "load_runtime") as mock_load,
             patch.object(serve, "ThreadingHTTPServer") as mock_server,
             patch.object(sys, "stderr", stderr_buf),
@@ -615,12 +756,9 @@ class LabelMetricTests(unittest.TestCase):
             mock_server.assert_not_called()
             self.assertIn("JEVLIKE_API_KEY", stderr_buf.getvalue())
 
-        env = os.environ.copy()
-        env["JEVLIKE_HOST"] = "0.0.0.0"
-        env["JEVLIKE_API_KEY"] = ""
         proc = subprocess.run(
-            [sys.executable, str(serve.ROOT / "jevlike_serve.py")],
-            env=env,
+            [sys.executable, str(root / "jevlike_serve.py")],
+            env={**os.environ, **settings},
             capture_output=True,
             text=True,
             check=False,
@@ -1124,6 +1262,7 @@ def _save_tiny_bert_and_checkpoint(
     mask_threshold: float = 0.5,
     seed: int = 7,
     extra_tokens: list[str] | None = None,
+    legacy_bin: bool = False,
 ):
     import torch
     from jevlike.model import AttentionHead
@@ -1167,7 +1306,12 @@ def _save_tiny_bert_and_checkpoint(
         pad_token_id=vocab["[PAD]"],
     )
     model = BertModel(cfg).eval()
-    model.save_pretrained(str(enc_dir))
+    if legacy_bin:
+        # Match the published hfl encoder's non-zip .bin so a breaking Torch upgrade fails offline CI.
+        cfg.save_pretrained(str(enc_dir))
+        torch.save(model.state_dict(), enc_dir / "pytorch_model.bin", _use_new_zipfile_serialization=False)
+    else:
+        model.save_pretrained(str(enc_dir))
 
     head = AttentionHead(hidden_size, rank)
     with torch.no_grad():
@@ -1453,6 +1597,7 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     context_tokens=12,
                     mask_threshold=0.45,
                     seed=17,
+                    legacy_bin=True,
                 )
                 cache = root / "onnx-cache"
                 rows = [
@@ -1742,14 +1887,14 @@ class MaskHeadLoadTests(unittest.TestCase):
 
         class StubAutoModel:
             @staticmethod
-            def from_pretrained(name):
-                calls.append(("model", name))
+            def from_pretrained(name, **kwargs):
+                calls.append(("model", name, kwargs))
                 return StubEncoder()
 
         class StubAutoTokenizer:
             @staticmethod
-            def from_pretrained(name, use_fast=True):
-                calls.append(("tokenizer", name))
+            def from_pretrained(name, **kwargs):
+                calls.append(("tokenizer", name, kwargs))
                 return object()
 
         transformers_stub = types.ModuleType("transformers")
@@ -1781,12 +1926,17 @@ class MaskHeadLoadTests(unittest.TestCase):
                     },
                     good,
                 )
-                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(good), "JEVLIKE_BACKEND": "torch"}):
+                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(good), "JEVLIKE_BACKEND": "torch"}, clear=True):
                     serve.load_runtime()
                 self.assertEqual(serve._MASK_THRESHOLD, 0.42)
                 self.assertEqual(serve._MASK_HEAD.state, {"query.weight": 1})
                 self.assertEqual(serve._MASK_CFG["context_tokens"], 12)
                 self.assertEqual(len(calls), 2)
+                for _component, name, options in calls:
+                    self.assertEqual(name, serve.DEFAULT_ENCODER)
+                    self.assertEqual(options["revision"], "5c58d0b8ec1d9014354d691c538661bf00bfdb44")
+                    self.assertIs(options["trust_remote_code"], False)
+                self.assertIs(calls[1][2]["weights_only"], True)
                 with self.assertRaises(ValueError):
                     serve.mask_payload(["ok", 1])
         finally:
@@ -1822,9 +1972,18 @@ class MaskHeadLoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "not-a-head.pt"
             torch.save({"nope": 1}, path)
-            with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(path)}):
-                with self.assertRaises(ValueError):
+            with (
+                patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(path), "JEVLIKE_BACKEND": "torch"}, clear=True),
+                patch.multiple(serve, ROOT=Path(tmp), API_KEY="", MAX_BODY=65536),
+                patch.object(serve, "ThreadingHTTPServer") as server,
+                patch.object(sys, "stderr", io.StringIO()) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as error:
                     serve.main()
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn("JEVLIKE_MASK_CKPT", stderr.getvalue())
+                self.assertIn("download_pii_mask_ckpt.sh", stderr.getvalue())
+                server.assert_not_called()
         serve._ENCODER_ID = saved["encoder_id"]
         serve._DEVICE = saved["device"]
         serve._ENCODER = saved["encoder"]

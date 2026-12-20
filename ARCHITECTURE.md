@@ -36,7 +36,8 @@ message path.
    calls via `JEVLIKE_BASE_URL` (default `http://127.0.0.1:8766`). Loads the
    frozen HF encoder `hfl/chinese-roberta-wwm-ext` plus the PII mask head
    `models/jevlike_hf_pii_mask.pt` (`JEVLIKE_MASK_CKPT`) and refuses to
-   start without it. It does not read `.env`.
+   start without it. At startup it reads worker settings from the repo's
+   `.env` and gives precedence to exported values.
 
 ## Inbound pipeline (data flow)
 

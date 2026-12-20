@@ -17,13 +17,15 @@ This folder holds the **PII mask AttentionHead** checkpoint only (~2.3 MB). The 
 scripts/download_pii_mask_ckpt.sh
 ```
 
-預設寫入 `models/jevlike_hf_pii_mask.pt`；設咗 `JEVLIKE_MASK_CKPT` 就寫去嗰個路徑（相對路徑由 repo root 計）。腳本會核對 SHA-256。`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。
+預設寫入 `models/jevlike_hf_pii_mask.pt`。下載腳本會核對 SHA-256，`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。自訂路徑時，請在執行下載腳本的終端機匯出 `JEVLIKE_MASK_CKPT`，並在專案根目錄的 `.env` 設定同一路徑供 worker 使用。兩者的相對路徑均由專案根目錄計。
 
 `hn2` 喺 scam-detection-jev-lab `fixtures/pii-mask-eval.json`（85 案）嘅固定評估：precision 0.9805、recall 1.0000、F1 0.9901；67/67 個 secret 全遮，36/36 條 hard-negative 冇誤遮。
 
 **不要** 把 `hfl/chinese-roberta-wwm-ext` 編碼器（約 400 MB）commit 進 repo。第一次跑 `python jevlike_serve.py` 會寫入 Hugging Face cache（通常 `~/.cache/huggingface/`），Raspberry Pi 上可能要數分鐘。
 
 ## 編碼器 / Encoder
+
+Torch 和首次 ONNX 匯出共用同一個 [hfl/chinese-roberta-wwm-ext 版本](https://huggingface.co/hfl/chinese-roberta-wwm-ext/tree/5c58d0b8ec1d9014354d691c538661bf00bfdb44)。`pytorch_model.bin` 的 SHA-256 為 `1ded5a5a1c7841dee6e47942f7b5bf2bcf6f73ff19197580f852f7f638f86b35`。請按 [CPU 安裝步驟](../README.md#run-the-worker-and-the-bot) 安裝相容版本。離線啟動前先備妥完整快取，或把 `JEVLIKE_ENCODER` 設為含編碼器及 tokenizer 的本機目錄。
 
 | 變數 | 預設 | 說明 |
 |------|------|------|

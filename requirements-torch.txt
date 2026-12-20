@@ -1,0 +1,5 @@
+# Install from https://download.pytorch.org/whl/cpu before the other requirements.
+# Torch 2.16 rejects the published encoder's legacy .bin with weights_only=True.
+# Apple Silicon macOS 13 (Darwin 22) needs the last pre-macOS-14 wheel.
+torch==2.15.0 ; sys_platform != "darwin" or platform_release >= "23.0"
+torch==2.11.0 ; sys_platform == "darwin" and platform_release < "23.0"

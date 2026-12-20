@@ -40,11 +40,46 @@ from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     find_mask_spans,
     merge_mask_spans,
 )
+from pii_mask_head import (
+    DEFAULT_ENCODER,
+    INSTALL_WORKER,
+    MaskStartupError,
+    load_mask_encoder,
+    resolve_encoder_id,
+    validate_checkpoint,
+)
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
+DEFAULT_MAX_BODY = 65536
+WORKER_SETTINGS = {
+    "JEVLIKE_API_KEY", "JEVLIKE_HOST", "JEVLIKE_PORT", "JEVLIKE_MAX_BODY",
+    "JEVLIKE_DEVICE", "JEVLIKE_THREADS", "JEVLIKE_BACKEND", "JEVLIKE_ONNX_CACHE_DIR",
+    "JEVLIKE_MASK_CKPT", "JEVLIKE_ENCODER", "JEVLIKE_HF_MODEL",
+}
+
+
+def load_worker_env(env_file: Path) -> None:
+    """Read only worker settings. Like the bot, prefer exported values and keep $ literal."""
+    try:
+        with env_file.open(encoding="utf-8-sig") as stream:
+            from dotenv import dotenv_values
+
+            values = dotenv_values(stream=stream, interpolate=False)
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeError):
+        raise MaskStartupError("Cannot read .env. Check its permissions and save it as UTF-8.") from None
+
+    for name, value in values.items():
+        if name not in WORKER_SETTINGS or name in os.environ or value is None:
+            continue
+        if value.strip() and name in {"JEVLIKE_MASK_CKPT", "JEVLIKE_ONNX_CACHE_DIR"}:
+            value = str(env_file.parent / Path(value.strip()).expanduser())
+        if name in {"JEVLIKE_ENCODER", "JEVLIKE_HF_MODEL"} and value.startswith(("./", "../", "~/")):
+            value = str(env_file.parent / Path(value).expanduser())
+        os.environ[name] = value
 
 
 def env_str(name: str, default: str) -> str:
@@ -59,33 +94,19 @@ def env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or str(raw).strip() == "":
         return default
-    return int(str(raw).strip())
-
-
-def unloaded_env_file_keys(env_file: Path = ROOT / ".env") -> list[str]:
-    """JEVLIKE_* keys set in .env but absent from the environment (this worker never reads .env)."""
-    if not env_file.is_file():
-        return []
-    keys = []
-    for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        name, sep, value = line.strip().removeprefix("export ").partition("=")
-        name = name.strip()
-        if sep and name.startswith("JEVLIKE_") and value.strip() and name not in os.environ:
-            keys.append(name)
-    return keys
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise MaskStartupError(f"{name} must be an integer. Check .env and exported settings.") from None
 
 
 ENCODER_DOWNLOAD_NOTE = (
-    "[WARN] First run downloads the frozen HF encoder "
-    f"{DEFAULT_ENCODER} (~400 MB) into the Hugging Face cache. "
-    "On a Raspberry Pi this can take several minutes and needs disk + RAM."
+    f"[INFO] Loading {DEFAULT_ENCODER}. The first download (~400 MB) "
+    "and ONNX export can take several minutes on a Raspberry Pi."
 )
 
-DEVICE = os.environ.get("JEVLIKE_DEVICE", "cpu")
-HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
-PORT = env_int("JEVLIKE_PORT", DEFAULT_PORT)
-API_KEY = env_str("JEVLIKE_API_KEY", "")
-MAX_BODY = env_int("JEVLIKE_MAX_BODY", 65536)
+API_KEY = ""
+MAX_BODY = DEFAULT_MAX_BODY
 
 _ENCODER = None
 _TOKENIZER = None
@@ -104,13 +125,15 @@ DEFAULT_MASK_CKPT = ROOT / "models" / "jevlike_hf_pii_mask.pt"
 def resolve_backend() -> str:
     backend = env_str("JEVLIKE_BACKEND", "auto").lower()
     if backend not in {"auto", "onnx", "torch"}:
-        raise ValueError("JEVLIKE_BACKEND must be auto, onnx, or torch")
+        raise MaskStartupError("JEVLIKE_BACKEND must be auto, onnx, or torch")
     return backend
 
 
 def resolve_threads() -> int:
     threads = env_int("JEVLIKE_THREADS", 0)
-    if threads <= 0:
+    if threads < 0:
+        raise MaskStartupError("JEVLIKE_THREADS must be positive or 0 for automatic selection.")
+    if threads == 0:
         return min(4, os.cpu_count() or 2)
     return threads
 
@@ -320,7 +343,8 @@ def resolve_mask_checkpoint() -> Path:
         if not path.is_file():
             raise FileNotFoundError(
                 f"JEVLIKE_MASK_CKPT not found: {path}. "
-                "Run scripts/download_pii_mask_ckpt.sh (see models/README.md)."
+                "Run scripts/download_pii_mask_ckpt.sh for the default head. For custom paths, "
+                "check .env and exported settings (see models/README.md)."
             )
         return path
     if DEFAULT_MASK_CKPT.is_file():
@@ -347,8 +371,11 @@ def _run_onnx_export(checkpoint: Path, cache_dir: Path) -> dict:
         cmd.extend(["--encoder", os.environ["JEVLIKE_HF_MODEL"]])
     completed = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "export failed").strip()[-1200:]
-        raise RuntimeError(f"pii mask ONNX export failed: {detail}")
+        # Forward only the exporter's controlled preflight errors, never raw pickle diagnostics.
+        last_line = completed.stderr.strip().split("\n")[-1]
+        if last_line.startswith("[ERROR] "):
+            raise MaskStartupError(last_line.removeprefix("[ERROR] "))
+        raise RuntimeError("PII mask ONNX export failed")
     try:
         return json.loads(completed.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError) as exc:
@@ -365,12 +392,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     head_npz, head_json = _head_cache_paths(cache_dir, path)
     head_meta = _read_json_file(head_json)
     config = dict(head_meta.get("config") or {}) if head_meta else {}
-    encoder = (
-        os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
-        or config.get("hf_model")
-        or DEFAULT_ENCODER
-    )
+    encoder = resolve_encoder_id(config)
     enc_dir = _encoder_cache_dir(cache_dir, encoder)
     cache_ready = (
         head_npz.is_file()
@@ -379,6 +401,8 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         and _onnx_encoder_cache_valid(enc_dir, encoder)
     )
     if not cache_ready:
+        if encoder == DEFAULT_ENCODER:
+            print(ENCODER_DOWNLOAD_NOTE, file=sys.stderr, flush=True)
         summary = _run_onnx_export(path, cache_dir)
         encoder = summary.get("encoder_id") or encoder
         enc_dir = Path(summary.get("encoder_dir") or _encoder_cache_dir(cache_dir, encoder))
@@ -485,32 +509,15 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     import torch
     from jevlike.model import AttentionHead
 
-    from pii_mask_head import head_state_from_checkpoint
-
     torch.set_num_threads(threads)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
 
-    payload = torch.load(path, map_location="cpu", weights_only=True)
-    if (
-        not isinstance(payload, dict)
-        or "config" not in payload
-        or "state_dict" not in payload
-    ):
-        raise ValueError(f"{path} is not a valid pii_mask checkpoint")
-    config = dict(payload.get("config") or {})
-    if config.get("task") != "pii_mask":
-        raise ValueError(f"{path} is not a pii_mask checkpoint")
-    head_state = head_state_from_checkpoint(payload["state_dict"])
+    payload, config, head_state = validate_checkpoint(path)
 
-    encoder = (
-        os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
-        or config.get("hf_model")
-        or DEFAULT_ENCODER
-    )
+    encoder = resolve_encoder_id(config)
     if config.get("hf_model") and config["hf_model"] != encoder:
         print(
             f"[WARN] overriding checkpoint encoder {config['hf_model']} -> {encoder}",
@@ -521,23 +528,14 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     if device_name == "cuda" and not torch.cuda.is_available():
         print("[WARN] CUDA requested but unavailable; using cpu", file=sys.stderr)
         device_name = "cpu"
-    device = torch.device(device_name)
-
-    from transformers import AutoModel, AutoTokenizer
-
-    print(ENCODER_DOWNLOAD_NOTE, file=sys.stderr, flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(encoder, use_fast=True)
     try:
-        encoder_model = AutoModel.from_pretrained(
-            encoder,
-            add_pooling_layer=False,
-            low_cpu_mem_usage=True,
-        )
-    except TypeError:
-        try:
-            encoder_model = AutoModel.from_pretrained(encoder, low_cpu_mem_usage=True)
-        except TypeError:
-            encoder_model = AutoModel.from_pretrained(encoder)
+        device = torch.device(device_name)
+    except RuntimeError:
+        raise MaskStartupError("Invalid JEVLIKE_DEVICE. Set JEVLIKE_DEVICE=cpu for a CPU install.") from None
+
+    if encoder == DEFAULT_ENCODER:
+        print(ENCODER_DOWNLOAD_NOTE, file=sys.stderr, flush=True)
+    tokenizer, encoder_model = load_mask_encoder(encoder)
     if hasattr(encoder_model, "requires_grad_"):
         encoder_model.requires_grad_(False)
     encoder_model.to(device).eval()
@@ -545,7 +543,12 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     hidden = int(encoder_model.config.hidden_size)
     rank = int(config.get("rank") or 32)
     head = AttentionHead(hidden, rank)
-    head.load_state_dict(head_state, strict=True)
+    try:
+        head.load_state_dict(head_state, strict=True)
+    except RuntimeError:
+        raise IncompatibleMaskRuntimeError(
+            "The PII mask head and encoder do not match. Check JEVLIKE_MASK_CKPT and JEVLIKE_ENCODER."
+        ) from None
     if hasattr(head, "requires_grad_"):
         head.requires_grad_(False)
     head.to(device).eval()
@@ -571,7 +574,7 @@ def load_runtime() -> None:
 
     path = resolve_mask_checkpoint()
     backend = resolve_backend()
-    device_name = env_str("JEVLIKE_DEVICE", DEVICE or "cpu")
+    device_name = env_str("JEVLIKE_DEVICE", "cpu")
     threads = resolve_threads()
 
     use_onnx = backend == "onnx" or (
@@ -581,16 +584,16 @@ def load_runtime() -> None:
     selected = "torch"
     if use_onnx:
         if device_name != "cpu":
-            raise ValueError("JEVLIKE_BACKEND=onnx requires JEVLIKE_DEVICE=cpu")
+            raise MaskStartupError("JEVLIKE_BACKEND=onnx requires JEVLIKE_DEVICE=cpu")
         try:
             runtime = _load_onnx_runtime(path, threads)
             selected = "onnx"
-        except IncompatibleMaskRuntimeError:
+        except (IncompatibleMaskRuntimeError, MaskStartupError):
             raise
         except Exception as exc:
             if backend == "onnx":
                 raise
-            print(f"[WARN] ONNX backend unavailable; falling back to PyTorch: {exc}", file=sys.stderr, flush=True)
+            print(f"[WARN] ONNX unavailable ({type(exc).__name__}), trying PyTorch.", file=sys.stderr, flush=True)
     if runtime is None:
         runtime = _load_torch_runtime(path, device_name, threads)
 
@@ -1108,29 +1111,51 @@ def validate_bind_auth(host: str, api_key: str | None = None) -> None:
         return
     if str(key or "").strip():
         return
-    raise ValueError(
+    raise MaskStartupError(
         f"jevlike refuses non-loopback bind {host!r} without JEVLIKE_API_KEY. "
         "Set JEVLIKE_API_KEY or bind a loopback host (127.0.0.1, localhost, or ::1)."
     )
 
 
 def main() -> None:
+    global API_KEY, MAX_BODY
     try:
-        validate_bind_auth(HOST)
-    except ValueError as exc:
+        load_worker_env(ROOT / ".env")
+        host = env_str("JEVLIKE_HOST", DEFAULT_HOST)
+        port = env_int("JEVLIKE_PORT", DEFAULT_PORT)
+        API_KEY = env_str("JEVLIKE_API_KEY", "")
+        MAX_BODY = env_int("JEVLIKE_MAX_BODY", DEFAULT_MAX_BODY)
+        if not 1 <= port <= 65535:
+            raise MaskStartupError("JEVLIKE_PORT must be between 1 and 65535 (default 8766).")
+        if MAX_BODY <= 0:
+            raise MaskStartupError("JEVLIKE_MAX_BODY must be positive (default 65536).")
+        validate_bind_auth(host)
+        load_runtime()
+    except (MaskStartupError, IncompatibleMaskRuntimeError, FileNotFoundError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from exc
-    unloaded = unloaded_env_file_keys()
-    if unloaded:
+        raise SystemExit(1) from None
+    except ImportError as exc:
+        print(f"[ERROR] Cannot import {exc.name or 'worker dependencies'}. {INSTALL_WORKER}", file=sys.stderr)
+        if exc.name in {"onnx", "onnxruntime"}:
+            print("For a Torch-only install, set JEVLIKE_BACKEND=auto in .env.", file=sys.stderr)
+        raise SystemExit(1) from None
+    except Exception as exc:  # noqa: BLE001 - startup errors may include unsafe pickle instructions
+        hint = "Check JEVLIKE_MASK_CKPT, JEVLIKE_ENCODER and JEVLIKE_DEVICE."
+        if resolve_backend() == "onnx":
+            hint = "Check JEVLIKE_ONNX_CACHE_DIR for space and write access, or set JEVLIKE_BACKEND=torch."
+        print(f"[ERROR] Cannot start the mask worker ({type(exc).__name__}). {hint} {INSTALL_WORKER}", file=sys.stderr)
+        raise SystemExit(1) from None
+    try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError:
         print(
-            f"[WARN] .env is not read by this worker; export {', '.join(unloaded)} in this shell",
+            f"[ERROR] Cannot listen on {host}:{port}. Stop the other worker or check "
+            "JEVLIKE_HOST and JEVLIKE_PORT. Match the bot's JEVLIKE_BASE_URL.",
             file=sys.stderr,
-            flush=True,
         )
-    load_runtime()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+        raise SystemExit(1) from None
     print(
-        f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",
+        f"[INFO] pii mask worker listening on http://{host}:{port}/v1/mask",
         flush=True,
     )
     server.serve_forever()

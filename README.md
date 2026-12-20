@@ -80,54 +80,83 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 
 ## Quick Start & Deployment
 
-**Prerequisites:** **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
+Local installs need Git, curl, **Node.js 20+**, **64-bit Python 3.11+** (3.11 or 3.12 recommended) and **Go 1.26+** for `wa-bridge`. The bot also needs a WhatsApp account to link via QR and an OpenAI-compatible endpoint (`LLM_REVIEW_*`).
 
 ## Run the worker and the bot
 
 <details>
-<summary>Local Setup (Windows / macOS / Linux)</summary>
+<summary>Local Setup (Windows, Apple Silicon macOS 13+, Linux)</summary>
+
+Run these commands from the repo in Bash (Git Bash on Windows). Use `python3` to create the virtual environment if that's your Python 3 command. Keep both pip installation steps in order. They select CPU Torch 2.15.0 and Transformers 5.27.1, with Torch 2.11.0 and the Torch backend on macOS 13. Torch 2.16 rejects the published encoder's legacy weights during safe loading.
 
 ```bash
-cp .env.example .env
+test -f .env || cp .env.example .env
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate   # On Windows use: source .venv/Scripts/activate
 python -m pip install --upgrade pip
-python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
+python -m pip install --index-url https://download.pytorch.org/whl/cpu -r requirements-torch.txt
+python -m pip install -r requirements-onnx.txt
+python -m pip check
 npm install
 npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
-
-# Terminal 1 — first start downloads the frozen HF encoder once (~400 MB)
-python jevlike_serve.py
-
-# Terminal 2 — verify PII mask head is loaded before starting the bot
-curl -s localhost:8766/health
-# Must include "pii_mask": true ("ok": true alone is not enough)
-curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
-# Must return spans, not a 503 error
-npm start
 ```
 
-Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored); keep it across restarts to avoid re-scanning or logging out. `scripts/download_pii_mask_ckpt.sh` downloads `models/jevlike_hf_pii_mask.pt` and verifies its SHA-256 (see [models/README.md](models/README.md)); alternatively export `JEVLIKE_MASK_CKPT` in the worker shell (`jevlike_serve.py` does not read `.env`). Set `JEVLIKE_DEVICE=cuda` only with a compatible NVIDIA GPU.
+Set `LLM_REVIEW_*` in `.env`. Both processes use this file. The [download helper](models/README.md) verifies the release head's SHA-256. For a custom head, set `JEVLIKE_MASK_CKPT` in `.env`.
+
+**Terminal 1** — Start the worker and leave it running. The first start downloads the pinned encoder (~400 MB). ONNX builds a cache on first use and rebuilds older caches that lack the pinned revision.
+
+```bash
+python jevlike_serve.py
+```
+
+**Terminal 2** — Once you see `pii mask worker listening`, run these checks from the repo.
+
+```bash
+curl -fsS http://127.0.0.1:8766/health
+node -e "require('dotenv').config({quiet:true}); require('./lib/jevlike-client').createMaskClient().maskMessages(['我叫陳大文，電話 91234567']).then(r => console.log(r.messages[0].spans))"
+```
+
+When you see `"pii_mask": true` and spans for the name and phone, run `npm start` and scan the QR code. Keep `wa-bridge.db` (gitignored) across restarts. For later starts, activate the same virtual environment and repeat the two terminal steps. If the worker reports a Torch or import error, rerun the pip commands above in that environment.
 
 </details>
 
 <details>
 <summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+Build the CPU worker and the bot from the same [Dockerfile](Dockerfile). Configure `LLM_REVIEW_*` in `.env` and keep the default loopback address and port. The containers share loopback so the mask endpoint stays private.
 
 ```bash
+test -f .env || cp .env.example .env
+scripts/download_pii_mask_ckpt.sh
+docker build --target mask-worker -t jevlike-mask .
 docker build -t scam-detection-jev .
+```
+
+**Terminal 1** — Start the worker with a persistent model cache.
+
+```bash
+docker run --rm --name jevlike-mask \
+  -v "$PWD/.env:/app/.env:ro" -v "$PWD/models:/app/models:ro" \
+  -v jevlike-cache:/home/worker/.cache jevlike-mask
+```
+
+**Terminal 2** — Once you see `pii mask worker listening`, check for `"pii_mask": true`.
+
+```bash
+docker exec jevlike-mask python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8766/health').read().decode())"
+```
+
+Start the bot from the same directory.
+
+```bash
 mkdir -p wa-data
-docker run --rm -it \
-  -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
-  -v "$(pwd)/wa-data:/data" \
+docker run --rm -it --network container:jevlike-mask \
+  -v "$PWD/.env:/app/.env:ro" -v "$PWD/wa-data:/data" \
   scam-detection-jev
 ```
 
-Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
+The containers run as uid `1000`. Give it read access to `.env` and the head, and write access to `./wa-data`. Scan the QR code on first run. Restart both containers together after changing the worker settings.
 
 </details>
 
@@ -136,28 +165,34 @@ Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. 
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
+使用 Raspberry Pi OS 64-bit（`uname -m` 應顯示 `aarch64`，建議 4 GB RAM 以上）。先裝好 Git、curl、**Node.js 20+**、**Python 3.11+**（含 `python3-venv`）、**Go 1.26+**。請依次執行以下指令，安裝與編碼器相容的 CPU 版 Torch。
 
 ```bash
-git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev
-cp .env.example .env
-python3.11 -m venv .venv && source .venv/bin/activate
+git clone https://github.com/KLHA829/scam-detection-jev.git && cd scam-detection-jev
+test -f .env || cp .env.example .env
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install --index-url https://download.pytorch.org/whl/cpu -r requirements-torch.txt
 python -m pip install -r requirements-onnx.txt
+python -m pip check
 npm install && npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
-
-python jevlike_serve.py   # Terminal 1（首次啟動會下載約 400 MB 編碼器）
-
-# Terminal 2：先確認脫敏頭已載入，再啟動 bot
-curl -s localhost:8766/health
-# 必須包含 "pii_mask": true；只有 "ok": true 並不足夠
-curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
-npm start
 ```
 
-掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
+**終端機 1** — 在 `.env` 填好 `LLM_REVIEW_*`，啟動後保持運行。首次下載約 400 MB 編碼器和建立 ONNX 快取需時數分鐘。
+
+```bash
+python jevlike_serve.py
+```
+
+**終端機 2** — 看到 `pii mask worker listening` 後，在專案根目錄執行以下檢查。
+
+```bash
+curl -fsS http://127.0.0.1:8766/health
+node -e "require('dotenv').config({quiet:true}); require('./lib/jevlike-client').createMaskClient().maskMessages(['我叫陳大文，電話 91234567']).then(r => console.log(r.messages[0].spans))"
+```
+
+確認 `"pii_mask": true` 並看到姓名和電話兩段範圍後，執行 `npm start`。掃 QR 後請保留 `wa-bridge.db`。Worker 和 bot 都會讀取專案根目錄的 `.env`。自訂[脫敏頭](models/README.md)路徑可在檔內設定 `JEVLIKE_MASK_CKPT`，終端機已匯出的同名設定優先。日後只需先執行 `source .venv/bin/activate`，再按上面的兩個終端機步驟啟動。
 
 </details>
 
@@ -177,7 +212,7 @@ npm start
 <details>
 <summary>Runtime & Environment Settings Reference (verified against <code>.env.example</code>)</summary>
 
-The bot loads `.env`; export worker and download-helper settings in their starting shells. Defaults below reflect code defaults when unset.
+The bot and worker read the repo's `.env`. The worker imports only its own settings. Exported variables take precedence, including blank values. Relative checkpoint and cache paths in `.env` start at the repo root. Export download-helper overrides in its shell. Defaults below apply when unset.
 
 | Setting | Default | Meaning |
 |---|---|---|

@@ -17,7 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
+from pii_mask_head import (  # noqa: E402 - allow direct invocation from scripts/
+    MaskStartupError,
+    encoder_revision,
+    load_mask_encoder,
+    resolve_encoder_id,
+    validate_checkpoint,
+)
+
 FORMAT_VERSION = 1
 HEAD_ARRAYS = {
     "context_norm.weight": "context_norm_weight",
@@ -41,31 +48,6 @@ def default_cache_dir() -> Path:
     if configured:
         return Path(configured).expanduser()
     return Path.home() / ".cache" / "scam-detection-jev" / "onnx"
-
-
-def resolve_encoder_id(config: dict, override: str | None = None) -> str:
-    return (
-        override
-        or os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
-        or config.get("hf_model")
-        or DEFAULT_ENCODER
-    )
-
-
-def validate_checkpoint(checkpoint: Path):
-    import torch
-
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict) or "config" not in payload or "state_dict" not in payload:
-        raise ValueError(f"{checkpoint} is not a valid pii_mask checkpoint")
-    config = dict(payload.get("config") or {})
-    if config.get("task") != "pii_mask":
-        raise ValueError(f"{checkpoint} is not a pii_mask checkpoint")
-    from pii_mask_head import head_state_from_checkpoint
-
-    head_state = head_state_from_checkpoint(payload["state_dict"])
-    return payload, config, head_state
 
 
 def encoder_dir(cache_dir: Path, encoder_id: str) -> Path:
@@ -204,13 +186,9 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
 
     import onnx
     import torch
-    from transformers import AutoModel, AutoTokenizer, BertModel
+    from transformers import BertModel
 
-    tokenizer = AutoTokenizer.from_pretrained(encoder_id, use_fast=True)
-    try:
-        model = AutoModel.from_pretrained(encoder_id, add_pooling_layer=False, low_cpu_mem_usage=True)
-    except TypeError:
-        model = AutoModel.from_pretrained(encoder_id, low_cpu_mem_usage=True)
+    tokenizer, model = load_mask_encoder(encoder_id)
     model.eval().requires_grad_(False)
 
     class EncoderModule(torch.nn.Module):
@@ -267,6 +245,7 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
         meta = {
             "format_version": FORMAT_VERSION,
             "encoder_id": encoder_id,
+            "encoder_revision": encoder_revision(encoder_id),
             "encoder_fingerprint": encoder_fingerprint,
             "encoder_is_local": encoder_is_local,
             "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0,
@@ -325,4 +304,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except MaskStartupError as exc:
+        raise SystemExit(f"[ERROR] {exc}") from None

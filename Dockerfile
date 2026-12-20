@@ -1,3 +1,21 @@
+FROM python:3.12-slim-bookworm AS mask-worker
+
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends git libgomp1 \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd --create-home --uid 1000 worker
+COPY requirements-torch.txt requirements.txt requirements-onnx.txt ./
+RUN python -m pip install --no-cache-dir --upgrade pip \
+  && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu -r requirements-torch.txt \
+  && python -m pip install --no-cache-dir -r requirements-onnx.txt \
+  && python -m pip check
+
+COPY jevlike_serve.py mask_spans.py pii_mask_head.py ./
+COPY scripts/export_pii_mask_onnx.py scripts/
+USER worker
+RUN mkdir -p /home/worker/.cache
+CMD ["python", "jevlike_serve.py"]
+
 FROM golang:1.27-bookworm AS wa-bridge-builder
 
 WORKDIR /src/wa-bridge

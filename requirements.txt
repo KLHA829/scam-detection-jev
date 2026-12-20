@@ -1,10 +1,9 @@
-# Primary scorer: jevlike HF-encoder head (Raspberry Pi / CPU).
-# Install CPU torch FIRST, then this file:
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
-#   pip install -r requirements.txt
-# For the recommended FP32 ONNX Runtime CPU backend (Linux / Raspberry Pi / Windows / macOS 14+),
-# install requirements-onnx.txt instead (macOS 13 Apple Silicon lacks onnxruntime wheels; use PyTorch).
-# Pin is the jevlike commit used when wiring this worker.
-transformers>=5.24.1
-huggingface_hub>=2.5.0
+# PII mask worker (Python 3.11+). Install the CPU build first:
+#   python -m pip install --upgrade pip
+#   python -m pip install --index-url https://download.pytorch.org/whl/cpu -r requirements-torch.txt
+#   python -m pip install -r requirements-onnx.txt  # or this file for Torch only
+-r requirements-torch.txt
+transformers==5.27.1
+huggingface_hub==2.8.0
+python-dotenv==1.2.4
 git+https://github.com/vinnylarouge/jevlike.git@94f5fd1b0b11d52bbdfdf4e0ee6aa96b568f8452
