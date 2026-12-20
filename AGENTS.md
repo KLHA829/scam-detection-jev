@@ -16,6 +16,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `lib/operator-handlers.js` | self-chat operator setup/review/unblock polls, commands, and action notices |
 | `jevlike_serve.py`, `mask_spans.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required), its offline regex span/UTF-16 helpers, and HTTP client (`createMaskClient`) |
 | `canto_tts_serve.py`, `lib/canto-tts-client.js` | opt-in loopback Cantonese WAV worker and client; local ONNX weights, no WhatsApp integration yet |
+| `lib/operator-tts-phrases.js`, `data/operator-tts/`, `scripts/render-operator-tts.js` | fixed operator speech inventory, bundled Ogg/Opus clips and offline renderer; dynamic speech stays on the local worker |
 | `lib/link-rules.js`, `lib/url-extract.js`, `lib/lookalike.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes; `link-rules` is the public API over URL extraction and lookalike detection); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank prompt note only, never archives/blocks) |
 | `lib/context-llm.js`, `lib/llm-review.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**) and single-message fallback review |
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |

@@ -1,0 +1,213 @@
+{
+  "revision": "fe17418a293d9be85685ddf750b0cfef9c88abb4",
+  "voice": {
+    "sdk": "0.1.4",
+    "backend": "onnx",
+    "speaker": "default",
+    "maxFrames": 375,
+    "textPreparation": "cantonese-digits-v1",
+    "output": "ogg-opus-mono-64k"
+  },
+  "clips": [
+    {
+      "key": "9b0d70b007f4a7b7eec31026ff86dc80050c976c21081f023866da47905f08f9",
+      "text": "18222",
+      "sha256": "d259f3d3007a9feaa5783b51b9082ad775ae5621cf88853d641e6e02a5579626"
+    },
+    {
+      "key": "6682b1e0e48b6e21911a2e7afbeb2269105f61f8e717ff1075e266a697a4b38e",
+      "text": "AI 暫時解釋唔到",
+      "sha256": "572f8b91dd8fc0aebe68fb9237aafebc7a5963640182486da6ac8040b5391b76"
+    },
+    {
+      "key": "66cb401625937da05ead042448f246856473be9e6f3267c42dae45518784ad98",
+      "text": "你想點處理？",
+      "sha256": "24f8ea10ea0a795c9c3c2279e49b577a1c3bf507aacab4f39940401b5dcb8d8b"
+    },
+    {
+      "key": "72f0a56d91400e398454dcf0575effcf957fec610fa30424bd3c3c934b3beac6",
+      "text": "保持封鎖",
+      "sha256": "fefd2c5c3f2a474e3bfde003d15b31df0517bd73293218a7979df2e1cace0d32"
+    },
+    {
+      "key": "a34a6669f4ae57a8b9bad7a22ac553530b49f34f9b2db85f54d6daaaf1754cf2",
+      "text": "保持封鎖。",
+      "sha256": "47d15430327c6e2b088107df07e503b5c2e95d10ace25a61140572b97d6bd343"
+    },
+    {
+      "key": "784b03e867adf78a4e29801816d9b844f7a85edecf7681e3d2aa5d1012f38ca0",
+      "text": "冇問題，唔使理",
+      "sha256": "7c97f0c5c870a19758cd8e5b6b2ecb7d5b32d80508a5205b911d8d161921eab7"
+    },
+    {
+      "key": "170e670059adaa8e457579aaf38016cd2b24fad1941993780958f02b331c8b3b",
+      "text": "呢個人唔喺你通訊錄。如果係自動處理，我只會將對話收埋（封存），唔會封鎖。",
+      "sha256": "0e1491f87dbacba09e1f55c98b8d34eaf3fcfe3a5e6914e51ab0c5f37a00813e"
+    },
+    {
+      "key": "801a68f8dc77ff7e4f0007550480b931645aab7181b4e5dd0ea33a5efeb1f4a4",
+      "text": "呢個人唔喺你通訊錄。如果係自動處理，我會封鎖佢，再將對話收埋（封存）。",
+      "sha256": "c6b3f57ecfaf31fa55ebdb04d3da38e74be7e817433c0ab4d45b7b2f44f41369"
+    },
+    {
+      "key": "e4a2a70ab4b1473fe82d0bcd90cfba0164aa575dc682b16b0a0de3f235e9e8fa",
+      "text": "呢個人喺你通訊錄入面，所以我唔會自己處理，等你決定。",
+      "sha256": "5e54492dd6c939b0497cda3600af4585774e88483419ec414b0f849903f8c585"
+    },
+    {
+      "key": "44a3f5e95460e3b65dd58b5a9f27dedadcdb21913d2820e772131573d05d84d8",
+      "text": "唔使喇",
+      "sha256": "963151503734fb977914a0ca63843dd6448be947ec177cc61a7cb18d9f787077"
+    },
+    {
+      "key": "5908ac5a03a66b1158f38ee23419398c496e57cf5e0754a8d719ec04aa4488a3",
+      "text": "喺下面揀一個。AI 唔會代你決定。",
+      "sha256": "9edc6a7e26763048db96e0730a07c46a910b8ca9a8451290431a2af41a7c3898"
+    },
+    {
+      "key": "8f00b0d66b410ece08fe3e9ae78022870abe22368e07571ac690ed793acfbe55",
+      "text": "喺下面揀一個。你未揀之前，我唔會封鎖，亦唔會收埋對話。",
+      "sha256": "3233760524293a95b7b39e730a8cc22abce43a83d69f69a80260edbd326544ce"
+    },
+    {
+      "key": "e104f95a0984d022995de0758d8d2225e243cff48fa946744e06a4986fa5b799",
+      "text": "好，唔使理。我冇封鎖，亦冇收埋對話。",
+      "sha256": "3cdc860c1eaae2a96d7bf82dfde3cf8a47a220951e8566e62f11d3fbdd965ded"
+    },
+    {
+      "key": "2a5fea83128e006ca0256961b14171fda09e3a97395fecae0f46226fcc50ea66",
+      "text": "如果封錯咗，喺下面揀「解除封鎖」。解除之後，對話可能仲係收埋咗（封存）。",
+      "sha256": "35206ea350f4b8624d9c825e5449b12acd2f53fe148d39b8969dc302079f2361"
+    },
+    {
+      "key": "4f65f95ccb1732c5fa0e15adc1e159337fa2387ee516ed8ac9290bf6b1573a44",
+      "text": "封存未完成",
+      "sha256": "8f5e7ab1078c49ca841eab446df68b31763e4729c37d8fbda0fffb382a298a50"
+    },
+    {
+      "key": "4f870b25e887b699c7b34a0c26e4f64577a2279f934cbeae8ae62bdac45346a3",
+      "text": "封鎖佢",
+      "sha256": "2ae5a6006cd610fd509a6b142540c478defdaf0a0237d31484311faa1d988f36"
+    },
+    {
+      "key": "e9c401455d374f0feab5f60d02290b75cf907e142acc21a5394a6d9267ef092f",
+      "text": "封鎖未完成，封存未完成",
+      "sha256": "ee3df7743255107505ffc80c9be3e7655d41265872f5dfc6ebdd31797bcd8dee"
+    },
+    {
+      "key": "0fae6da0e1e2f4720d901a973c107ee855208f2af2bc7408d897ecfa5bc4f66d",
+      "text": "封鎖未完成，對話已嘗試封存",
+      "sha256": "d7f5bc2e9aaff90d95473929fcd4760db4014b4a3e25b4c1abe24b8568cd6f1a"
+    },
+    {
+      "key": "ddd9aaa926091340616b3827b7d0c42f7d5904852b3d05f01186dd39938c5981",
+      "text": "封鎖未完成，對話已封存",
+      "sha256": "1c4a244fa022701cf431cf514364fdb1ad699872e6a7a8c0bb33269671ed9f8d"
+    },
+    {
+      "key": "d7f2a1fe74e5225b44e26f06a21f5721d5b5c6f75d779ef1c3a38a5e525646d9",
+      "text": "已封存，未封鎖",
+      "sha256": "4d59114cbd20e0dc194ccb93332e0953f8085e265337618ba279a25cb458f585"
+    },
+    {
+      "key": "2f0ad7d5024631303526be787df66e436c303f5e73679f6a48fea0870cd7ebb7",
+      "text": "已封鎖並封存",
+      "sha256": "5c1515d0121b52228cc67ea5c86022562fd52bc24ec4a09c032e00ec2b5570e9"
+    },
+    {
+      "key": "bb604a54ff8e0d74a3e9dd3c2d6beebe354dcb10c55464e7328e06019644755a",
+      "text": "已封鎖，封存未完成",
+      "sha256": "2755165622a9e7aa9b770e322fae888b48630b14d06820d75c5178c13dfd2d80"
+    },
+    {
+      "key": "60e0c7e2db9d89e535e0469eca5cda830ce1e50c517728a33827ec6a28d67f31",
+      "text": "已經處理咗。",
+      "sha256": "b73c673961f08e6bc7423e60ce9ef28b4b3d392b8f3d42f7923e6fa84c29c299"
+    },
+    {
+      "key": "04240d3fc4248b291d8333052870bbe7b7acde647d91705cf9abe47fe312f589",
+      "text": "已解除封鎖。對話可能仲係收埋咗（封存），你可以喺 WhatsApp「已封存」入面搵返。",
+      "sha256": "3c38e3311410213937941019a4d6f84963dc2b9437a67c92df6dff97691ec607"
+    },
+    {
+      "key": "fa748969f317281e0690a638555f20cf9ab33ce324527f364c405c73e1f41dbb",
+      "text": "想解除封鎖邊個？",
+      "sha256": "32adba6569b204a4b523f638b9aef32a716715100125df2d72895fb28bad2f12"
+    },
+    {
+      "key": "ed926be7311389f918122cc7ce6bd00742bf9436da3aef4227d8aa7d6309dc35",
+      "text": "我確認唔到呢個人係咪喺你通訊錄入面，所以我唔會自己處理，等你決定。",
+      "sha256": "393d7c81d20cc4ee39875bd15a0648725d6fb6bb68adcd18fd92ac92ac796af4"
+    },
+    {
+      "key": "f6dde8bec0970471ed37f6a2f5a6affb1104b9571502738b292fbbeb4c1cf7ed",
+      "text": "投票出唔到。回覆呢條，打 1 封鎖並封存、2 只封存、3 留低。",
+      "sha256": "78dbb4530beac7bcb03e6d1655c2e095157a60e4fc3b987df64abc059bd0bc9b"
+    },
+    {
+      "key": "6765b227bdef1f76bcf373d7d44245e07ca59623d049c99c48f53be1f571df4d",
+      "text": "提提你：有一條可疑訊息你仲未決定點處理。",
+      "sha256": "1ccb84a72e6713a43d39899df265ef407dbd35bbaa58e1ce25f886c47f4619e8"
+    },
+    {
+      "key": "23aaddb068e1065ebaccbcbaeb6d316b9f7b7b07638a78797e100fdbcbd4e64c",
+      "text": "收埋先，唔封鎖",
+      "sha256": "f2fd4e72d914de3bd0b54c42f4e5107498b7a46053a93687f8d97ccf2f71565b"
+    },
+    {
+      "key": "bedb2434cab346129083566e60cbacf06a5b06d7219728474ae6824314fd3ea8",
+      "text": "要唔要解除封鎖？",
+      "sha256": "2b15eb293652b6930f16cf72481777f31b171834d3d4b2952831211c156ddcc8"
+    },
+    {
+      "key": "22d89214240205e1dc96d0b553751e7025c4506ee17cea45a0a525315221ac1d",
+      "text": "解除封鎖",
+      "sha256": "07193f8606fad8108e02a6687640729fce4ae320ea6be8b76dfbd0197e314472"
+    },
+    {
+      "key": "8fe219d47024a1b3b3c38d0c6b8b410a661ed364870476352227d50b7d182198",
+      "text": "電話：搵唔到號碼",
+      "sha256": "8f2531dde7de6665e9c0f3ccfdd61818c7ac27348220109b488ef22afe2ef82b"
+    },
+    {
+      "key": "c046c4af2e9038d7e2223b1add06c7deb2919da37eb3884e532a7bc58b4e601b",
+      "text": "點解：AI 睇過呢條訊息，覺得似詐騙",
+      "sha256": "105a83320a0575c1980ce09f65f3848b793823330a6dd33febfea6d480320668"
+    },
+    {
+      "key": "0e76ece4ba34dacae59d31d1394b120e55c49790c60af029600dff9e36613fea",
+      "text": "點解：AI 睇過成段對話，覺得似詐騙",
+      "sha256": "20e0ad9cb494e05742fb67716a5dd932f4e1fc637de2531dd954cb8d2eb36816"
+    },
+    {
+      "key": "ba6e14ca095ce0a6940e6a3bb901dd72b22c93b017f3ea46820991eb3758c34f",
+      "text": "點解：AI 覺得可疑",
+      "sha256": "13f36430466e95e90c65ac23fb9038c0dab497f8b001963014698e8e509fff11"
+    },
+    {
+      "key": "953b1dfdd2f34d25ab8f2a5f031839a62d8aa3d2be8804252caf0e0c5af7a85e",
+      "text": "點解：個電郵地址屬於已知嘅詐騙網站",
+      "sha256": "10ad6d9a98cf139e4148625e55be97708a981ac254ed90aa81d2e2988f736920"
+    },
+    {
+      "key": "606306aac34b271fb86d631bdd1b53158dcc65c432af00fbb5ad863445d24c85",
+      "text": "點解：條連結係已知嘅詐騙網站",
+      "sha256": "aa044fbba7667cd57698320d19331560981bb67e6f355993b340d952fd4216ef"
+    },
+    {
+      "key": "08673861c42e7b7a8acd252439fe352232b4abdc4334008c8978becc897928c9",
+      "text": "點解：條連結喺釣魚網站名單入面",
+      "sha256": "04d07513aa55e210509e65690d9f673a7104ac75f768786bc404fac0f028df59"
+    },
+    {
+      "key": "805d6fae15a0e198a0fa3f71ac1fad506f73ad6fb65c475be1abc13cc099e324",
+      "text": "點解：條連結扮成正式機構嘅網址",
+      "sha256": "f54d59693480fe4d760798aed1e29386e906d0a35fafd12816fc30ab5c846479"
+    },
+    {
+      "key": "97454edaf67e2d6f62ce86837ceadd7bc4f32fd2af1a063038e96b63ce35c38b",
+      "text": "點解：用短連結叫你撳入去",
+      "sha256": "c31d00575b4b0b3e1430ea6749bfc2569a0c9e472efb902023495671ebf849c1"
+    }
+  ]
+}

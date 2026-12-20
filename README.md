@@ -129,6 +129,16 @@ curl --fail http://127.0.0.1:8767/v1/synthesize \
 
 Export these settings in the worker shell; the worker does not read `.env`. The JS factory `createCantoTtsClient(env)` returns `null` when disabled, otherwise a `synthesize(text)` client returning a WAV `Buffer`. The service accepts only local HTTP requests and has no cloud fallback. It reads ASCII and full-width digits individually, rejects oversized text and serves one synthesis at a time (HTTP 503 when busy). Don't expose the port via a proxy. See [`.env.example`](.env.example) for the port, model directory, CPU threads, request and generation limits, and timeout settings. Use a gitignored model directory or keep weights outside the checkout.
 
+`synthesizeClip(text)` returns `{ audio, contentType }`: bundled mono Ogg/Opus for an exact fixed phrase (trimmed and Unicode NFC), otherwise WAV from the local worker. The fixed review prompts, choices, receipt phrases and hotline digits use the same original, unquantized model and default voice. A cache hit does not need a running worker, model weights, Python or FFmpeg. Dynamic copy (including AI explanations) is not cached and still needs the worker. A custom model directory or frame limit opts out of bundled clips. Neither client method sends audio to WhatsApp.
+
+After changing the text in [the fixed phrase inventory](lib/operator-tts-phrases.js) or the [model profile](data/canto-tts-model.json), regenerate the assets with the pinned SDK, a local snapshot downloaded by the script above, and FFmpeg with libopus:
+
+```bash
+OPERATOR_TTS_PYTHON=python node scripts/render-operator-tts.js
+```
+
+Commit the updated [clips and manifest](data/operator-tts/), not the model weights. The offline test suite checks the inventory, model revision, voice profile and file digests without running the model. Clips are generated with [canto-tts-nano](https://huggingface.co/typangaa/canto-tts-nano) by typangaa, based on [MOSS-TTS-Nano](https://github.com/OpenMOSS/MOSS-TTS) by OpenMOSS (Apache 2.0).
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `OPERATOR_TTS_ENABLED` | `0` | Set to `1` to opt in to both the worker and the client. |

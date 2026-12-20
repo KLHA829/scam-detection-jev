@@ -1,0 +1,12 @@
+{
+  "repository": "typangaa/canto-tts-nano",
+  "revision": "fe17418a293d9be85685ddf750b0cfef9c88abb4",
+  "voice": {
+    "sdk": "0.1.4",
+    "backend": "onnx",
+    "speaker": "default",
+    "maxFrames": 375,
+    "textPreparation": "cantonese-digits-v1",
+    "output": "ogg-opus-mono-64k"
+  }
+}
