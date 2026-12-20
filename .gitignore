@@ -37,6 +37,7 @@ models/*.pt
 models/*.bin
 models/*.safetensors
 models/*.onnx
+models/canto-tts-*/
 !models/README.md
 data/corpus/raw/
 
