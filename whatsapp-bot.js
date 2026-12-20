@@ -579,11 +579,13 @@ function attachHandlers(transport, deps) {
       reviewQueue: deps.reviewQueue,
     });
     const source = id && inbound.source;
-    const prior = source && inFlight.get(source);
+    // An optional explanation can still be running after the review is complete.
+    const previous = source && inFlight.get(source);
+    const prior = previous?.pending ? previous : null;
     if (prior?.current() && prior.key === inbound.key) return prior.pending;
     if (inbound.replay) return recoverInterrupted(inbound.key);
     if (options) {
-      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior?.pending));
+      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
       if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
     const event = session({ inbound });
