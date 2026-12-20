@@ -87,7 +87,7 @@ async function main() {
     if (!process.env.EXPECT_BEFORE) {
       assert.equal(archived, !archiveFails);
       assert.equal(pollClosed, !archiveFails);
-      assert.match(sent[0], archiveFails ? /^封鎖未完成，封存未完成/ : /^封鎖未完成，對話已封存/);
+      assert.match(sent[0], archiveFails ? /^未能封鎖，亦未能收埋對話/ : /^未能封鎖，已收埋對話/);
     }
   }
 }

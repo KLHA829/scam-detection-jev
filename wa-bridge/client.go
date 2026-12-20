@@ -156,6 +156,7 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 }
 
 type WhatsmeowBridge struct {
+	images                *imageService
 	db                    *sql.DB
 	container             *sqlstore.Container
 	store                 *BridgeStore
@@ -295,6 +296,7 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		putArchiveQueue:    make(map[string][]putArchiveTransition),
 		archiveSyncPending: make(map[string]bool),
 	}
+	bridge.images = newImageService()
 	bridge.client = bridge.newWhatsmeowClient(deviceStore)
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
@@ -1385,31 +1387,31 @@ type extractedMessage struct {
 // unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
 // message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	content, _ := unwrapE2EEnvelopes(msg)
+	content, _, _ := unwrapE2EEnvelopes(msg)
 	return content
 }
 
-// unwrapE2EEnvelopes returns the content inside every envelope and whether one
-// of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
+// unwrapE2EEnvelopes preserves view-once and forwarded markers across layers.
+// UnwrapRaw makes one pass in a fixed order over the
 // envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
 // finds nothing is any other FutureProofMessage envelope (album children,
 // spoilers, polls V4, …) stripped by type, so every envelope UnwrapRaw exposes,
 // view-once included, still goes through UnwrapRaw.
-func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
-	viewOnce := false
+func unwrapE2EEnvelopes(msg *waE2E.Message) (content *waE2E.Message, viewOnce, forwarded bool) {
 	for msg != nil {
+		forwarded = forwarded || msg.GetBotForwardedMessage() != nil
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
 		inner := evt.Message
 		if inner == msg {
 			inner = futureProofContent(msg)
 			if inner == nil {
-				return msg, viewOnce
+				return msg, viewOnce, forwarded
 			}
 		}
 		msg = inner
 	}
-	return nil, viewOnce
+	return nil, viewOnce, forwarded
 }
 
 var futureProofMessageName = (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
@@ -1491,11 +1493,12 @@ func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded boo
 }
 
 func extractMessageContent(raw *waE2E.Message) extractedMessage {
-	msg, viewOnce := unwrapE2EEnvelopes(raw)
+	msg, viewOnce, forwarded := unwrapE2EEnvelopes(raw)
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
 	out := extractContent(msg)
+	out.isForwarded = out.isForwarded || forwarded
 	switch {
 	case out.isEdit:
 	case viewOnce:
@@ -1569,15 +1572,25 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
+	var imageGen uint64
+	if b.images != nil {
+		_, imageGen, _ = b.sampleSyncState()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
+		b.images.invalidate(string(evt.Info.ID))
+	}
 	if extracted.isPollVote {
 		b.handlePollVote(ctx, evt)
 		return
 	}
 	if extracted.msgType == "protocol" {
+		if pm := evt.Message.GetProtocolMessage(); b.images != nil && pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			b.images.invalidate(pm.GetKey().GetID())
+		}
 		return
 	}
 
@@ -1596,6 +1609,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		targetID := extracted.editedTargetID
 		if targetID == "" {
 			targetID = string(evt.Info.ID)
+		}
+		if b.images != nil {
+			b.images.invalidate(targetID)
 		}
 		var prevBody any
 		var prevContent []byte
@@ -1641,7 +1657,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	// Once an edit has arrived (in either order), a redelivered original never overwrites or republishes it,
 	// even when the edit restored the original text. Only an unedited cached copy (e.g. a body an older
 	// bridge could not read) is replaced.
-	if prev, found, err := b.store.GetMessage(ctx, msgID); err == nil && found && prev.Edited {
+	prev, found, lookupErr := b.store.GetMessage(ctx, msgID)
+	if lookupErr == nil && found && prev.Edited {
 		content := prev.Content
 		if len(prev.Content) == 0 {
 			// A legacy row cached only its text. Keep this original's payload so it stays forwardable,
@@ -1666,7 +1683,8 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		})
 		return
 	}
-	_ = b.store.SaveMessage(ctx, StoredMessage{
+	content := marshalContent(storableContent(extracted.content))
+	saveErr := b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,
 		SenderJID: senderID,
@@ -1674,7 +1692,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		MsgType:   extracted.msgType,
 		Body:      extracted.body,
 		Timestamp: evt.Info.Timestamp,
-		Content:   marshalContent(storableContent(extracted.content)),
+		Content:   content,
 	})
 
 	payload := map[string]any{
@@ -1691,6 +1709,20 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
+	}
+	if b.images != nil && lookupErr == nil && !found && saveErr == nil && b.isGenActive(imageGen) {
+		wid, lid := b.selfJIDs()
+		now := time.Now()
+		switch extracted.msgType {
+		case "chat":
+			if b.images.collect && directSelfText(evt, wid, lid, now) {
+				payload["canCollectImage"] = true
+			}
+		case "image", "document", "interactive", "buttons", "template":
+			if b.images.remember(evt, content, wid, lid, imageGen, now) {
+				payload["hasImage"] = true
+			}
+		}
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})

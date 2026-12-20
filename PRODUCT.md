@@ -107,7 +107,9 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 
 - No runtime network lookups of phone numbers or URLs (no Scameter or other
   external registries); threat-feed refresh is manual/cron only.
-- No image, voice, or OCR screening; conversation-level scoring beyond the
+- No image-based enforcement, voice, or OCR screening; optional [image
+  fingerprints](IMAGE_HASHES.md) only support explicit private collection and
+  local shadow metrics. Conversation-level scoring beyond the
   context-LLM window is deferred.
 - No LLM-based PII redaction — the local mask head owns desensitisation.
 - Never auto-block saved contacts (if the operator explicitly chooses Block

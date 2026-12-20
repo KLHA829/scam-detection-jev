@@ -1,6 +1,6 @@
 # Guided poll
 
-In guided mode the bot forwards a suspicious DM to the operator's own chat, explains it only after `POST /v1/mask`, and waits. Nothing is archived or blocked until the operator picks 封鎖佢, 收埋先，唔封鎖, or 冇問題，唔使理. The explanation model cannot press a choice.
+In guided mode the bot forwards a suspicious DM to the operator's own chat, explains it only after `POST /v1/mask`, and waits. Nothing is archived or blocked until the operator picks 唔處理, 收埋對話（唔封鎖）, or 封鎖同收埋對話. The explanation model cannot press a choice.
 
 ## Guided explanation queue isolation
 
@@ -14,14 +14,14 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 - `rename-pacing` rechecks the live contact after the wait before rename; newly saved contacts still block but keep their names and saved-contact unblock metadata. `guided block preserves a contact saved during rename pacing` in `lib/guided-block-name.test.js` runs in `bin/drive-agents-invariants` (already in TEST_FILES).
 - `self-chat-only` accepts operator commands and quoted poll replies only in the operator's own phone/LID chat, never another chat just because the sender is me. `handles operator text commands only in self chat` and `checks self-chat identity:` in `lib/wa-handlers.test.js` cover cross-chat unblock rejection, own-LID mapping, unrelated/empty mappings, and lookup failure; both run in `bin/drive-agents-invariants`.
 - `setup-poll` asks `見到可疑訊息，你想我點做？` with 幫我自動處理（建議） and 每次問我先 (the earlier labels 自動封鎖同封存 / 逐條問我 are still accepted on old polls). Until that poll is answered, only unsaved contacts can be auto-archived, and nobody is auto-blocked. `OPERATOR_MODE=auto` or `OPERATOR_MODE=guided` skips the question. Sending `設定` in the operator's own chat asks again.
-- `review-poll` asks `你想點處理？` with 封鎖佢, 收埋先，唔封鎖, and 冇問題，唔使理. Numeric replies `1`, `2`, and `3` map to those three choices.
+- `review-poll` asks `呢個人點處理？` with 唔處理, 收埋對話（唔封鎖）, and 封鎖同收埋對話. Numeric replies follow the order of the quoted poll or fallback, including older messages.
 - `review-poll-save` does not register a poll when its queue write fails. If delivery is retried after storage recovers, the new poll is saved and recognised after restart. `retries guided delivery after a failed queue save and keeps the retry after restart` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `unblock-poll-save` keeps an already-sent unblock poll in memory if its registration fails, so a vote still works in the same process once storage recovers. `accepts an unblock poll vote after a failed registration save and storage recovery` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `current-setup-poll` accepts mode changes only from the most recently sent setup poll, including after a choice or restart. Superseded setup polls are void.
 - `guided-defer` computes the decision and does not call archive or block until the choice arrives.
-- `mask-fail-poll` still shows the poll when the mask or the model fails. The card says `AI 暫時解釋唔到`.
-- `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `AI 暫時解釋唔到` and still offers the poll.
-- `first-choice` runs the first answer and ignores a second one. 封鎖佢 is the choice that blocks a saved contact.
+- `mask-fail-poll` still shows the poll when the mask or the model fails. The card says `AI 點睇：暫時解釋唔到`.
+- `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `AI 點睇：暫時解釋唔到` and still offers the poll.
+- `first-choice` runs the first answer and ignores a second one. 封鎖同收埋對話 is the choice that blocks a saved contact.
 - `live-contact-name` preserves a contact saved or named after the poll was sent while still blocking on explicit confirmation. Unsaved contacts keep the bot label; a second pending poll recognises that temporary label and retains unblock cleanup metadata.
 - `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed unblock reopens every poll closed by that attempt, allowing a sibling vote to retry; previously closed polls stay closed.
 - `edit-voids-poll` voids the open review poll when the sender edits the message. A vote or quoted reply on the old poll does nothing and gets `呢張問卷已經作廢`. The edited text is reviewed again and gets a new poll only if it is still suspicious.
@@ -31,7 +31,7 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 ## How to get to it (user POV)
 
 - On the first ready session the bot posts the setup poll to your own chat. Pick 每次問我先, or set `OPERATOR_MODE=guided` before `npm start`.
-- When a suspicious 1:1 DM arrives, your own chat receives the forwarded message, a local facts card (score, lure label, what would have happened), and the poll `你想點處理？`.
+- When a suspicious 1:1 DM arrives, your own chat receives the forwarded message, a three-line card (`邊個`, one `點解`, and `AI 點睇`), and the poll `呢個人點處理？`. The AI line shows at most two sentences, capped by `REVIEW_GUIDE_MAX_CHARS` (default 80).
 - Pick one option, or reply `1` / `2` / `3` while quoting the poll. The first answer is the one that runs.
 - Smoke path: `node --test` on `lib/operator-review.test.js`. The tests call `deliverGuidedReview`, `parseReviewChoice`, and `processIncomingMessage` with `operatorMode: 'guided'`. They do not open WhatsApp.
 
@@ -54,7 +54,7 @@ node --test --test-reporter tap \
 Exit code `0`. `封鎖佢` and `封鎖並封存` (earlier label) are `block`, `2` is `archive`, `3 留低` is `leave`, `逐條問我` (earlier label for 每次問我先) is `guided`.
 
 - **First-run replies.** Run `node --test --test-name-pattern='first-run setup replies' lib/wa-handlers.test.js`. While the first poll is unanswered, an unquoted `1`/`2` in the operator's own chat picks the mode, a short unreadable reply gets a hint, and a reminder is sent every `SETUP_REMINDER_MS` up to `SETUP_REMINDER_MAX` times. After a mode is chosen an unquoted `1` no longer changes the mode; it opens the menu poll like any other short text.
-- **Menu poll.** Run `node --test --test-name-pattern='menu poll' lib/wa-handlers.test.js`. The menu (`改處理方式` / `睇最近封鎖咗邊個` / `幫人解除封鎖` / `點用`) is sent after the mode confirmation, after each block notice's unblock poll, and when the operator types any short text (≤10 characters) that is not a command in their own chat. `幫人解除封鎖` sends a second poll listing recently blocked people plus `唔使喇`; only the tapped person is unblocked. Typed commands still work.
+- **Menu poll.** Run `node --test --test-name-pattern='menu poll' lib/wa-handlers.test.js`. The menu (`改處理方式` / `睇最近封鎖咗邊個` / `幫人解除封鎖` / `點用`) is sent after the mode confirmation, after a keep/unblock choice completes, and when the operator types any short text (≤10 characters) that is not a command in their own chat. The unblock poll names the person and puts `保持封鎖` first; numeric replies still follow the quoted poll's order. `幫人解除封鎖` sends a second poll listing recently blocked people plus `唔使喇`; only the tapped person is unblocked. Typed commands still work.
 
 - **Current setup poll only.** Run `node --test --test-name-pattern='ignores superseded setup polls' lib/wa-handlers.test.js`. The actual client vote handler ignores old polls and accepts the current poll across restarts.
 
@@ -76,7 +76,7 @@ node --test --test-reporter tap \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. The card text matches `AI 暫時解釋唔到`. `sendPoll` may throw; the text card is still sent and the queue item stays unresolved.
+Exit code `0`. The card text matches `AI 點睇：暫時解釋唔到`. `sendPoll` may throw; the text card is still sent and the queue item stays unresolved.
 
 - **First choice wins.** Run:
 
@@ -86,7 +86,7 @@ node --test --test-reporter tap \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. The first 封鎖佢 confirmation matches `已封鎖並封存`. A later choice does not run.
+Exit code `0`. The first 封鎖同收埋對話 confirmation matches `已封鎖同收埋對話`. A later choice does not run.
 
 - **Live contact names and repeated guided blocks.** Run:
 
