@@ -49,6 +49,10 @@ flowchart LR
 
 Devin checked the self-chat guidance against these sources on 2026-12-21 (Hong Kong time). [香港警方防騙易](https://www.adcc.gov.hk/zh-hk/contact-us.html) · [金管局銀行熱線指引](https://www.hkma.gov.hk/chi/news-and-media/press-releases/2017/01/20170124-5/) · [HKMA card guidance](https://www.hkma.gov.hk/eng/smart-consumers/beware-of-fraudsters/) · [WhatsApp 帳戶復原](https://faq.whatsapp.com/1131652977717250/?locale=zh_HK) · [已連結裝置](https://faq.whatsapp.com/834124628020911/?locale=zh_HK) · [雙重認證](https://faq.whatsapp.com/1920866721452534/?locale=zh_HK)
 
+### 第一次用，想試吓？
+
+喺選單撳「防騙練習（假例子）」。有人自稱係阿女，話換咗電話，催你過數。撳一下揀你會用邊個號碼問清楚。揀完可以撳「再練一次」或者「返選單」。練習只會喺自己嘅對話出問卷，唔會聯絡其他人或者改設定。[香港警方防騙指引](https://www.police.gov.hk/offbeat120/scam/09_hk-whatsapp-scam-prevention.html)
+
 ## Optional image fingerprints / 圖片指紋（預設關閉）
 
 Use [scam-image-hashdb](https://github.com/KLHA829/scam-image-hashdb) to
