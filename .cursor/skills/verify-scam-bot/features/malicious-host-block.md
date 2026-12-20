@@ -5,6 +5,7 @@ Unsaved contacts are **auto-blocked only** when the current message URL matches 
 ## Sub-features
 
 - `list-match` matches exact host and subdomains (e.g. `pay.evil.example` matches `evil.example`).
+- `release-scope` checks every approved host and excludes validation hosts and their subdomains, even after loading the offline list or seeing a previous listed URL.
 - `idn-match` matches Unicode and punycode URL spellings against either list spelling, without widening path entries or changing IPv6 rules. Bare Unicode host extraction remains outside this proof.
 - `hot-reload` refreshes the cached list after in-place writes, repeated atomic saves, and atomic saves to a symlink target in another directory.
 - `reject-malformed` a reload with a non-string `hosts` entry (e.g. an object) fails and keeps the previous list; at startup it exits like invalid JSON.
@@ -20,7 +21,7 @@ Unsaved contacts are **auto-blocked only** when the current message URL matches 
 
 - Maintain `data/malicious-hosts.json` with confirmed-bad registrable hosts. Optional override: `MALICIOUS_HOSTS_PATH`.
 - Live session: an unsaved stranger sends a message containing a listed URL → block, mute, archive, receipt to your own chat.
-- Smoke path: shipped test host `malicious-block-test.invalid` in the JSON file; offline tests use `https://malicious-block-test.invalid/...`.
+- Offline suites and the Mini-WhatsApp stub opt into `test/support/fixture-hosts-path.js`, which adds the three validation hosts from `test/support/malicious-hosts.json` to a temporary copy of the curated list.
 
 ## Driving it with verify-scam-bot
 

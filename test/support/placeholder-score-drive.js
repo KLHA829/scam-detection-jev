@@ -1,5 +1,7 @@
 'use strict';
 
+process.env.MALICIOUS_HOSTS_PATH = require('./fixture-hosts-path');
+
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

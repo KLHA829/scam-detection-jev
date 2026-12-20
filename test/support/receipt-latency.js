@@ -1,5 +1,7 @@
 'use strict';
 
+process.env.MALICIOUS_HOSTS_PATH = require('./fixture-hosts-path');
+
 const { performance } = require('node:perf_hooks');
 const { handleWaMessage } = require('../../whatsapp-bot');
 const { createActionPacer } = require('../../lib/action-pacer');

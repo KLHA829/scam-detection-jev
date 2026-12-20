@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { startStubServer } = require('../stub-jevlike');
 
-const ROOT = path.join(__dirname, '..');
+process.env.MALICIOUS_HOSTS_PATH = require('../test/support/fixture-hosts-path');
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -380,12 +380,6 @@ async function main() {
   let mockServer = null;
 
   try {
-    const hostsData = JSON.parse(
-      fs.readFileSync(path.join(ROOT, 'data/malicious-hosts.json'), 'utf8'),
-    );
-    const maliciousHost = hostsData.hosts[0];
-    assert.equal(typeof maliciousHost, 'string');
-
     maskServer = await startStubServer({ port: 0 });
     const maskAddress = maskServer.address();
     if (!maskAddress || typeof maskAddress === 'string') {
@@ -407,7 +401,7 @@ async function main() {
           currentScenario = value;
         },
       });
-    const maliciousUrl = `https://${maliciousHost}/login`;
+    const maliciousUrl = 'https://malicious-block-test.invalid/login';
     const results = [];
 
     results.push(

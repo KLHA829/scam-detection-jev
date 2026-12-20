@@ -160,6 +160,9 @@ function buildBotEnv({
   }
   if (stubUrl) {
     botEnv.JEVLIKE_BASE_URL = stubUrl;
+    if (isolatedEnv || !baseEnv.MALICIOUS_HOSTS_PATH) {
+      botEnv.MALICIOUS_HOSTS_PATH = require('../test/support/fixture-hosts-path');
+    }
   }
   if (mockLlmUrl) {
     botEnv.LLM_REVIEW_API_URL = mockLlmUrl;
