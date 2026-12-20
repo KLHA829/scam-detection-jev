@@ -23,7 +23,7 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 - `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `AI 點睇：暫時解釋唔到` and still offers the poll.
 - `first-choice` runs the first answer and ignores a second one. 封鎖同收埋對話 is the choice that blocks a saved contact.
 - `live-contact-name` preserves a contact saved or named after the poll was sent while still blocking on explicit confirmation. Unsaved contacts keep the bot label; a second pending poll recognises that temporary label and retains unblock cleanup metadata.
-- `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed unblock reopens every poll closed by that attempt, allowing a sibling vote to retry; previously closed polls stay closed.
+- `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed lookup before dispatch allows a sibling vote to retry. Once an unblock is attempted, siblings stay closed even if its reply is lost.
 - `edit-voids-poll` voids the open review poll when the sender edits the message. A vote or quoted reply on the old poll does nothing and gets `呢張問卷已經作廢`. The edited text is reviewed again and gets a new poll only if it is still suspicious.
 - `edit-during-review` discards the original model verdict and replaces the transcript entry by message ID, even after two rapid edits. `never publishes a saved-contact poll from a model verdict superseded by an edit` in `lib/wa-handlers.test.js` runs in `bin/drive-agents-invariants`.
 - `empty-edit-context` drops the original even when the new body is empty. `lib/context-llm.test.js` locks `drops the original when an edit is empty` and `does not resend the original after an empty edit with 0 earlier messages` / `1 earlier messages`; `bin/drive-mask-before-llm` includes all three. An empty remaining window skips the model; otherwise only remaining messages are reviewed. `wa-bridge` sends `prevBody: null` when the prior body was never cached, so clearing an uncached caption still voids the poll; `voids the guided poll when an uncached caption edit becomes empty` in `lib/wa-handlers.test.js` and `TestEditEventDistinguishesUncachedPreviousBody` in `wa-bridge/bridge_test.go` lock the boundary.
@@ -163,11 +163,13 @@ A failed queue write leaves the old poll unresolved in the queue but rejects sta
 
 ## Gotchas
 
-- **Block failure still archives.** `node .cursor/skills/verify-scam-bot/bin/drive-guided-block-failure`
-  drives the real vote handler with a throwing block and both successful and failed archives.
-  Receipts distinguish the archive outcome and neither case offers an unblock poll.
+- **Interrupted guided actions.** `node .cursor/skills/verify-scam-bot/bin/drive-guided-block-failure`
+  drives a failed lookup, an unavailable block, and lost archive and block replies.
+  A block unavailable before dispatch can still archive. A lost block reply stops
+  follow-up writes, reports uncertainty and offers a named undo. A lost archive
+  reply keeps the choice closed and reports uncertainty.
   Pass another checkout path to drive that version (`EXPECT_BEFORE=1` disables fixed-outcome assertions).
-  Regression: `node --test --test-name-pattern='archives after block throws' lib/operator-review.test.js`.
+  Regression: `npm test -- lib/guided-action.test.js lib/restart-replay-invariants.test.js lib/operator-review.test.js`.
 
 - The explanation is requested only after `/v1/mask`. A failed mask skips the explanation and still shows the poll. The model cannot archive, block, or hide the card.
 - Suspicious DMs from saved contacts open a card in every mode. Run `node --test --test-name-pattern='alerts on suspicious saved contacts' lib/wa-handlers.test.js` to check that only an explicit vote archives; the test also runs in `bin/drive-malicious-host-block`.
