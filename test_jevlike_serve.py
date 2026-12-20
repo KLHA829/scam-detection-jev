@@ -188,6 +188,19 @@ class BatchedMaskTests(unittest.TestCase):
         self.torch = torch
         self.runtime = tiny_mask_runtime(torch)
 
+    def test_explicit_fields_fill_head_misses_across_windows_in_utf16(self):
+        text = "📦" + "甲" * 89 + "我叫曾樂晴，生日係1952年9月8日，住址：九龍青苗街36號2樓B室。"
+        self.runtime["_MASK_THRESHOLD"] = 1.0  # Simulate a head missing every field.
+        with patch.multiple(serve, **self.runtime):
+            rows = serve.mask_payload(["", text, "訂單編號 19520908"])["messages"]
+        self.assertEqual(rows[0]["spans"], [])
+        self.assertEqual(rows[2]["spans"], [])
+        data = text.encode("utf-16-le")
+        self.assertEqual(
+            [data[2 * span["start"] : 2 * span["end"]].decode("utf-16-le") for span in rows[1]["spans"]],
+            ["曾樂晴", "1952年9月8日", "九龍青苗街36號2樓B室"],
+        )
+
     def test_mixed_lengths_empty_emoji_and_surrogates_keep_message_order(self):
         rows = [
             "電話91234567",
@@ -431,6 +444,95 @@ class PiiMaskLabelTests(unittest.TestCase):
 
 def _covered(text, spans):
     return "".join(text[span["start"] : span["end"]] for span in spans)
+
+
+class ExplicitFieldTests(unittest.TestCase):
+    def test_only_the_field_value_is_covered(self):
+        for cue, value, tail in (
+            ("我生日係", "1956年4月18日", "，訂單 20261127"),
+            ("生日係：", "１９５４年０１月２３日", "，訂單 19750101"),
+            ("出生日期：", "１９６１／０９／２５", "。"),
+            ("出世年份 ", "一九五七", ""),
+            ("我係", "1960年", "出世嘅"),
+            ("我", "1965年", "出世㗎。"),
+            ("我在", "1952年", "出生於香港。"),
+            ("我", "1954年", "生。"),
+            ("我", "一九五五年十月廿三日", "出生"),
+            ("生日係", "八月初六", "。"),
+            ("生日：", "3月5號", ""),
+            ("生于", "1958年12月", ""),
+            ("我生於", "一九六七年十月", "。"),
+            ("生日係", "一九六二年十二月廿五", "。"),
+            ("DOB: ", "28/02/1963", " (HK)"),
+            ("Ｄ．Ｏ．Ｂ．：", "０２－０８－１９７０", "。"),
+            ("Date of birth: ", "19760513", ""),
+            ("Birth date = ", "15.02.1963", "，付款 HK$2000"),
+            ("year of birth = ", "1949", "."),
+            ("Born on ", "14 March 1959", "."),
+            ("I was born on ", "18th March 1965", "."),
+            ("My birthday is ", "May 7, 1962", "."),
+            ("出生年月 ", "1959-11", ""),
+            ("DOB ", "10/11/70", ""),
+            ("訂單編號 20261127 出生日期：", "1953.02.17", "，金額 2026 元"),
+            ("我叫", "梁嘉雯", "，電話"),
+            ("我係 ", "歐陽嘉倫", "。"),
+            ("我的名字是", "张晓丽", "。"),
+            ("姓名：\n", "趙明", "，驗證碼"),
+            ("名字：", "陳美彩", "。"),
+            ("我個名叫", "阿健", "！"),
+            ("中文名叫", "陳紫晴", "我出世嗰年"),
+            ("我叫做", "陳明", "呀，唔該"),
+            ("我叫", "徐嘉明", "㗎，唔該"),
+            ("本人名叫", "林麗珊", "生日係星期三"),
+            ("收件人: ", "周樂思", "（本人）"),
+            ("My name is ", "Alice Wong", "."),
+            ("英文姓名：", "CHAN MEI YAN", "。"),
+            ("我地址係", "彌敦道 1 號", "，收費 $200"),
+            ("地址是：", "九龍花園街88號五樓", "，訂單編號 19460728"),
+            ("住址：", "香港中環皇后大道中68號海月大廈12樓A室", "。"),
+            ("我住喺", "新界沙田安樂邨和樂樓1208室", "，小心"),
+            ("收货地址: ", "九龙青禾街６２号３座８楼Ｂ室", "；订单"),
+            ("住在", "星光花園第2座 13/F C室", "。"),
+            ("家住", "新界青山道三十八號四樓乙室", "。"),
+            ("屋企喺", "香港明華街32號地下", "。"),
+            ("退休後，住", "九龍旭日街38號三樓", "。"),
+            ("地址 ", "大埔雅和路12-16號12/F, C室", "，驗證碼"),
+            ("Address: ", "Flat B, 6/F, 12 Lantern Street", ", Kowloon"),
+            ("我住喺", "73 Queen's Road East", "。"),
+        ):
+            text = cue + value + tail
+            with self.subTest(text=text):
+                spans = serve._finalize_mask_spans(text, [])
+                self.assertEqual([(s["start"], s["end"]) for s in spans], [(len(cue), len(cue + value))])
+
+    def test_unrelated_numbers_organisations_and_roles_do_not_add_spans(self):
+        for text in (
+            "訂單編號 19520908，參考編號 55001234，預約 2027-03-08",
+            "上年 2025 年，今次 3月5號，總數 HK$1956，優惠 20%，2026年生效",
+            "交易發生於2026年4月3日，账单产生于2026年，截止日期2026年5月15號",
+            "2024年出生率，2025年出生人數，公司誕生於1956年",
+            "訂單 19530607 出生地為香港。訂單編號 19760213 出生：195元",
+            "訂單編號 20260101 出生 (填寫時請核對)",
+            "生日蛋糕 $1980，生日優惠 2026年4月18日截止",
+            "生日：2000蚊，生日：1980.50 元，生日：19800123456",
+            "生日：2000 HKD；生日：1999,000；生日：19999999",
+            "生日：1980美元，生日：2000 港幣，生日：1954人民币，生日：1999%",
+            "Date: 28/02/1963. Invoice 19760513. Reborn 1952. This charity was born in 1984.",
+            "我係張經理，我係陳先生，我係阿媽，我叫的士，我叫屋企人",
+            "我係區議員，我係區議會，我係李師傅，聯絡人：周女士",
+            "我係區長，我係陳記，我係阿公，我係阿嬸",
+            "我係香港政府，我係黃氏公司，我係中銀香港，我是银行职员",
+            "收件人：周大福集團，姓名：請填寫，英文姓名：Hong Kong Bank",
+            "公司全名：陳家記，機構英文名：Golden Star，Name: Golden Holdings",
+            "Name: Apex Trading Co., Ltd.\nName: HK Postal Department\nName: ABC Corporation",
+            "Company Name: Golden Star\nAddress: See the website, reference 20260515",
+            "公司地址：九龍展覽中心，地址：請見網站，電郵地址：help@example.org",
+            "我住喺香港，地址：訂單編號 19520908，會喺 5月8號送到",
+            "記住喺九龍勝利道18號集合",
+            "https://www.hsbc.com.hk/ 驗證碼 FPS WhatsApp 轉數快",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
 
 
 class MaskSpanTests(unittest.TestCase):
@@ -963,6 +1065,20 @@ class OnnxBatchPathTests(unittest.TestCase):
             "_MASK_OPTION_CACHE": None,
             "session": session,
         }
+
+    def test_onnx_explicit_fields_extend_partial_model_spans_without_dropping_other_pii(self):
+        runtime = self._runtime()
+        text = "我叫梁美欣，出生日期：1964-03-12，電話61234567"
+        flags = [False] * len(text)
+        for part in ("美欣", "03-12", "61234567"):
+            start = text.index(part)
+            flags[start : start + len(part)] = [True] * len(part)
+        with (
+            patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}),
+            patch("pii_mask_head.flags_from_window_offsets", return_value=flags),
+        ):
+            spans = serve.mask_payload([text])["messages"][0]["spans"]
+        self.assertEqual([text[s["start"] : s["end"]] for s in spans], ["梁美欣", "1964-03-12", "61234567"])
 
     def test_onnx_batch_matches_individual_and_never_imports_torch(self):
         import builtins

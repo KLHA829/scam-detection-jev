@@ -286,6 +286,110 @@ def find_mask_spans(text: str) -> list[dict]:
     return merge_mask_spans(_drop_order_reference_spans(body, spans))
 
 
+# Live additions require both a field cue and a bounded value. In particular,
+# the training helper's bare OTP/phone rules would swallow order references.
+_FIELD_SEP = r"(?:\s*[係系是為为])?(?:\s*[:=])?\s*"
+_PARTICLE = r"[嘅的呀啊啦㗎喎]"
+
+# Keep the year together with the date even if the head only saw the day.
+_YEAR = r"(?:[1一][9九]|[2二][0零〇])[\d零〇一二三四五六七八九]{2}"
+_DATE_NUMBER = r"(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})"
+_MONTH_DAY = rf"{_DATE_NUMBER}\s*月(?:\s*(?:{_DATE_NUMBER}|初[一二三四五六七八九十])(?:\s*[日號号])?)?"
+_MONTH_EN = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_DAY_EN = r"\d{1,2}(?:st|nd|rd|th)?"
+_BIRTH_VALUE = (
+    rf"{_YEAR}\s*年(?:\s*{_MONTH_DAY})?|{_MONTH_DAY}"
+    rf"|{_DAY_EN} +{_MONTH_EN} +{_YEAR}|{_MONTH_EN} +{_DAY_EN},? +{_YEAR}"
+    rf"|{_YEAR}[-./]\d{{1,2}}[-./]\d{{1,2}}|\d{{1,2}}[-./]\d{{1,2}}[-./](?:{_YEAR}|\d{{2}})"
+    rf"|{_YEAR}[-/]\d{{1,2}}|\d{{1,2}}/\d{{1,2}}"
+    rf"|{_YEAR}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|{_YEAR}"
+)
+_BIRTH_FIELD = re.compile(
+    rf"(?:生日|(?:(?<!\w)|[我他她佢]|本人)生[於于]|出[生世](?:日期?|年月日?|年份?|於|于)?"
+    rf"|{_W_BEFORE}(?:d\.?o\.?b\.?|birth(?:day| ?date| year)|(?:date|year) of birth)(?: is)?"
+    rf"|(?:^|{_W_BEFORE}(?:i|s?he) was )born(?: in| on)?)"
+    rf"{_FIELD_SEP}({_BIRTH_VALUE})"
+    r"(?![\dA-Za-z/-]|[.,]\d|\s*(?:(?:[港美歐欧澳日]|人民)?[元蚊圓圆幣币]|HKD|USD|RMB|CNY|[$%]))",
+    re.I | re.M,
+)
+_BORN_AFTER = re.compile(
+    rf"{_W_BEFORE}({_BIRTH_VALUE})\s*(?:出[生世]|生)(?!\s*[:=])(?=$|\W|{_PARTICLE}|[於于喺在])", re.I
+)
+
+# A surname and an end boundary keep a longer organisation or title intact.
+_NAME_FIELD = (
+    r"(?:我叫做?|(?<!公司)(?<![機机][構构])"
+    r"(?:姓名|名字|全名|中文名|英文名|(?:本人|我[嘅個的]?)名)(?:叫做?)?)"
+)
+_CHINESE_NAME = re.compile(
+    rf"(?:{_NAME_FIELD}|收件人|收[貨货]人|[聯联][絡络]人|我[係是]|本人叫?){_FIELD_SEP}"
+    r"(?!阿[爸媽妈哥姐弟妹爺爷婆公姨叔嬸婶仔女])"
+    rf"((?:{_COMPOUND}|欧阳|司马|[{_SURNAME}趙赵鄺冼陈黄张刘吴郑马罗杨许谢叶冯邓钟萧谭陆苏卢孙龙])"
+    rf"(?!{_ORG_TAIL}|{_ROLE}|银行|经理|职员|[議议][員员會会]|氏|師傅|女士|[記记長长](?=$|\W))"
+    r"[\u3400-\u9fff]{1,2}?|阿[\u3400-\u9fff])"
+    rf"(?=$|\W|先生|女士|小姐|太太|{_PARTICLE}|我?(?:生日|出[生世]|電話|住址|地址|住喺))"
+)
+_LATIN_WORD = (
+    r"(?!(?i:bank|company|co|corp(?:oration)?|inc|ltd|limited|group|holdings?|trading|school|university|hospital"
+    r"|police|services?|centre|center|department|association|foundation)\b)"
+    r"(?:[A-Z][a-z]{1,24}|[A-Z]{2,24})(?:[-'’][A-Za-z]{1,16})?"
+)
+_LATIN_NAME = re.compile(
+    rf"(?:{_NAME_FIELD}|(?i:{_W_BEFORE}my (?:full )?name is|^(?:full )?name[ \t]*:)){_FIELD_SEP}"
+    rf"({_LATIN_WORD}(?:[ \t]+{_LATIN_WORD}){{1,3}})(?=[ \t]*(?:$|[.,;!?。；！？\n]))",
+    re.M,
+)
+
+# Require a numbered street or a unit. A district or building name alone is ambiguous.
+_ADDRESS_FIELD = (
+    r"(?:住址|地址|[我家]住[喺在]?|屋企[喺在係是]|(?<![記记])住[喺在]|(?<!\w)住"
+    rf"|{_W_BEFORE}(?i:address(?: is)?|I live at))"
+)
+_BUILDING_NUMBER = r"(?:\d{1,5}[A-Za-z]?|[零一二三四五六七八九十百廿兩两]{1,6})"
+_UNIT = rf"(?:第\s*)?(?:{_BUILDING_NUMBER}|[A-Za-z甲乙丙丁])\s*(?:座|幢|棟|栋|樓|楼|層|层|室|單位|单元|/[Ff])"
+_PLACE = r"[\u3400-\u9fff][\u3400-\u9fff \t]{0,24}"
+_STREET = (
+    rf"{_PLACE}(?:街|路|道[東东西南北中]?|巷|里|圍|围|徑|径|段|村|邨)\s*"
+    rf"{_BUILDING_NUMBER}(?:[-至]{_BUILDING_NUMBER})?\s*[號号](?![碼码])"
+)
+_ADDRESS = re.compile(
+    rf"{_ADDRESS_FIELD}{_FIELD_SEP}"
+    rf"((?:{_STREET}(?:\s*{_PLACE}(?:大廈|大厦|中心|樓|楼|閣|阁|苑|園|园))?"
+    rf"|{_PLACE}\s*{_UNIT})(?:,?\s*{_UNIT}){{0,4}}(?:\s*地下)?)"
+)
+_LATIN_ADDRESS = re.compile(
+    rf"{_ADDRESS_FIELD}{_FIELD_SEP}"
+    r"((?:(?:flat|unit) [a-z\d]{1,5},?\s+)?(?:\d{1,3}/f,?\s+)?"
+    r"\d{1,5}[a-z]?(?:[ \t]+[a-z][a-z'’-]{0,24}){1,4}[ \t]+"
+    r"(?:street|st|road|rd|lane|avenue|ave|drive|way)\b(?: (?:central|east|west|north|south))?)",
+    re.I,
+)
+_FIELD_RULES = (
+    ("birth", _BIRTH_FIELD),
+    ("birth", _BORN_AFTER),
+    ("name", _CHINESE_NAME),
+    ("name", _LATIN_NAME),
+    ("address", _ADDRESS),
+    ("address", _LATIN_ADDRESS),
+)
+# Fold only full-width ASCII, one code point for one, so offsets stay valid.
+_WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+
+
+def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:
+    """Union explicit fields with successful head output before converting offsets."""
+    folded = text.translate(_WIDTH_FOLD)
+    extra = []
+    for label, pattern in _FIELD_RULES:
+        extra.extend(_spans_from_regex(folded, pattern, label, 1))
+    if extra:
+        model_spans = merge_mask_spans(model_spans + _drop_order_reference_spans(folded, extra))
+    return _to_utf16_spans(text, model_spans)
+
+
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _NON_BMP = re.compile(r"[\U00010000-\U0010ffff]")
 
