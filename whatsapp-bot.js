@@ -129,10 +129,10 @@ function incomingMessageId(msg) {
 
 /**
  * @param {WhatsAppMessage} msg
- * @param {{transport: BotTransport, recentContext?: any, editedFrom?: string|null}} deps
+ * @param {{transport: BotTransport, recentContext?: any, editedFrom?: string|null, isCurrent?: () => boolean}} deps
  * @returns {Promise<void>}
  */
-async function recordOwnMessage(msg, { transport, recentContext, editedFrom = null }) {
+async function recordOwnMessage(msg, { transport, recentContext, editedFrom = null, isCurrent }) {
   if (!recentContext) return;
   let chat;
   try {
@@ -148,6 +148,7 @@ async function recordOwnMessage(msg, { transport, recentContext, editedFrom = nu
       if (await isSelfChatId(transport, chatId)) return;
     } catch {}
   }
+  if (isCurrent && !isCurrent()) return;
   recordOutgoingMessage(
     {
       type: msg.type,
@@ -400,7 +401,8 @@ function attachHandlers(transport, deps) {
   const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
-  let loggedOut = false;
+  const initialOwner = selfWid(transport);
+  let loggedOut = !initialOwner;
 
   /** @type {Array<{ replay: () => Promise<unknown>, done: () => void }>} */
   const heldBeforeReady = [];
@@ -421,10 +423,12 @@ function attachHandlers(transport, deps) {
   }
 
   // Work started in one linked session must not reach the next one, even for the same number.
-  function session() {
+  function session({ operatorWork = false } = {}) {
     const owner = selfWid(transport);
+    const sessionId = transport.getSessionId?.();
     const started = generation;
-    const current = () => !loggedOut && generation === started && selfWid(transport) === owner;
+    const current = () => Boolean(owner) && !loggedOut && generation === started &&
+      owner === activeAccountId && selfWid(transport) === owner && transport.getSessionId?.() === sessionId;
     const check = () => {
       if (!current()) throw new Error('WhatsApp account changed');
     };
@@ -434,12 +438,14 @@ function attachHandlers(transport, deps) {
       get(target, key) {
         const value = target[key];
         if (typeof value !== 'function') return value;
+        if (key === 'getSelfWid') return () => current() ? owner : null;
         return (...args) => {
           check();
           const result = value.apply(target, args);
           if (key !== 'sendPoll') return result;
           return Promise.resolve(result).then((sent) => {
             if (!current()) {
+              if (operatorWork) check();
               const pollId = messageIdOf(sent);
               if (!pollId) check();
               latePolls.add(pollId);
@@ -449,8 +455,16 @@ function attachHandlers(transport, deps) {
         };
       },
     });
+    // A name write may finish after the backing store has changed accounts.
+    const names = deps.botContactNames;
     return {
       ...deps,
+      botContactNames: names && {
+        wrote: (contact) => current() && names.wrote(contact),
+        wroteForNumber: (...args) => current() && names.wroteForNumber(...args),
+        record: (...args) => current() && names.record(...args),
+        forget: (...args) => current() && names.forget(...args),
+      },
       transport: client,
       isCurrent: current,
       /** @param {string} pollId */
@@ -464,7 +478,8 @@ function attachHandlers(transport, deps) {
   }
   /** @type {Map<string, Promise<unknown>>} */
   const arrivals = new Map();
-  let setupInFlight = false;
+  /** @type {number|null} */
+  let setupInFlight = null;
   /**
    * @param {WhatsAppMessage} msg
    * @param {{bypassLlmCooldown?: boolean, editedFrom?: string|null}} [options]
@@ -522,6 +537,7 @@ function attachHandlers(transport, deps) {
   }
 
   const accountScopedStores = [
+    deps.operator,
     deps.recentContext,
     deps.reviewQueue,
     deps.llmCooldownStore,
@@ -530,13 +546,11 @@ function attachHandlers(transport, deps) {
   ];
 
   /** @type {string|null} */
-  let activeAccountId =
-    typeof deps.recentContext?.accountId === 'function'
-      ? deps.recentContext.accountId()
-      : null;
+  let activeAccountId = deps.recentContext?.accountId?.() || initialOwner;
   if (activeAccountId) {
     setAccountOnStores(accountScopedStores, activeAccountId);
   }
+  if (!initialOwner) deps.operator?.setAccount?.(null);
 
   function clearPendingSetupPoll() {
     try {
@@ -604,25 +618,30 @@ function attachHandlers(transport, deps) {
   }
 
   let connected = false;
+  let activeSessionId = transport.getSessionId?.();
 
   /** @param {{ reviewCardsReleased?: boolean }} [options] */
   function runOperatorSetup({ reviewCardsReleased } = {}) {
-    if (setupInFlight || !deps.operator) return;
-    setupInFlight = true;
+    if (setupInFlight === generation || !deps.operator) return;
+    const { transport: client, isCurrent } = session({ operatorWork: true });
+    if (!isCurrent()) return;
+    const started = generation;
+    setupInFlight = started;
     (async () => {
-      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
-      else await sendSetupReminderIfDue(transport, deps.operator);
+      if (deps.operator.needsSetup()) await sendSetupPoll(client, deps.operator);
+      else await sendSetupReminderIfDue(client, deps.operator);
+      if (!isCurrent()) return;
       const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
       if (deps.reviewQueue && deps.pacer && released) {
-        await resendReviewPolls(transport, deps.reviewQueue, deps.pacer);
-        await sendReviewRemindersIfDue(transport, deps.reviewQueue, deps.pacer);
+        await resendReviewPolls(client, deps.reviewQueue, deps.pacer);
+        if (isCurrent()) await sendReviewRemindersIfDue(client, deps.reviewQueue, deps.pacer);
       }
     })()
       .catch((err) => {
         log.error('operator setup failed', { error: err.message });
       })
       .finally(() => {
-        setupInFlight = false;
+        if (setupInFlight === started) setupInFlight = null;
       });
   }
 
@@ -648,9 +667,12 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('ready', () => {
-    loggedOut = false;
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    const sessionId = transport.getSessionId?.();
+    if (activeSessionId !== sessionId) generation++;
+    activeSessionId = sessionId;
+    loggedOut = !currentAccountId;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       generation++;
       deps.recentContext?.clear?.();
@@ -660,10 +682,12 @@ function attachHandlers(transport, deps) {
     if (currentAccountId) {
       activeAccountId = currentAccountId;
       setAccountOnStores(accountScopedStores, currentAccountId);
+    } else {
+      clearSessionContextOnLogout();
     }
     const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
     log.ok('WhatsApp client ready');
-    connected = true;
+    connected = Boolean(currentAccountId);
     runOperatorSetup({ reviewCardsReleased });
     const held = heldBeforeReady.splice(0);
     if (!currentAccountId) {
@@ -704,8 +728,7 @@ function attachHandlers(transport, deps) {
     if (loggedOut) return holdUntilReady(() => handleEdit(msg, newBody, prevBody));
     if (msg && msg.fromMe) {
       await recordOwnMessage(msg, {
-        ...deps,
-        transport,
+        ...session({ operatorWork: true }),
         editedFrom: typeof prevBody === 'string' ? prevBody : null,
       });
       return;
@@ -745,9 +768,10 @@ function attachHandlers(transport, deps) {
   transport.on('message_create', async (msg) => {
     try {
       if (!msg.fromMe) return;
-      const { isCurrent } = session();
-      await recordOwnMessage(msg, { ...deps, transport });
-      if (deps.operator) await handleSelfMessage(msg, { transport, ...deps, isCurrent });
+      const event = session({ operatorWork: true });
+      if (!event.isCurrent()) return;
+      await recordOwnMessage(msg, event);
+      if (deps.operator && event.isCurrent()) await handleSelfMessage(msg, event);
     } catch (err) {
       log.error('self chat handler failed', { error: err.message });
     }
@@ -755,6 +779,7 @@ function attachHandlers(transport, deps) {
 
   transport.on('chat_archived', (chat, archived, wasArchived) => {
     // The bot only ever archives, so a chat leaving the archive is the user overruling it.
+    if (loggedOut || selfWid(transport) !== activeAccountId) return;
     if (archived !== false || wasArchived !== true || !chat || chat.isGroup) return;
     const chatId = serializedId(chat.id);
     if (!chatId || !deps.userRestoredChats) return;
@@ -765,7 +790,8 @@ function attachHandlers(transport, deps) {
   transport.on('vote_update', async (vote) => {
     try {
       if (!deps.operator || !deps.reviewQueue) return;
-      await handleVoteUpdate(vote, { transport, ...deps });
+      const event = session({ operatorWork: true });
+      if (event.isCurrent()) await handleVoteUpdate(vote, event);
     } catch (err) {
       log.error('vote handler failed', { error: err.message });
     }
@@ -774,6 +800,8 @@ function attachHandlers(transport, deps) {
   transport.on('disconnected', (reason) => {
     if (isLogoutDisconnectReason(reason)) {
       clearSessionContextOnLogout();
+    } else {
+      generation++;
     }
     connected = false;
     log.warn('disconnected', { reason });

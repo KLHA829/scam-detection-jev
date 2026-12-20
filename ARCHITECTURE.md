@@ -94,6 +94,12 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    can never act. Automatic mode executes the decision and sends a receipt.
    All WhatsApp writes are paced serially (`lib/wa-actions.js`,
    `lib/action-pacer.js`, `WA_ACTION_GAP_MS` default 3 s).
+   A saved mode, setup polls and reminder counts belong to a single linked
+   WhatsApp account. Older preferences without a verified account require
+   a fresh choice. An explicit `OPERATOR_MODE` pin applies to the installation.
+   Rebuild the bridge together with the adapter. Authenticated health and
+   ready events supply a new `sessionId` on each connection. The bridge
+   rejects writes with a missing or stale `X-WA-Session` header (HTTP 409).
    `lib/llm-review-cooldown.js` skips ordinary re-review for
    `LLM_REVIEW_COOLDOWN_MS` (default 10 min) after a deferred or successful
    archive verdict; curated malicious-host hits bypass the cooldown.

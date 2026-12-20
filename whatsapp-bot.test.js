@@ -661,6 +661,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport.getSelfWid());
     operator.rememberSetupPoll('old-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -683,11 +684,14 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport1.getSelfWid());
     operator.rememberSetupPoll('chosen-poll-id');
     operator.choose('auto');
     attachHandlers(transport1, { operator });
     transport1.emit('ready');
     transport1.emit('qr', 'relink-qr');
+    assert.equal(operator.setupPollId(), null);
+    transport1.emit('ready');
     assert.equal(operator.setupPollId(), 'chosen-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -773,7 +777,10 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const { attachHandlers } = require('./whatsapp-bot');
     const filePath = path.join(dir, 'operator-mode.json');
-    fs.writeFileSync(filePath, JSON.stringify({ mode: 'guided', setupPollId: 'saved-poll-1' }));
+    const owner = '85211111111@c.us';
+    fs.writeFileSync(filePath, JSON.stringify({
+      version: 2, byAccount: { [owner]: { mode: 'guided', setupPollId: 'saved-poll-1' } },
+    }));
 
     let failCount = 1;
     const origReadFileSync = fs.readFileSync;
@@ -806,7 +813,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(pollsSent.length, 0);
     assert.equal(operator.mode(), 'guided');
     assert.equal(operator.setupPollId(), 'saved-poll-1');
-    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8'));
+    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
   });

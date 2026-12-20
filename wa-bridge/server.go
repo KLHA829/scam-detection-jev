@@ -15,6 +15,8 @@ import (
 
 const maxJSONBodyBytes = 1 << 20
 
+type writeSessionKey struct{}
+
 type HealthStatus struct {
 	OK             bool   `json:"ok"`
 	State          string `json:"state"`
@@ -23,6 +25,7 @@ type HealthStatus struct {
 	ContactsSynced bool   `json:"contactsSynced"`
 	SelfWid        string `json:"selfWid,omitempty"`
 	SelfLid        string `json:"selfLid,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
 	// StoreID identifies the bridge database (and its event journal) across restarts.
 	StoreID string `json:"storeId,omitempty"`
 }
@@ -87,6 +90,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		if !hasValidAuth(r) {
 			status.SelfWid = ""
 			status.SelfLid = ""
+			status.SessionID = ""
 			status.StoreID = ""
 		}
 		writeJSON(w, http.StatusOK, status)
@@ -101,6 +105,10 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 			if !hasValidAuth(r) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
+			}
+			// Preserve even an absent precondition so an outdated adapter cannot write.
+			if r.Method != http.MethodGet {
+				r = r.WithContext(context.WithValue(r.Context(), writeSessionKey{}, r.Header.Get("X-WA-Session")))
 			}
 			h(w, r)
 		}
@@ -388,6 +396,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 
 var (
 	errNotReady       = errors.New("whatsapp client not ready")
+	errSessionChanged = errors.New("whatsapp session changed")
 	errBadRequest     = errors.New("bad request")
 	errNotFound       = errors.New("not found")
 	errNotForwardable = errors.New("message cannot be forwarded")
@@ -395,6 +404,8 @@ var (
 
 func statusForError(err error) int {
 	switch {
+	case errors.Is(err, errSessionChanged):
+		return http.StatusConflict
 	case errors.Is(err, errBadRequest):
 		return http.StatusBadRequest
 	case errors.Is(err, errNotFound):
