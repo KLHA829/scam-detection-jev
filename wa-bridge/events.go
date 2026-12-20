@@ -36,10 +36,11 @@ var gapReplayableEventTypes = map[string]bool{
 }
 
 type BridgeEvent struct {
-	ID   string `json:"id,omitempty"`
-	Seq  uint64 `json:"seq,omitempty"`
-	Type string `json:"type"`
-	Data any    `json:"data,omitempty"`
+	ID         string `json:"id,omitempty"`
+	Seq        uint64 `json:"seq,omitempty"`
+	Type       string `json:"type"`
+	Data       any    `json:"data,omitempty"`
+	Superseded bool   `json:"superseded,omitempty"`
 }
 
 type EventHub struct {
@@ -348,6 +349,14 @@ func (h *EventHub) SubscribeWithCursor(buffer int, cursor string) (<-chan Bridge
 	}
 	ch := make(chan BridgeEvent, len(replay)+buffer)
 	for _, evt := range replay {
+		// Keep cursor order, but an earlier connection transition must not
+		// invalidate work already running against the current ready session.
+		if h.ready != nil && evt.Seq < h.ready.Seq {
+			switch evt.Type {
+			case "disconnected", "auth_failure", "authenticated", "ready":
+				evt.Superseded = true
+			}
+		}
 		ch <- evt
 	}
 	if ok {

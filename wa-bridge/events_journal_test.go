@@ -292,4 +292,11 @@ func TestEventHubHoldsSameEpochResumeAfterDisconnectUntilReady(t *testing.T) {
 	if fmt.Sprint(types) != "[vote_update disconnected ready]" {
 		t.Fatalf("expected [vote_update disconnected ready], got %v", types)
 	}
+	if got[0].Superseded || !got[1].Superseded || got[2].Superseded {
+		t.Fatalf("only the historical disconnect may be superseded: %+v", got)
+	}
+	hub.Publish(BridgeEvent{Type: "disconnected", Data: map[string]any{"reason": "net"}})
+	if live, _ := drainEvents(t, resumed); len(live) != 1 || live[0].Superseded {
+		t.Fatalf("a live disconnect must still invalidate the session: %+v", live)
+	}
 }
