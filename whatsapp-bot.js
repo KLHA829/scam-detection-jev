@@ -33,6 +33,7 @@ const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
 const { serializedId, messageIdOf } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
+const { createImageShadow } = require('./lib/image-shadow');
 const {
   selfWid,
   sendActionNotice,
@@ -102,6 +103,7 @@ const {
 
 /**
  * @typedef {Object} WhatsAppMessage
+ * @property {boolean} [hasImage]
  * @property {any} [id]
  * @property {boolean} [fromMe]
  * @property {string} [type]
@@ -394,6 +396,7 @@ const PRE_READY_HOLD_MAX = 200;
  * @returns {void}
  */
 function attachHandlers(transport, deps) {
+  const observeImage = createImageShadow(deps.env || process.env);
   const inFlight = new Map();
   let generation = 0;
   let loggedOut = false;
@@ -482,7 +485,17 @@ function attachHandlers(transport, deps) {
     const queued = before.then(() => mine);
     arrivals.set(key, queued);
     try {
-      return await handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      const result = await handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      if (observeImage && msg.hasImage && id && key && options?.editedFrom === undefined &&
+          result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
+        const hashImage = event.transport.hashImage;
+        void observeImage(
+          () => hashImage(id, key, 'shadow'),
+          event.isCurrent,
+          () => deps.llmCooldownStore?.get(key),
+        );
+      }
+      return result;
     } finally {
       releaseTurn();
       if (arrivals.get(key) === queued) arrivals.delete(key);
