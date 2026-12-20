@@ -11,7 +11,7 @@ const {
   processIncomingMessage,
   recordOutgoingMessage,
 } = require('./lib/handle-incoming');
-const { resolveRealNumber, phoneLookupId } = require('./lib/lid');
+const { resolveRealNumber, phoneLookupId, verifiedChatAlias, isLidId } = require('./lib/lid');
 const { createLlmReviewConfig } = require('./lib/llm-review');
 const {
   contextLlmEnabled,
@@ -239,12 +239,32 @@ async function handleWaMessage(msg, {
   const readSender = async (senderContact) =>
     senderContact ? loadSenderContact(transport, { senderId, contact: senderContact, botContactNames }) : null;
   const sender = await readSender(contact);
-  const listName = chatListName(sender || contact, msg);
+  const checkAlias = userRestoredChats && isCurrent() && selfWid(transport);
+  const { alias, conflict } = checkAlias
+    ? await verifiedChatAlias(transport, chatId)
+    : { alias: null, conflict: false };
+  if (!isCurrent()) return null;
+  const matchesChat = (id) => !id || id === chatId || id === alias;
+  const uncertain = conflict || (checkAlias && isLidId(chatId) && !alias) ||
+    (alias && ![senderId, contactId, serializedId(sender?.id)].every(matchesChat));
+  if (alias && !uncertain) {
+    // Discover a counterpart that was missing at restore time or in a legacy file.
+    if (userRestoredChats.has?.(chatId)) userRestoredChats.record(alias);
+    else if (userRestoredChats.has?.(alias)) userRestoredChats.record(chatId);
+    inbound?.bindAlias(alias);
+    if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
+  }
+  const restored = () => Boolean(userRestoredChats &&
+    (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const listName = chatListName(uncertain ? contact : sender || contact, msg);
   if (inbound) {
     inbound.listName = listName;
     if (chatId !== (msg.chatId || msg.from)) inbound.writable = false;
   }
-  const refreshSender = async () => readSender(await loadMessageContact(msg));
+  const refreshSender = async () => {
+    const live = await readSender(await loadMessageContact(msg));
+    return alias && !matchesChat(serializedId(live?.id)) ? null : live;
+  };
 
   // Contact lookups finish in any order; the chat still sees messages in arrival order.
   await waitTurn();
@@ -260,8 +280,8 @@ async function handleWaMessage(msg, {
       body: msg.body || '',
       isForwarded: msg.isForwarded === true,
       chatId,
-      savedContact: savedContactStatus(sender, botContactNames),
-      userRestored: Boolean(userRestoredChats && userRestoredChats.isProtected(chatId)),
+      savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
+      userRestored: restored(),
       messageId: incomingMessageId(msg),
     },
     {
@@ -272,7 +292,9 @@ async function handleWaMessage(msg, {
       contextLlm,
       recentContext,
       resolveNumber: async () => {
-        const resolved = await resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact);
+        if (uncertain && isLidId(chatId)) return { digits: null, unresolvedLid: true };
+        const phone = isLidId(chatId) && alias ? alias : phoneLookupId(chatId, contactId);
+        const resolved = await resolveRealNumber(transport, phone, contact);
         if (inbound) inbound.digits = resolved.digits;
         return resolved;
       },
@@ -291,7 +313,7 @@ async function handleWaMessage(msg, {
       liveState: () => ({
         operatorMode: operator ? operator.mode() : 'auto',
         holdBlock: operator ? operator.awaitingChoice() : false,
-        userRestored: Boolean(userRestoredChats && userRestoredChats.isProtected(chatId)),
+        userRestored: restored(),
       }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
@@ -347,6 +369,7 @@ async function handleWaMessage(msg, {
         }),
     },
   ).finally(releaseTurn);
+  if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
   // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
   if (inbound?.attempt?.attempting) return result;
   if (inbound && !inbound.writable && !inbound.attempt && ['archive', 'block'].includes(result?.decision?.action)) {
@@ -534,7 +557,7 @@ function attachHandlers(transport, deps) {
     if (!owner || loggedOut) return;
     const event = session({ operatorWork: true });
     for (const row of decisions.interrupted(owner)) {
-      if (onlyKey && row.key !== onlyKey) continue;
+      if (onlyKey && row.key !== onlyKey && row.aliasKey !== onlyKey) continue;
       if (!event.isCurrent() || !decisions.isPending(row) || recovering.has(row.key) || activeRevisions.get(row.key)?.()) continue;
       recovering.add(row.key);
       try {
@@ -868,18 +891,24 @@ function attachHandlers(transport, deps) {
     }
   });
 
-  transport.on('chat_archived', (chat, archived, wasArchived) => {
+  transport.on('chat_archived', async (chat, archived, wasArchived) => {
     // The bot only ever archives, so a chat leaving the archive is the user overruling it.
     if (loggedOut || selfWid(transport) !== activeAccountId) return;
     if (archived !== false || wasArchived !== true || !chat || chat.isGroup) return;
     const chatId = serializedId(chat.id);
-    if (!chatId || loggedOut || !selfWid(transport)) return;
-    for (const revision of inFlight.values()) {
-      const { inbound } = revision;
-      if (revision.current() && inbound.chatId === chatId && inbound.attempt) inbound.restored = true;
-    }
+    if (!chatId) return;
+    const record = (id) => {
+      for (const revision of inFlight.values()) {
+        const { inbound } = revision;
+        if (revision.current() && inbound.chatId === id && inbound.attempt) inbound.restored = true;
+      }
+      deps.userRestoredChats?.record(id);
+    };
+    record(chatId);
     if (!deps.userRestoredChats) return;
-    deps.userRestoredChats.record(chatId);
+    const event = session();
+    const { alias } = await verifiedChatAlias(event.transport, chatId);
+    if (alias && event.isCurrent()) record(alias);
     log.info('chat restored by user; model verdicts only alert from now on', { chatId });
   });
 
