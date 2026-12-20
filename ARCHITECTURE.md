@@ -79,9 +79,9 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    operator mode is configured. While the first-run setup poll is
    unanswered (`whatsapp-bot.js` passes `holdBlock` from
    `operator.awaitingChoice()`), `lib/handle-incoming.js` downgrades a
-   block to the automatic archive path (`heldBlock`) — nobody is blocked
-   automatically before setup. Guided mode still waits for operator
-   approval. Models never auto-block.
+   block to an archive recommendation (`heldBlock`) for owner review.
+   Pending setup and guided mode both withhold automatic changes,
+   including applying or clearing contact names. Models never auto-block.
 7. **Operator policy** (`lib/operator-mode.js`, `lib/review-queue.js`,
    `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
    unknown saved status (unresolved `@lid`, failed contact sync),

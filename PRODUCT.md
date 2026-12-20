@@ -53,10 +53,9 @@ Documented behavior the product must deliver:
 4. Auto-block **only** the narrow case: unsaved contact + current-message
    curated malicious-host URL + AI-confirmed archive/scam recommendation +
    an operator mode already chosen (`OPERATOR_MODE` set, or the first
-   self-chat setup poll answered). Before setup that same case is
-   downgraded to the automatic archive path — nobody is blocked
-   automatically; guided mode still waits for operator approval on the
-   review card.
+   self-chat setup poll answered). Before setup and in guided mode,
+   the bot asks before changing a chat and leaves contact names alone
+   unless the owner explicitly chooses a block.
 5. Give the operator a local audit trail: self-chat review cards, receipts
    with chat name and phone, `blocks.jsonl`, and operator commands
    (`unblock` / `list` / `help`).
