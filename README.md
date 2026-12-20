@@ -115,11 +115,19 @@ Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored);
 
 ### Optional offline Cantonese TTS worker
 
-The worker generates WAV audio on CPU with [canto-tts-nano](https://huggingface.co/typangaa/canto-tts-nano) (Apache 2.0). It is **off by default**. When opted in, the bot can send a separate self-chat voice note for the guided card's generated `AI 點睇` explanation only, after the text and poll. The guide must pass a second local privacy check; unsafe or unavailable audio is skipped without changing the written review. It does not read the forwarded message, poll choices or automatic receipts. Install the optional SDK in a Python 3.11+ virtual environment, then download the pinned upstream snapshot once (about 764 MB). Neither CI nor offline startup downloads a model.
+The worker generates mono WAV audio on CPU with [JyutVoice ONNX](https://huggingface.co/hon9kon9ize/JyutVoice). It is **off by default**. The self-trained acoustic weights are [research-only](https://huggingface.co/hon9kon9ize/JyutVoice/blob/ac21b3874bd8abac0986080c71ffdb8adbfc56ae/LICENSE); **commercial and other non-research use require prior written permission** from the author. The upstream runtime and CosyVoice2 components use Apache 2.0; the bundled `yue-high-1` reference clip is from Mozilla Common Voice Cantonese (CC0).
+
+When opted in, the bot can send a separate self-chat voice note for the guided card's generated `AI 點睇` explanation only, after the text and poll. The guide must pass a second local privacy check; unsafe or unavailable audio is skipped without changing the written review. It does not read the forwarded message, poll choices or automatic receipts.
+
+In a dedicated Python 3.11 virtual environment, download the pinned runtime and about 430 MiB of ONNX weights once, then install the runtime dependencies. Neither CI nor worker startup downloads a model.
 
 ```bash
-python -m pip install canto-tts==0.1.4
+python -m pip install huggingface_hub
 OPERATOR_TTS_PYTHON=python bash scripts/download_canto_tts_model.sh
+python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r models/jyutvoice/runtime/api/requirements.txt
+python -m pip install https://github.com/indiejoseph/WeTextProcessing/archive/ae36e7c2781ff79373610d0158f195e25690c4b0.zip
+python -m nltk.downloader cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng
 OPERATOR_TTS_ENABLED=1 python canto_tts_serve.py
 # In another terminal:
 curl http://127.0.0.1:8768/health
@@ -135,13 +143,13 @@ Export these settings in the worker shell; the worker does not read `.env`. The 
 | --- | --- | --- |
 | `OPERATOR_TTS_ENABLED` | `0` | Set to `1` to opt in to both the worker and the client. |
 | `OPERATOR_TTS_PORT` | `8768` | Loopback port for both the worker and the client; separate from the standalone WhatsApp bridge on 8767. |
-| `OPERATOR_TTS_MODEL_DIR` | `models/canto-tts-nano` | Local model directory (relative to the repository root or absolute). |
+| `OPERATOR_TTS_MODEL_DIR` | `models/jyutvoice` | Local runtime and model directory (relative to the repository root or absolute). |
 | `OPERATOR_TTS_THREADS` | `4` | ONNX CPU thread count. |
 | `OPERATOR_TTS_MAX_CHARS` | `160` | Maximum Unicode code points before number expansion. |
 | `OPERATOR_TTS_MAX_BODY_BYTES` | `4096` | Maximum HTTP JSON body size. |
-| `OPERATOR_TTS_MAX_FRAMES` | `375` | Generation budget; reaching it returns HTTP 422 instead of partial audio. |
+| `OPERATOR_TTS_MAX_FRAMES` | `1500` | 20 ms acoustic frames (30 seconds); at or above the limit returns HTTP 422 before decoding instead of partial audio. |
 | `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
-| `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS synthesis timeout and overall guided voice-note budget. |
+| `OPERATOR_TTS_TIMEOUT_MS` | `15000` | JS synthesis timeout and overall guided voice-note budget. The example sets 60000 for CPU synthesis. |
 | `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |
 
 The WhatsApp transport exposes `sendVoiceNote(chatId, wav)` as a separate primitive. The bridge accepts raw `audio/wav` on authenticated loopback `POST /v1/send/voice-note?chatId=…` and verifies the destination against the paired account before encoding or uploading. It accepts at most 6 MiB and 30 seconds of audio, converts to mono Ogg/Opus using FFmpeg with libopus, and sends an actual WhatsApp voice note. Install FFmpeg in the bridge environment to use this method; it is not required for other bridge operations. No operator text is read or sent automatically by this transport.

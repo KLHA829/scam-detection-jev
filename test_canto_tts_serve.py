@@ -1,7 +1,5 @@
 import io
 import json
-import os
-import sys
 import unittest
 import wave
 from http.client import HTTPConnection
@@ -9,9 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
-from unittest.mock import patch
 
-from canto_tts_serve import FrameLimitReached, make_server, wav_synthesizer
+from canto_tts_serve import FrameLimitReached, bounded_acoustic, make_server, wav_synthesizer
 
 
 class CantoneseWorkerTest(unittest.TestCase):
@@ -49,7 +46,7 @@ class CantoneseWorkerTest(unittest.TestCase):
     def test_health_and_wav(self):
         status, _, payload = self.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertTrue(json.loads(payload)["ok"])
+        self.assertEqual(json.loads(payload), {"ok": True, "model": "jyutvoice"})
         status, mime, payload = self.request(
             "POST", "/v1/synthesize", json.dumps({"text": "打 18222 或 ９２，開 WhatsApp"})
         )
@@ -87,25 +84,29 @@ class CantoneseWorkerTest(unittest.TestCase):
 
 class WavSynthesizerTest(unittest.TestCase):
     def test_rejects_generation_at_budget_regardless_of_codec_output(self):
-        runtime = SimpleNamespace(generate_audio_frames=lambda count: [None] * count)
+        def acoustic(count):
+            return SimpleNamespace(mu_y=SimpleNamespace(shape=(1, 80, count)))
+
+        predict = bounded_acoustic(acoustic, max_frames=4)
         decoded = []
 
-        def synthesize(text, path, *, max_new_frames):
-            frames = runtime.generate_audio_frames(max_new_frames if text == "capped" else int(text))
-            decoded.append(len(frames))
-            with wave.open(path, "wb") as wav:
-                wav.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-                wav.writeframes(b"\x00" * (len(frames) * 1920 * 4))
+        def synthesize(count):
+            frames = predict(count).mu_y.shape[-1]
+            decoded.append(frames)
+            output = io.BytesIO()
+            with wave.open(output, "wb") as wav:
+                wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                wav.writeframes(b"\x00" * (frames * 480 * 2))
+            return output.getvalue()
 
-        model = SimpleNamespace(synthesize=synthesize, _backend=SimpleNamespace(_runtime=runtime))
-        sdk = SimpleNamespace(CantoTTS=lambda **_kwargs: model)
-        with TemporaryDirectory() as directory, patch.dict(sys.modules, {"canto_tts": sdk}), patch.dict(os.environ):
-            model_dir = Path(directory)
-            (model_dir / "browser_poc_manifest.json").touch()
-            stub = wav_synthesizer(model_dir, threads=1, max_frames=4)
-            with self.assertRaises(FrameLimitReached):
-                stub("capped")
-            for count in (2, 3):
-                with self.subTest(count=count), wave.open(io.BytesIO(stub(str(count)))) as wav:
-                    self.assertEqual(wav.getnframes(), count * 1920)
-            self.assertEqual(decoded, [2, 3])
+        for count in (4, 5):
+            with self.subTest(count=count), self.assertRaises(FrameLimitReached):
+                synthesize(count)
+        for count in (2, 3):
+            with self.subTest(count=count), wave.open(io.BytesIO(synthesize(count))) as wav:
+                self.assertEqual(wav.getnframes(), count * 480)
+        self.assertEqual(decoded, [2, 3])
+
+    def test_missing_model_fails_without_importing_runtime(self):
+        with TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, "local JyutVoice setup missing"):
+            wav_synthesizer(Path(directory), threads=1, max_frames=4)

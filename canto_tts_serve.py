@@ -5,13 +5,14 @@ import os
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Lock
 
 
 ROOT = Path(__file__).resolve().parent
 DIGITS = str.maketrans("0123456789０１２３４５６７８９", "零一二三四五六七八九" * 2)
+MODEL = "jyutvoice"
 
 
 class FrameLimitReached(Exception):
@@ -29,30 +30,71 @@ def speech_text(text):
     return re.sub(r"[0-9０-９]+", lambda match: " ".join(match[0].translate(DIGITS)), text)
 
 
-def wav_synthesizer(model_dir, threads, max_frames):
-    if not (model_dir / "browser_poc_manifest.json").is_file():
-        raise ValueError("local Cantonese model missing; run scripts/download_canto_tts_model.sh")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    from canto_tts import CantoTTS
-
-    model = CantoTTS(checkpoint=str(model_dir), backend="onnx", thread_count=threads)
-    runtime = model._backend._runtime
-    generate_audio_frames = runtime.generate_audio_frames
-
-    def generate_complete_frames(*args, **kwargs):
-        frames = generate_audio_frames(*args, **kwargs)
-        # canto-tts 0.1.4 stops before the budget only when generation signals EOS.
-        if len(frames) >= max_frames:
+def bounded_acoustic(acoustic, max_frames):
+    def predict(*args, **kwargs):
+        result = acoustic(*args, **kwargs)
+        if result.mu_y.shape[-1] >= max_frames:
             raise FrameLimitReached()
-        return frames
+        return result
 
-    runtime.generate_audio_frames = generate_complete_frames
+    return predict
+
+
+def wav_synthesizer(model_dir, threads, max_frames):
+    acoustic_dir = model_dir / "onnx_models"
+    runtime_dir = model_dir / "runtime"
+    if not (acoustic_dir / "manifest.json").is_file() or not (runtime_dir / "jyutvoice").is_dir():
+        raise ValueError("local JyutVoice setup missing; follow the README and run scripts/download_canto_tts_model.sh")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    import nltk
+    # g2p_en attempts downloads on import if these archives are absent.
+    try:
+        nltk.data.find("corpora/cmudict.zip")
+        nltk.data.find("taggers/averaged_perceptron_tagger.zip")
+        nltk.data.find("taggers/averaged_perceptron_tagger_eng/")
+    except LookupError as error:
+        raise ValueError("local NLTK data missing; follow the JyutVoice setup in the README") from error
+
+    sys.path.insert(0, str(runtime_dir))
+    import soundfile
+    import torch
+    import torchaudio
+    from jyutvoice.utils.onnx_infer import (
+        OUTPUT_SAMPLE_RATE,
+        extract_spk_embedding,
+        load_decoder_and_vocoder,
+        prepare_text,
+        synthesise_wave,
+        to_16k_mono,
+    )
+    from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
+
+    torch.set_num_threads(threads)
+    device = torch.device("cpu")
+    pretrained_dir = model_dir / "pretrained_models"
+    acoustic = OnnxAcousticModel(str(acoustic_dir), threads=threads)
+    predict = bounded_acoustic(acoustic, max_frames)
+    decoder, speaker_layer, vocoder = load_decoder_and_vocoder(
+        str(runtime_dir / "configs/onnx_infer.yaml"), "onnx", str(pretrained_dir), device, threads=threads,
+    )
+    speaker_model = load_session(str(pretrained_dir / "campplus.onnx"), threads=1)
+    reference, rate = torchaudio.load(str(runtime_dir / "playground/voices/yue-high-1.wav"))
+    with torch.no_grad():
+        embedding = torch.nn.functional.normalize(
+            extract_spk_embedding(speaker_model, to_16k_mono(reference, rate)), dim=1,
+        )
+        speaker = speaker_layer(embedding)
 
     def synthesize(text):
-        with TemporaryDirectory(prefix="canto-tts-") as scratch:
-            path = Path(scratch) / "speech.wav"
-            model.synthesize(text, str(path), max_new_frames=max_frames)
-            return path.read_bytes()
+        tokens = text_tokens(prepare_text(text), add_blank=acoustic.add_blank)
+        audio, _ = synthesise_wave(
+            predict, decoder, vocoder, embedding, speaker, tokens, device=device, seed=1234, length_scale=1.15,
+        )
+        output = BytesIO()
+        soundfile.write(output, audio.squeeze(0).cpu().numpy(), OUTPUT_SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        return output.getvalue()
 
     return synthesize
 
@@ -90,7 +132,7 @@ def make_server(port, synthesize, *, max_chars, max_body_bytes, read_timeout):
                 return self.reply(403, {"error": "local requests only"})
             if self.path != "/health":
                 return self.reply(404, {"error": "not found"})
-            return self.reply(200, {"ok": True, "model": "canto-tts-nano"})
+            return self.reply(200, {"ok": True, "model": MODEL})
 
         def do_POST(self):
             if not self.local_request():
@@ -141,7 +183,7 @@ def main():
         print("Cantonese TTS disabled; set OPERATOR_TTS_ENABLED=1 to start.")
         return
     try:
-        model_dir = ROOT / Path(os.environ.get("OPERATOR_TTS_MODEL_DIR", "models/canto-tts-nano")).expanduser()
+        model_dir = ROOT / Path(os.environ.get("OPERATOR_TTS_MODEL_DIR", "models/jyutvoice")).expanduser()
         port = positive_env("OPERATOR_TTS_PORT", 8768)
         if port > 65535:
             raise ValueError("OPERATOR_TTS_PORT must be at most 65535")
@@ -151,7 +193,7 @@ def main():
         synthesize = wav_synthesizer(
             model_dir,
             positive_env("OPERATOR_TTS_THREADS", 4),
-            positive_env("OPERATOR_TTS_MAX_FRAMES", 375),
+            positive_env("OPERATOR_TTS_MAX_FRAMES", 1500),
         )
         with make_server(port, synthesize, max_chars=max_chars,
                          max_body_bytes=max_body_bytes, read_timeout=read_timeout) as server:
