@@ -417,8 +417,7 @@ async function handleWaMessage(msg, {
         return sent;
       },
     });
-    if (inbound && delivered?.warningOnly && isCurrent()) inbound.receiptSent = true;
-    if (delivered && delivered.pollId && isCurrent()) {
+    if ((delivered?.warningOnly || delivered?.pollId) && isCurrent()) {
       if (inbound) inbound.receiptSent = true;
       if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
