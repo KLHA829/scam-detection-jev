@@ -38,6 +38,7 @@ models/*.bin
 models/*.safetensors
 models/*.onnx
 models/canto-tts-*/
+/models/jyutvoice/
 !models/README.md
 data/corpus/raw/
 
