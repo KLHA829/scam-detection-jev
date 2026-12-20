@@ -73,8 +73,8 @@ func TestEventHubRecoversEventsAcrossBridgeRestart(t *testing.T) {
 	if gap, _ := got[0].Data.(map[string]any); gap["complete"] != true || gap["recovered"] != 1 {
 		t.Fatalf("expected complete gap recovering the pre-restart DM, got %+v", gap)
 	}
-	if got[1].ID == "" || got[1].ID == cursor.ID {
-		t.Fatalf("recovered events must keep their original cursor id, got %q", got[1].ID)
+	if got[1].Type != "ready" || got[1].ID != "" || got[2].ID == "" || got[2].ID == cursor.ID {
+		t.Fatalf("expected a cursorless session snapshot then a recovered event with its original cursor, got %+v", got)
 	}
 	ids := messageIDs(got)
 	if len(ids) != 2 || ids[0] != "scam-dm-before-crash" || ids[1] != "dm-after-restart" {
@@ -144,8 +144,8 @@ func TestEventHubHoldsGapReplayUntilBridgeIsReady(t *testing.T) {
 		types = append(types, evt.Type)
 	}
 	ids := messageIDs(got)
-	if fmt.Sprint(types) != "[replay_gap message message ready]" || fmt.Sprint(ids) != "[unblock-vote-before-crash live-dm-before-ready]" {
-		t.Fatalf("expected gap, recovered event, then the new run in order, got %v %v", types, ids)
+	if fmt.Sprint(types) != "[replay_gap ready message message ready]" || got[1].ID != "" || fmt.Sprint(ids) != "[unblock-vote-before-crash live-dm-before-ready]" {
+		t.Fatalf("expected gap, ready snapshot, recovered event, then the new run in order, got %v %v", types, ids)
 	}
 }
 
@@ -289,10 +289,11 @@ func TestEventHubHoldsSameEpochResumeAfterDisconnectUntilReady(t *testing.T) {
 	for _, evt := range got {
 		types = append(types, evt.Type)
 	}
-	if fmt.Sprint(types) != "[vote_update disconnected ready]" {
-		t.Fatalf("expected [vote_update disconnected ready], got %v", types)
+	if fmt.Sprint(types) != "[ready vote_update disconnected ready]" || got[0].ID != "" ||
+		got[0].Data.(map[string]any)["selfWid"] != "85299990000@c.us" {
+		t.Fatalf("expected a cursorless owner snapshot before the vote, got %+v", got)
 	}
-	if got[0].Superseded || !got[1].Superseded || got[2].Superseded {
+	if got[0].Superseded || got[1].Superseded || !got[2].Superseded || got[3].Superseded {
 		t.Fatalf("only the historical disconnect may be superseded: %+v", got)
 	}
 	hub.Publish(BridgeEvent{Type: "disconnected", Data: map[string]any{"reason": "net"}})
