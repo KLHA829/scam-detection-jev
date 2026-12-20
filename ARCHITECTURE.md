@@ -66,8 +66,10 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    needs `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`). Only the
    context path adds a first-message gate (`applyContextLlmDecision`): on a
    first message from an unsaved sender it also needs `strong: true` or a
-   current-message malicious-host match; the fallback schema has no
-   `strong` field and archives on a `scam` label meeting confidence. A
+   current-message malicious-host match. When this gate holds a confident
+   `archive` or `block` verdict, `warnFirstContact` sends local advice to
+   self-chat without opening a poll or starting a cooldown. The fallback
+   schema has no `strong` field and archives on a `scam` label meeting confidence. A
    non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）`
    (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count
    as saved contacts; a confident context `no_action` with `pitch: false`
