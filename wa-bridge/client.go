@@ -504,19 +504,23 @@ func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context, resetAccoun
 		oldCli.Disconnect()
 	}
 	if resetAccountState {
+		var newStoreID string
 		if b.store != nil {
-			newStoreID, err := b.store.ResetAccountState(ctx)
+			var err error
+			newStoreID, err = b.store.ResetAccountState(ctx)
 			if err != nil {
 				return fmt.Errorf("reset bridge account state: %w", err)
 			}
-			b.mu.Lock()
-			b.storeID = newStoreID
-			b.mu.Unlock()
 		}
 		if b.hub != nil {
 			if err := b.hub.ResetForNewSession(ctx); err != nil {
 				return fmt.Errorf("reset event hub for new session: %w", err)
 			}
+		}
+		if newStoreID != "" {
+			b.mu.Lock()
+			b.storeID = newStoreID
+			b.mu.Unlock()
 		}
 	}
 	if b.container == nil {
@@ -773,13 +777,21 @@ func (b *WhatsmeowBridge) Close() error {
 		b.cancel()
 	}
 	if cli := b.currentClient(); cli != nil {
+		// Drain callbacks before certifying the final journal sequence.
+		cli.RemoveEventHandlers()
 		cli.Disconnect()
 	}
 	b.pairingWG.Wait()
-	if b.db != nil {
-		return b.db.Close()
+	var journalErr error
+	if b.hub != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+		journalErr = b.hub.CloseJournal(ctx)
+		cancel()
 	}
-	return nil
+	if b.db != nil {
+		return errors.Join(journalErr, b.db.Close())
+	}
+	return journalErr
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -950,6 +962,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 			b.readyEmitted = true
 		}
 		isLoggedIn := b.loggedIn
+		storeID := b.storeID
 		b.mu.Unlock()
 
 		if isLoggedIn {
@@ -963,6 +976,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 				Data: map[string]any{
 					"selfWid": selfWid,
 					"selfLid": selfLid,
+					"storeId": storeID,
 				},
 			})
 		}

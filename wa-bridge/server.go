@@ -114,14 +114,25 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		}
 		lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 
+		storeID := backend.Health().StoreID
+		if expected := r.Header.Get("X-WA-Bridge-Store-Id"); expected != "" && expected != storeID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
+			return
+		}
+		ch, cancel := backend.Events().SubscribeWithCursor(maxReplayEvents+64, lastEventID)
+		defer cancel()
+		if storeID != backend.Health().StoreID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
+			return
+		}
+		if storeID != "" {
+			w.Header().Set("X-WA-Bridge-Store-Id", storeID)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
-
-		ch, cancel := backend.Events().SubscribeWithCursor(maxReplayEvents+64, lastEventID)
-		defer cancel()
 
 		keepalive := time.NewTicker(20 * time.Second)
 		defer keepalive.Stop()
@@ -136,12 +147,15 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 				}
 				flusher.Flush()
 			case evt, open := <-ch:
-				if !open {
+				if !open || storeID != backend.Health().StoreID {
 					return
 				}
 				payload, err := json.Marshal(evt)
 				if err != nil {
-					continue
+					gap := replayGap("invalid_event", false)
+					gap.ID = evt.ID
+					evt = gap
+					payload, _ = json.Marshal(evt)
 				}
 				var writeErr error
 				if evt.ID != "" {

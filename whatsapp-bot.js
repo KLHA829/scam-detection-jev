@@ -407,10 +407,12 @@ function attachHandlers(transport, deps) {
   const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
-  let loggedOut = false;
+  let loggedOut = !selfWid(transport);
 
-  /** @type {Array<{ replay: () => Promise<unknown>, done: () => void }>} */
+  /** @type {Array<{ owner: string|null, replay: () => Promise<unknown>, done: () => void }>} */
   const heldBeforeReady = [];
+  /** @type {string|null|undefined} */
+  let missedBeforeReady;
 
   /**
    * Holds an event until `ready` names the account this new session belongs to.
@@ -419,11 +421,12 @@ function attachHandlers(transport, deps) {
    */
   function holdUntilReady(replay) {
     if (heldBeforeReady.length >= PRE_READY_HOLD_MAX) {
-      heldBeforeReady.shift()?.done();
-      log.warn('too many messages before WhatsApp ready; dropped the oldest');
+      if (missedBeforeReady === undefined) log.warn('messages exceeded the pre-ready hold; coverage uncertain');
+      missedBeforeReady = selfWid(transport);
+      return Promise.resolve({ skipped: 'replay_gap' });
     }
     return new Promise((done) => {
-      heldBeforeReady.push({ replay, done: () => done({ skipped: 'not_ready' }) });
+      heldBeforeReady.push({ owner: selfWid(transport), replay, done: () => done({ skipped: 'not_ready' }) });
     });
   }
 
@@ -600,6 +603,7 @@ function attachHandlers(transport, deps) {
     screening.disconnect(true);
     generation++;
     loggedOut = true;
+    missedBeforeReady = undefined;
     for (const held of heldBeforeReady.splice(0)) held.done();
     holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
@@ -657,32 +661,43 @@ function attachHandlers(transport, deps) {
     log.error('auth failure', m);
   });
 
+  transport.on('replay_gap', screening.replayGap);
+
   transport.on('ready', () => {
-    loggedOut = false;
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    if (!currentAccountId) {
+      connected = false;
+      loggedOut = true;
+      screening.disconnect();
+      return;
+    }
+    loggedOut = false;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
       generation++;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
     }
-    if (currentAccountId) {
-      activeAccountId = currentAccountId;
-      setAccountOnStores(accountScopedStores, currentAccountId);
-    }
-    const reviewCardsReleased = currentAccountId ? releaseReviewCards() : false;
+    activeAccountId = currentAccountId;
+    setAccountOnStores(accountScopedStores, currentAccountId);
+    const reviewCardsReleased = releaseReviewCards();
     log.ok('WhatsApp client ready');
     connected = true;
     screening.ready(currentAccountId);
     runOperatorSetup({ reviewCardsReleased });
     const held = heldBeforeReady.splice(0);
-    if (!currentAccountId) {
-      if (held.length) log.warn('WhatsApp account unknown at ready; dropped messages held before it', { count: held.length });
-      for (const { done } of held) done();
-      return;
+    // A direct callback outside the journaled adapter carries no store ID.
+    // Only a matching known account can safely claim it.
+    if (missedBeforeReady === currentAccountId || missedBeforeReady === null || held.some(({ owner }) => !owner)) {
+      screening.replayGap({});
     }
-    for (const { replay, done } of held) {
+    missedBeforeReady = undefined;
+    for (const { owner, replay, done } of held) {
+      if (owner !== currentAccountId) {
+        done();
+        continue;
+      }
       replay()
         .catch((err) => {
           log.error('held message handler failed', { error: err.message });

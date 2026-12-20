@@ -3298,6 +3298,7 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	backend := &fakeBackend{
 		hub: NewEventHub(),
 		health: HealthStatus{
+			StoreID:        "current-store",
 			OK:             true,
 			State:          "ready",
 			Connected:      true,
@@ -3425,11 +3426,21 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	defer cancel()
 	sseReq, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/v1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer secret-token")
+	sseReq.Header.Set("X-WA-Bridge-Store-Id", "old-store")
+	stale, err := http.DefaultClient.Do(sseReq)
+	if err != nil || stale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale store must refresh health before streaming, got (%v, %v)", stale, err)
+	}
+	_ = stale.Body.Close()
+	sseReq.Header.Set("X-WA-Bridge-Store-Id", backend.health.StoreID)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	if err != nil || sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/events = (%v, %v)", sseResp, err)
 	}
 	defer func() { _ = sseResp.Body.Close() }()
+	if got := sseResp.Header.Get("X-WA-Bridge-Store-Id"); got != backend.health.StoreID {
+		t.Fatalf("SSE response store = %q", got)
+	}
 
 	scanner := bufio.NewScanner(sseResp.Body)
 	var lines []string

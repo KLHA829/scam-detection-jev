@@ -92,6 +92,10 @@ When masking or review fails, the bot sends one notice and reports the affected 
 
 The bridge sends a heartbeat every 20 seconds. After three missed heartbeats with no events, the bot reconnects using its last committed cursor. When events or heartbeats return and WhatsApp is ready, the same owner gets one self-chat message with the times to check for missed messages. This reports a possible gap even if replay succeeded.
 
+If the bridge cannot account for all messages, self-chat asks the owner to reread the affected messages. When the start time is unknown it says 「有啲訊息可能漏咗檢查。請睇返最近收到嘅訊息。」 The latest gap stays in **狀態** after new checks succeed and across restarts with the same owner and store.
+
+The bridge holds chat events until it knows the linked account. It uses a 256-event memory buffer and a bounded SQLite journal to resume that owner's stream. A missing cursor after possible delivery, a change of store or an interrupted write can leave a gap. The bot skips actions that might already have run. Keep the cursor file with the bridge database when restarting.
+
 <details>
 <summary>Local Setup (Windows / macOS / Linux)</summary>
 
@@ -238,7 +242,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
 | `WA_BRIDGE_TOKEN` | Empty | Required bearer token when connecting to an external `wa-bridge`; auto-generated when `WA_BRIDGE_AUTO_START=1` leaves it unset. |
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
-| `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | Persisted SSE replay cursor and handled self-message IDs for the `whatsmeow` adapter. |
+| `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | SSE cursor, pending event IDs, owner fingerprint, latest recovery notice and handled self-message IDs for the `whatsmeow` adapter. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
 | `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
