@@ -543,6 +543,8 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const card = (pollId) => ({ pollId, messageId: `dm-${pollId}`, chatId: 'x@c.us', listName: '陳生', digits: '+852 9123 4567', createdAt: old });
     const deps = (name) => ({
+      maskClient: createStubJevlikeClient(),
+      llmReview: { enabled: true, apiUrl: 'http://llm.test/v1', fetchImpl: llmChatResponse({ action: 'no_action', confidence: 0.99 }) },
       operator: createOperatorState({ env: { OPERATOR_MODE: 'guided' }, filePath: path.join(dir, `${name}-mode.json`) }),
       reviewQueue: createReviewQueue({ filePath: path.join(dir, `${name}-queue.json`) }),
       pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),

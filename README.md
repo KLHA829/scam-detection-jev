@@ -110,11 +110,18 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 
 ## Run the worker and the bot
 
+Before starting the bot, set `LLM_REVIEW_API_URL` to your chosen OpenAI-compatible HTTP(S) endpoint, select `LLM_REVIEW_MODEL` and supply a key if your provider requires one. The example leaves the endpoint blank. The owner can still save a handling preference when screening is off or unavailable.
+
+In WhatsApp self-chat, tap **睇檢查狀態** or type **狀態** or **status**. The reply shows the handling preference and the last successful check in Hong Kong time. A check counts only after an incoming message passes local masking and gets a usable verdict at the configured minimum confidence. Skipped, uncertain and failed reviews cannot establish readiness.
+
+When masking or review fails, the bot sends one notice and reports the affected interval on the next successful check. It retries failed notices while connected. These observations stay in memory for the linked session. During quiet periods the last check can be old, and a stopped bot cannot send self-chat updates.
+
 <details>
 <summary>Local Setup (Windows / macOS / Linux)</summary>
 
 ```bash
 cp .env.example .env
+# Edit .env to set the review endpoint and model before starting the bot.
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
@@ -148,6 +155,7 @@ The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-
 docker build -t scam-detection-jev .
 mkdir -p wa-data
 docker run --rm -it \
+  --env-file .env \
   -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
   -v "$(pwd)/wa-data:/data" \
   scam-detection-jev
@@ -167,6 +175,7 @@ Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev
 cp .env.example .env
+# 先喺 .env 填好 LLM_REVIEW_API_URL 同 LLM_REVIEW_MODEL，按需要設定金鑰。
 python3.11 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -182,6 +191,8 @@ curl -s localhost:8766/health
 curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
 npm start
 ```
+
+揀好處理方式之後，喺 WhatsApp 同自己嘅對話撳「睇檢查狀態」，就會見到上次幾時成功檢查訊息。檢查中斷同恢復嗰陣，機械人會喺呢度提你。冇提醒唔代表安全。
 
 掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
 

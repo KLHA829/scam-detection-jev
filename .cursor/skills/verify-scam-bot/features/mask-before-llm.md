@@ -4,6 +4,7 @@ Before any chat-API call, the bot asks jevlike `POST /v1/mask` which characters 
 
 ## Sub-features
 
+- `screening-status` runs the production handlers with mocked dependencies in `lib/screening-status.test.js`. Check the blank sample configuration, a saved mode, and 「睇檢查狀態」 in self-chat. For both review paths the drive requires a masked verdict, one outage notice across repeated errors and one recovery interval after a fresh success. Run `npm test -- lib/screening-status.test.js` for failed sends, concurrent checks and account changes.
 - `mask-http` returns one span row per input message from the stub.
 - `mask-xxx` replaces a Hong Kong phone and a 我係 name with typed tokens (`<PHONE_1>`, `<NAME_1>`) and leaves the lure word 驗證碼 visible.
 - `mask-incomplete` skips the chat API when the mask throws, is short a row, or has a non-integer span. The DM is not archived or blocked because the mask failed.
