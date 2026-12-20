@@ -86,24 +86,26 @@ class CantoneseWorkerTest(unittest.TestCase):
 
 
 class WavSynthesizerTest(unittest.TestCase):
-    def test_rejects_wav_at_generation_budget_but_keeps_shorter_wav(self):
+    def test_rejects_generation_at_budget_regardless_of_codec_output(self):
+        runtime = SimpleNamespace(generate_audio_frames=lambda count: [None] * count)
+        decoded = []
+
         def synthesize(text, path, *, max_new_frames):
-            frames = max_new_frames if text == "capped" else max_new_frames - 1
+            frames = runtime.generate_audio_frames(max_new_frames if text == "capped" else int(text))
+            decoded.append(len(frames))
             with wave.open(path, "wb") as wav:
                 wav.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-                wav.writeframes(b"\x00" * (frames * 3840 * 4))
+                wav.writeframes(b"\x00" * (len(frames) * 1920 * 4))
 
-        sdk = SimpleNamespace(CantoTTS=lambda **_kwargs: SimpleNamespace(synthesize=synthesize))
+        model = SimpleNamespace(synthesize=synthesize, _backend=SimpleNamespace(_runtime=runtime))
+        sdk = SimpleNamespace(CantoTTS=lambda **_kwargs: model)
         with TemporaryDirectory() as directory, patch.dict(sys.modules, {"canto_tts": sdk}), patch.dict(os.environ):
             model_dir = Path(directory)
-            (model_dir / "browser_poc_manifest.json").write_text(
-                '{"model_files":{"codec_meta":"codec.json"}}', encoding="utf-8"
-            )
-            (model_dir / "codec.json").write_text(
-                '{"codec_config":{"sample_rate":48000,"downsample_rate":3840}}', encoding="utf-8"
-            )
-            stub = wav_synthesizer(model_dir, threads=1, max_frames=2)
+            (model_dir / "browser_poc_manifest.json").touch()
+            stub = wav_synthesizer(model_dir, threads=1, max_frames=4)
             with self.assertRaises(FrameLimitReached):
                 stub("capped")
-            with wave.open(io.BytesIO(stub("complete"))) as wav:
-                self.assertEqual(wav.getnframes(), 3840)
+            for count in (2, 3):
+                with self.subTest(count=count), wave.open(io.BytesIO(stub(str(count)))) as wav:
+                    self.assertEqual(wav.getnframes(), count * 1920)
+            self.assertEqual(decoded, [2, 3])
