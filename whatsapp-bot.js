@@ -383,15 +383,9 @@ async function handleWaMessage(msg, {
       llmReview,
       listName,
       pacer,
-      reviewQueue: inbound && reviewQueue ? {
-        ...reviewQueue,
-        add(row) {
-          const registered = reviewQueue.add(row);
-          inbound.undoQueued = true;
-          return registered;
-        },
-      } : reviewQueue,
+      reviewQueue,
     });
+    if (inbound && notice?.pollId) inbound.undoQueued = true;
     if (notice?.explanation) result.explanation = notice.explanation;
   }
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
