@@ -743,6 +743,36 @@ class LabelMetricTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("JEVLIKE_API_KEY", proc.stderr)
 
+    def test_main_prints_bilingual_recovery_on_missing_or_incompatible_model(self):
+        import io
+        import pickle
+        import sys
+        import zipfile
+
+        for exc, zh_needle, en_needle in (
+            (FileNotFoundError("missing.pt"), "搵唔到本機遮罩模型", "download_pii_mask_ckpt.sh"),
+            (ValueError("bad checkpoint"), "唔相容", "JEVLIKE_CKPT_FORCE=1"),
+            (RuntimeError("torch mismatch"), "唔相容", "incompatible"),
+            (ImportError("no onnxruntime"), "唔相容", "onnxruntime"),
+            (pickle.UnpicklingError("truncated"), "損壞", "$env:JEVLIKE_CKPT_FORCE"),
+            (EOFError("unexpected eof"), "損壞", "JEVLIKE_CKPT_FORCE=1"),
+            (zipfile.BadZipFile("not a zip"), "損壞", "$env:JEVLIKE_CKPT_FORCE"),
+        ):
+            stderr_buf = io.StringIO()
+            with (
+                self.subTest(exc=type(exc).__name__),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "load_runtime", side_effect=exc),
+                patch.object(serve, "ThreadingHTTPServer") as mock_server,
+                patch.object(sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaises(type(exc)):
+                    serve.main()
+                mock_server.assert_not_called()
+                out = stderr_buf.getvalue()
+                self.assertIn(zh_needle, out)
+                self.assertIn(en_needle, out)
+
 
 class HeadStateTests(unittest.TestCase):
     def test_strips_encoder_and_head_prefix(self):
