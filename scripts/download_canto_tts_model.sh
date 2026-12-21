@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 MODEL_DIR="${OPERATOR_TTS_MODEL_DIR:-models/jyutvoice}"
+case "$MODEL_DIR" in
+    "~"|"~/"*) MODEL_DIR="${HOME}${MODEL_DIR#\~}" ;;
+esac
 RUNTIME_REVISION=6cb5266be13531efab6db2800ac18bb00c6e512d
 mkdir -p "$MODEL_DIR/runtime"
 curl --fail --silent --show-error --location \
