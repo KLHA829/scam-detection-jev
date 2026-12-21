@@ -95,11 +95,28 @@ _DEVICE = None
 _MASK_LOCK = threading.Lock()
 _MASK_HEAD = None
 _MASK_THRESHOLD = 0.5
+_MASK_TEMPERATURE = 1.0
 _MASK_CFG: dict | None = None
 _MASK_PATH: Path | None = None
 _MASK_OPTION_CACHE = None
 _BACKEND: str | None = None
 DEFAULT_MASK_CKPT = ROOT / "models" / "jevlike_hf_pii_mask.pt"
+
+
+def resolve_mask_temperature(config: dict | None) -> float:
+    """Optional positive finite calibration temperature from checkpoint config."""
+    if not config or "temperature" not in config or config["temperature"] is None:
+        return 1.0
+    raw = config["temperature"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"invalid mask temperature: {raw!r} (expected positive finite number)")
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"invalid mask temperature: {raw!r} (expected positive finite number)") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"invalid mask temperature: {raw!r} (expected positive finite number)")
+    return value
 
 
 def resolve_backend() -> str:
@@ -397,6 +414,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
             raise RuntimeError(f"missing ONNX cache artifact: {artifact}")
 
     config = dict(head_meta.get("config") or {})
+    temperature = resolve_mask_temperature(config)
     if config.get("hf_model") and config["hf_model"] != encoder:
         print(
             f"[WARN] overriding checkpoint encoder {config['hf_model']} -> {encoder}",
@@ -474,6 +492,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         "encoder_id": tokenizer_meta.get("encoder_id") or encoder,
         "device": "cpu",
         "threshold": float(config.get("mask_threshold", 0.5)),
+        "temperature": temperature,
         "config": config,
         "rank": rank,
     }
@@ -504,6 +523,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     config = dict(payload.get("config") or {})
     if config.get("task") != "pii_mask":
         raise ValueError(f"{path} is not a pii_mask checkpoint")
+    temperature = resolve_mask_temperature(config)
     head_state = head_state_from_checkpoint(payload["state_dict"])
 
     encoder = (
@@ -561,6 +581,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
         "encoder_id": encoder,
         "device": device,
         "threshold": float(config.get("mask_threshold", 0.5)),
+        "temperature": temperature,
         "config": config,
         "rank": rank,
     }
@@ -568,7 +589,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
 
 def load_runtime() -> None:
     global _ENCODER, _TOKENIZER, _ENCODER_ID, _DEVICE
-    global _MASK_HEAD, _MASK_THRESHOLD, _MASK_CFG, _MASK_PATH, _MASK_OPTION_CACHE, _BACKEND
+    global _MASK_HEAD, _MASK_THRESHOLD, _MASK_TEMPERATURE, _MASK_CFG, _MASK_PATH, _MASK_OPTION_CACHE, _BACKEND
 
     path = resolve_mask_checkpoint()
     backend = resolve_backend()
@@ -601,6 +622,7 @@ def load_runtime() -> None:
     _DEVICE = runtime["device"]
     _MASK_HEAD = runtime["head"]
     _MASK_THRESHOLD = runtime["threshold"]
+    _MASK_TEMPERATURE = runtime["temperature"]
     _MASK_CFG = runtime["config"]
     _MASK_PATH = path
     _MASK_OPTION_CACHE = None
@@ -610,7 +632,7 @@ def load_runtime() -> None:
     print(
         f"[OK] pii mask worker loaded checkpoint={path} encoder={_ENCODER_ID} "
         f"device={_DEVICE} backend={_BACKEND} context_tokens={runtime['config'].get('context_tokens')} "
-        f"threshold={_MASK_THRESHOLD} rank={runtime['rank']}",
+        f"threshold={_MASK_THRESHOLD} temperature={_MASK_TEMPERATURE} rank={runtime['rank']}",
         flush=True,
     )
 
@@ -790,6 +812,8 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
             context_hidden = _ENCODER(batch_ids, batch_mask)
             logits = _MASK_HEAD.mask_option_logits_np(context_hidden, pooled)
             del context_hidden
+            if _MASK_TEMPERATURE != 1.0:
+                logits = logits / _MASK_TEMPERATURE
             probabilities = _MASK_HEAD.sigmoid(logits)
             for row, win_idx in enumerate(chunk_indices):
                 item = windows[win_idx]
@@ -945,6 +969,8 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
                     attention_mask=batch_mask.to(_DEVICE),
                 ).last_hidden_state
                 logits = mask_option_logits(_MASK_HEAD, context_hidden, pooled)
+                if _MASK_TEMPERATURE != 1.0:
+                    logits = logits / _MASK_TEMPERATURE
                 probabilities = torch.sigmoid(logits).detach().cpu()
                 for row, win_idx in enumerate(chunk_indices):
                     item = windows[win_idx]
@@ -1034,6 +1060,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pii_mask": _MASK_HEAD is not None,
                 "pii_mask_checkpoint": None if _MASK_PATH is None else str(_MASK_PATH),
                 "pii_mask_threshold": _MASK_THRESHOLD if _MASK_HEAD is not None else None,
+                "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
                 "backend": _BACKEND,
             },
         )
