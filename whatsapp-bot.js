@@ -674,18 +674,18 @@ function attachHandlers(transport, deps) {
     if (activeSessionId !== sessionId) generation++;
     activeSessionId = sessionId;
     loggedOut = !currentAccountId;
-    if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+    const switchedAccount = Boolean(currentAccountId && activeAccountId && currentAccountId !== activeAccountId);
+    if (switchedAccount) {
       generation++;
       deps.recentContext?.clear?.();
-      clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
       setAccountOnStores(accountScopedStores, currentAccountId);
-      // A cold QR screen has no owner to clear until now. Pairing erased
-      // the bridge's old poll options, so send an answerable question.
-      if (relinked) clearPendingSetupPoll();
+      // A cold QR screen has no owner to clear until now, and a direct account
+      // switch must clear the incoming owner's expired poll rather than the old one.
+      if (relinked || switchedAccount) clearPendingSetupPoll();
     } else {
       clearSessionContextOnLogout();
     }
