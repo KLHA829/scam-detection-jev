@@ -112,7 +112,8 @@ func TestImageCollectionRequiresDirectLiveSelfText(t *testing.T) {
 	me := types.NewJID("77", types.DefaultUserServer)
 	b.client.Store.ID = &me
 	b.images = &imageService{collect: true, recent: make(map[imageRequest]imageTicket)}
-	ch, cancel := b.hub.SubscribeWithCursor(10, "")
+	b.hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": canonicalJID(me)}})
+	ch, cancel := b.hub.SubscribeWithCursor(10, b.hub.ready.ID)
 	defer cancel()
 	text := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 		Text: proto.String("收錄詐騙圖"), ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("image")},
@@ -323,7 +324,8 @@ func TestImageHashRouteAndReplayPrivacy(t *testing.T) {
 	self := types.NewJID("77", types.DefaultUserServer)
 	bridge.client.Store.ID = &self
 	bridge.images = &imageService{shadow: true, recent: make(map[imageRequest]imageTicket)}
-	ch, cancel := bridge.hub.SubscribeWithCursor(4, "")
+	bridge.hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": canonicalJID(self)}})
+	ch, cancel := bridge.hub.SubscribeWithCursor(4, bridge.hub.ready.ID)
 	defer cancel()
 	img := testImage([]byte("image"))
 	receive(bridge, "msg", &waE2E.Message{ImageMessage: img})
