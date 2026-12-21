@@ -302,7 +302,7 @@ _MONTH_EN = (
 _DAY_EN = r"\d{1,2}(?:st|nd|rd|th)?"
 _BIRTH_VALUE = (
     rf"{_YEAR}\s*年(?:\s*{_MONTH_DAY})?|{_MONTH_DAY}"
-    rf"|{_DAY_EN} +{_MONTH_EN} +{_YEAR}|{_MONTH_EN} +{_DAY_EN},? +{_YEAR}"
+    rf"|{_DAY_EN} +{_MONTH_EN} +{_YEAR}|{_MONTH_EN} +{_DAY_EN}(?:, +|，\s*| +){_YEAR}"
     rf"|{_YEAR}[-./]\d{{1,2}}[-./]\d{{1,2}}|\d{{1,2}}[-./]\d{{1,2}}[-./](?:{_YEAR}|\d{{2}})"
     rf"|{_YEAR}[-/]\d{{1,2}}|\d{{1,2}}/\d{{1,2}}"
     rf"|{_YEAR}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|{_YEAR}"
@@ -362,7 +362,7 @@ _ADDRESS = re.compile(
 )
 _LATIN_ADDRESS = re.compile(
     rf"{_ADDRESS_FIELD}{_FIELD_SEP}"
-    r"((?:(?:flat|unit) [a-z\d]{1,5},?\s+)?(?:\d{1,3}/f,?\s+)?"
+    r"((?:(?:flat|unit) [a-z\d]{1,5}(?:,\s+|，\s*|\s+))?(?:\d{1,3}/f(?:,\s+|，\s*|\s+))?"
     r"\d{1,5}[a-z]?(?:[ \t]+[a-z][a-z'’-]{0,24}){1,4}[ \t]+"
     r"(?:street|st|road|rd|lane|avenue|ave|drive|way)\b(?: (?:central|east|west|north|south))?)",
     re.I,
