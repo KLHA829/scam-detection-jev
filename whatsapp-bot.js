@@ -587,6 +587,14 @@ function attachHandlers(transport, deps) {
       accountId, chatId: key, messageId: id,
       editedBody: options ? msg.body || '' : null,
       reviewQueue: deps.reviewQueue,
+      onAlias(peerSource, peerKey) {
+        if (!options || !peerSource) return;
+        const peer = inFlight.get(peerSource);
+        if (peer && peer !== revision && peer.key !== peerKey) {
+          peer.edited = true;
+          if (peer.current() && !peer.inbound.attempt) decisions.complete(peer.key);
+        }
+      },
     });
     const source = id && inbound.source;
     const prior = source && inFlight.get(source);
@@ -602,13 +610,14 @@ function attachHandlers(transport, deps) {
     const event = session({ inbound });
     const revision = {
       inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      edited: false,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
     };
     if (source) {
       inFlight.set(source, revision);
       activeRevisions.set(inbound.key, event.isCurrent);
     }
-    const isEdited = () => Boolean(source) && inFlight.get(source) !== revision;
+    const isEdited = () => revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
     const isCurrent = () => event.isCurrent() && !isEdited();
     const chatKey = JSON.stringify([accountId, key]);
     const before = arrivals.get(chatKey) || Promise.resolve();
