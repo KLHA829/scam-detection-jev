@@ -357,13 +357,15 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
   function reviewAndGuideFetch(prompts) {
     return async (_url, options) => {
       prompts.push(JSON.parse(options.body));
+      if (prompts.at(-1).messages[0].content.includes('Cantonese')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"guide":"verification_code"}' } }] }));
+      }
       return llmChatResponse({
         action: 'archive',
         pitch: false,
         strong: true,
         confidence: 0.95,
         reason: 'otp request',
-        guide: '呢句催你交驗證碼。用官方渠道核實。',
       })();
     };
   }
@@ -460,9 +462,11 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     assert.equal(out.decision.action, 'archive');
     assert.equal(out.archived, true);
     assert.deepEqual(events, ['archive']);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 2);
     assert.match(String(sent[0]), /已封存，未封鎖/);
+    assert.match(sent[1], /AI 點睇.*可能.*驗證碼/);
   });
 
   it('masks each body once across context review and the guided review card', async (t) => {
@@ -483,10 +487,13 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     });
     assert.equal(out.deferred, true);
     assert.equal(out.decision.action, 'archive');
-    assert.deepEqual(events, ['forward']);
+    assert.deepEqual(events, []);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /AI 點睇/);
+    assert.equal(sent.length, 3);
+    assert.match(sent[0], /^先停一停/);
+    assert.match(sent[1].name, /點處理/);
+    assert.match(sent[2], /AI 點睇.*可能.*驗證碼/);
   });
 });
 
@@ -536,6 +543,8 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const card = (pollId) => ({ pollId, messageId: `dm-${pollId}`, chatId: 'x@c.us', listName: '陳生', digits: '+852 9123 4567', createdAt: old });
     const deps = (name) => ({
+      maskClient: createStubJevlikeClient(),
+      llmReview: { enabled: true, apiUrl: 'http://llm.test/v1', fetchImpl: llmChatResponse({ action: 'no_action', confidence: 0.99 }) },
       operator: createOperatorState({ env: { OPERATOR_MODE: 'guided' }, filePath: path.join(dir, `${name}-mode.json`) }),
       reviewQueue: createReviewQueue({ filePath: path.join(dir, `${name}-queue.json`) }),
       pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
@@ -661,6 +670,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport.getSelfWid());
     operator.rememberSetupPoll('old-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -683,11 +693,14 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport1.getSelfWid());
     operator.rememberSetupPoll('chosen-poll-id');
     operator.choose('auto');
     attachHandlers(transport1, { operator });
     transport1.emit('ready');
     transport1.emit('qr', 'relink-qr');
+    assert.equal(operator.setupPollId(), null);
+    transport1.emit('ready');
     assert.equal(operator.setupPollId(), 'chosen-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -773,7 +786,10 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const { attachHandlers } = require('./whatsapp-bot');
     const filePath = path.join(dir, 'operator-mode.json');
-    fs.writeFileSync(filePath, JSON.stringify({ mode: 'guided', setupPollId: 'saved-poll-1' }));
+    const owner = '85211111111@c.us';
+    fs.writeFileSync(filePath, JSON.stringify({
+      version: 2, byAccount: { [owner]: { mode: 'guided', setupPollId: 'saved-poll-1' } },
+    }));
 
     let failCount = 1;
     const origReadFileSync = fs.readFileSync;
@@ -806,7 +822,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(pollsSent.length, 0);
     assert.equal(operator.mode(), 'guided');
     assert.equal(operator.setupPollId(), 'saved-poll-1');
-    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8'));
+    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
   });

@@ -3294,10 +3294,54 @@ func (f *fakeBackend) DeleteContactLabel(_ context.Context, phone, expectedName 
 	return nil
 }
 
+func TestBridgeWritesRequireCurrentSession(t *testing.T) {
+	sends := 0
+	b := &WhatsmeowBridge{
+		connected: true, loggedIn: true, sessionID: "second-link",
+		sendMessageFn: func(context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (string, error) {
+			sends++
+			return "sent", nil
+		},
+	}
+	h := NewBridgeHandler(b, "test-token")
+	run := func(route, body, session string) *httptest.ResponseRecorder {
+		method, path, _ := strings.Cut(route, " ")
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-token")
+		r.Header.Set("X-WA-Session", session)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	for route, body := range map[string]string{
+		"POST /v1/send/text":       `{"chatId":"1@c.us","text":"private"}`,
+		"POST /v1/send/poll":       `{"chatId":"1@c.us","name":"Choose","options":["A","B"]}`,
+		"POST /v1/message/forward": `{"messageId":"old","targetChatId":"1@c.us"}`,
+		"POST /v1/chat/archive":    `{"chatId":"1@c.us"}`,
+		"POST /v1/chat/mute":       `{"chatId":"1@c.us"}`,
+		"POST /v1/contact/block":   `{"id":"1@c.us"}`,
+		"POST /v1/contact/label":   `{"phone":"1","name":"label"}`,
+		"DELETE /v1/contact/label": `{"phone":"1","expectedName":"label"}`,
+	} {
+		for _, session := range []string{"first-link", ""} {
+			if got := run(route, body, session); got.Code != http.StatusConflict {
+				t.Errorf("%s accepted stale/missing session %q: %d %s", route, session, got.Code, got.Body)
+			}
+		}
+	}
+	if sends != 0 {
+		t.Fatalf("stale sends = %d", sends)
+	}
+	if got := run("POST /v1/send/text", `{"chatId":"1@c.us","text":"current"}`, b.Health().SessionID); got.Code != http.StatusOK || sends != 1 {
+		t.Fatalf("current session: %d %s, sends = %d", got.Code, got.Body, sends)
+	}
+}
+
 func TestHTTPAndSSEServer(t *testing.T) {
 	backend := &fakeBackend{
 		hub: NewEventHub(),
 		health: HealthStatus{
+			StoreID:        "current-store",
 			OK:             true,
 			State:          "ready",
 			Connected:      true,
@@ -3305,6 +3349,7 @@ func TestHTTPAndSSEServer(t *testing.T) {
 			ContactsSynced: true,
 			SelfWid:        "85299990000@c.us",
 			SelfLid:        "1234567890@lid",
+			SessionID:      "current-link",
 		},
 	}
 
@@ -3330,7 +3375,7 @@ func TestHTTPAndSSEServer(t *testing.T) {
 		t.Fatalf("decode unauth /health: %v", err)
 	}
 	_ = res.Body.Close()
-	if unauthHealth.SelfWid != "" || unauthHealth.SelfLid != "" || unauthHealth.StoreID != "" {
+	if unauthHealth.SelfWid != "" || unauthHealth.SelfLid != "" || unauthHealth.StoreID != "" || unauthHealth.SessionID != "" {
 		t.Fatalf("unauthenticated /health must omit selfWid/selfLid/storeId, got %+v", unauthHealth)
 	}
 
@@ -3425,11 +3470,21 @@ func TestHTTPAndSSEServer(t *testing.T) {
 	defer cancel()
 	sseReq, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/v1/events", nil)
 	sseReq.Header.Set("Authorization", "Bearer secret-token")
+	sseReq.Header.Set("X-WA-Bridge-Store-Id", "old-store")
+	stale, err := http.DefaultClient.Do(sseReq)
+	if err != nil || stale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale store must refresh health before streaming, got (%v, %v)", stale, err)
+	}
+	_ = stale.Body.Close()
+	sseReq.Header.Set("X-WA-Bridge-Store-Id", backend.health.StoreID)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	if err != nil || sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/events = (%v, %v)", sseResp, err)
 	}
 	defer func() { _ = sseResp.Body.Close() }()
+	if got := sseResp.Header.Get("X-WA-Bridge-Store-Id"); got != backend.health.StoreID {
+		t.Fatalf("SSE response store = %q", got)
+	}
 
 	scanner := bufio.NewScanner(sseResp.Body)
 	var lines []string

@@ -178,13 +178,14 @@ type WhatsmeowBridge struct {
 	pairingRetryDelay     time.Duration
 	onSyncAttemptDone     func(gen uint64, fullSync bool, err error)
 	syncRetryWake         chan struct{}
-	pairingOpMu           sync.Mutex
+	pairingOpMu           sync.RWMutex
 	pairingWG             sync.WaitGroup
 
 	mu                  sync.RWMutex
 	connected           bool
 	loggedIn            bool
 	readyEmitted        bool
+	sessionID           string
 	contactsSynced      bool
 	connGen             uint64
 	syncEpoch           uint64
@@ -302,6 +303,9 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 	bridge.ensureChatSettingsWrapped()
 	bridge.fetchContactsFn = bridge.fetchContactAppState
 	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		if err := bridge.ensureLoggedIn(ctx); err != nil {
+			return "", err
+		}
 		cli := bridge.currentClient()
 		if cli == nil {
 			return "", errNotReady
@@ -504,19 +508,23 @@ func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context, resetAccoun
 		oldCli.Disconnect()
 	}
 	if resetAccountState {
+		var newStoreID string
 		if b.store != nil {
-			newStoreID, err := b.store.ResetAccountState(ctx)
+			var err error
+			newStoreID, err = b.store.ResetAccountState(ctx)
 			if err != nil {
 				return fmt.Errorf("reset bridge account state: %w", err)
 			}
-			b.mu.Lock()
-			b.storeID = newStoreID
-			b.mu.Unlock()
 		}
 		if b.hub != nil {
 			if err := b.hub.ResetForNewSession(ctx); err != nil {
 				return fmt.Errorf("reset event hub for new session: %w", err)
 			}
+		}
+		if newStoreID != "" {
+			b.mu.Lock()
+			b.storeID = newStoreID
+			b.mu.Unlock()
 		}
 	}
 	if b.container == nil {
@@ -773,13 +781,21 @@ func (b *WhatsmeowBridge) Close() error {
 		b.cancel()
 	}
 	if cli := b.currentClient(); cli != nil {
+		// Drain callbacks before certifying the final journal sequence.
+		cli.RemoveEventHandlers()
 		cli.Disconnect()
 	}
 	b.pairingWG.Wait()
-	if b.db != nil {
-		return b.db.Close()
+	var journalErr error
+	if b.hub != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+		journalErr = b.hub.CloseJournal(ctx)
+		cancel()
 	}
-	return nil
+	if b.db != nil {
+		return errors.Join(journalErr, b.db.Close())
+	}
+	return journalErr
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -897,7 +913,10 @@ func (b *WhatsmeowBridge) Events() *EventHub {
 }
 
 func (b *WhatsmeowBridge) selfJIDs() (string, string) {
-	cli := b.currentClient()
+	return clientJIDs(b.currentClient())
+}
+
+func clientJIDs(cli *whatsmeow.Client) (string, string) {
 	if cli == nil || cli.Store == nil {
 		return "", ""
 	}
@@ -910,9 +929,10 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 	loggedIn := b.loggedIn
 	contactsSynced := b.contactsSynced
 	storeID := b.storeID
+	cli, sessionID := b.client, b.sessionID
 	b.mu.RUnlock()
 
-	selfWid, selfLid := b.selfJIDs()
+	selfWid, selfLid := clientJIDs(cli)
 	state := "connecting"
 	if connected && loggedIn {
 		state = "ready"
@@ -927,6 +947,7 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 		ContactsSynced: contactsSynced,
 		SelfWid:        selfWid,
 		SelfLid:        selfLid,
+		SessionID:      sessionID,
 		StoreID:        storeID,
 	}
 }
@@ -948,8 +969,11 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		shouldEmitReady := b.loggedIn && !b.readyEmitted
 		if shouldEmitReady {
 			b.readyEmitted = true
+			b.sessionID = newHubEpoch()
 		}
+		cli, sessionID := b.client, b.sessionID
 		isLoggedIn := b.loggedIn
+		storeID := b.storeID
 		b.mu.Unlock()
 
 		if isLoggedIn {
@@ -957,12 +981,14 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		}
 
 		if shouldEmitReady {
-			selfWid, selfLid := b.selfJIDs()
+			selfWid, selfLid := clientJIDs(cli)
 			b.hub.Publish(BridgeEvent{
 				Type: "ready",
 				Data: map[string]any{
-					"selfWid": selfWid,
-					"selfLid": selfLid,
+					"selfWid":   selfWid,
+					"selfLid":   selfLid,
+					"sessionId": sessionID,
+					"storeId":   storeID,
 				},
 			})
 		}
@@ -1937,20 +1963,36 @@ func (b *WhatsmeowBridge) ResolveLidMappings(ctx context.Context, ids []string) 
 	return out, nil
 }
 
-func (b *WhatsmeowBridge) ensureLoggedIn() error {
+func (b *WhatsmeowBridge) ensureLoggedIn(ctx context.Context) error {
 	b.mu.RLock()
 	ready := b.connected && b.loggedIn
+	sessionID := b.sessionID
 	b.mu.RUnlock()
 	if !ready {
 		return errNotReady
+	}
+	if expected, fromHTTP := ctx.Value(writeSessionKey{}).(string); fromHTTP && (expected == "" || expected != sessionID) {
+		return errSessionChanged
+	}
+	return nil
+}
+
+// A re-pair replaces both the client and its local state. Keep them together
+// until the write finishes, including any poll-option or contact bookkeeping.
+func (b *WhatsmeowBridge) beginWrite(ctx context.Context) error {
+	b.pairingOpMu.RLock()
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		b.pairingOpMu.RUnlock()
+		return err
 	}
 	return nil
 }
 
 func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1972,9 +2014,10 @@ func sendMayHaveBeenDelivered(err error) bool {
 }
 
 func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2011,9 +2054,10 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 }
 
 func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetChatID string) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(targetChatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2037,9 +2081,10 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 }
 
 func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archived bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2058,13 +2103,17 @@ func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archiv
 	if cli == nil {
 		return errNotReady
 	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
+	}
 	return cli.SendAppState(ctx, appstate.BuildArchive(target, archived, lastTS, lastKey))
 }
 
 func (b *WhatsmeowBridge) MuteChat(ctx context.Context, chatID string, muted bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2073,13 +2122,17 @@ func (b *WhatsmeowBridge) MuteChat(ctx context.Context, chatID string, muted boo
 	if cli == nil {
 		return errNotReady
 	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
+	}
 	return cli.SendAppState(ctx, appstate.BuildMute(target, muted, 0))
 }
 
 func (b *WhatsmeowBridge) BlockContact(ctx context.Context, id string, blocked bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(id)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2091,6 +2144,9 @@ func (b *WhatsmeowBridge) BlockContact(ctx context.Context, id string, blocked b
 	cli := b.currentClient()
 	if cli == nil {
 		return errNotReady
+	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
 	}
 	_, err = cli.UpdateBlocklist(ctx, target, action, "")
 	return err
@@ -2115,9 +2171,10 @@ func buildContactLabelPatch(target types.JID, name string) appstate.PatchInfo {
 }
 
 func (b *WhatsmeowBridge) SetContactLabel(ctx context.Context, phone, name string) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	cli := b.currentClient()
 	if cli == nil {
 		return errNotReady
@@ -2126,7 +2183,7 @@ func (b *WhatsmeowBridge) SetContactLabel(ctx context.Context, phone, name strin
 }
 
 func (b *WhatsmeowBridge) setContactLabelWithInternals(ctx context.Context, phone, name string, internals appStateInternals) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.ensureLoggedIn(ctx); err != nil {
 		return err
 	}
 	digits := digitsOnly(phone)
@@ -2207,11 +2264,15 @@ func savedNameFromContactInfo(info types.ContactInfo) string {
 }
 
 func (b *WhatsmeowBridge) DeleteContactLabel(ctx context.Context, phone, expectedName string) error {
+	if err := b.beginWrite(ctx); err != nil {
+		return err
+	}
+	defer b.pairingOpMu.RUnlock()
 	return b.deleteContactLabelWithSender(ctx, phone, expectedName, b.sendAppStateWithOperation)
 }
 
 func (b *WhatsmeowBridge) deleteContactLabelWithSender(ctx context.Context, phone, expectedName string, send appStateOperationSender) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.ensureLoggedIn(ctx); err != nil {
 		return err
 	}
 	digits := digitsOnly(phone)
