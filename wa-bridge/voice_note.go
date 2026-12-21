@@ -83,17 +83,36 @@ func encodeVoiceNote(ctx context.Context, ffmpeg string, wav []byte) ([]byte, ui
 		"-protocol_whitelist", "pipe", "-f", "wav", "-i", "pipe:0", "-map", "0:a:0",
 		"-map_metadata", "-1", "-t", strconv.Itoa(maxVoiceNoteSeconds+1), "-ac", "1",
 		"-ar", strconv.Itoa(opusSampleRate), "-c:a", "libopus", "-b:a", "64k", "-f", "ogg", "pipe:1")
+	var stderr bytes.Buffer
 	cmd.Stdin = bytes.NewReader(wav)
+	cmd.Stderr = &stderr
 	opus, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
-		if ctx.Err() == nil && errors.As(err, &exit) {
+		if ctx.Err() == nil && errors.As(err, &exit) && !isFFmpegConfigError(stderr.String()) {
 			return nil, 0, errVoiceNoteAudio
 		}
 		return nil, 0, errors.New("could not run FFmpeg for voice note encoding")
 	}
 	seconds, err := voiceNoteDuration(opus)
 	return opus, seconds, err
+}
+
+func isFFmpegConfigError(stderr string) bool {
+	msg := bytes.ToLower([]byte(stderr))
+	for _, needle := range []string{
+		"unknown encoder",
+		"encoder 'libopus' not found",
+		"unrecognized option",
+		"option not found",
+		"protocol not found",
+		"requested output format",
+	} {
+		if bytes.Contains(msg, []byte(needle)) {
+			return true
+		}
+	}
+	return false
 }
 
 func voiceNoteDuration(ogg []byte) (uint32, error) {
