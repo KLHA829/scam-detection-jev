@@ -8,12 +8,12 @@ After every completed archive or block, the bot messages the operator's own chat
 - `receipt-block` starts with `已封鎖並封存` when the block finished, or `封鎖未完成，對話已嘗試封存` when the block did not.
 - `receipt-archive-failed` starts with `封存未完成`, or `已封鎖，封存未完成` when the block finished and the archive did not. The receipt still goes out.
 - `receipt-phone-missing` writes `電話：搵唔到號碼` when the number was not resolved, and still names the chat.
-- `receipt-guide` adds `AI 點睇：` only when a guide was requested. A failed mask or a missing model yields `AI 暫時解釋唔到` and the receipt still goes out.
-- Mask tokens repeated by the model appear as `（資料已遮住）` in the guide. Failed operator actions show a Cantonese retry message; the technical error stays in local logs.
+- `receipt-guide` sends the local receipt with an independent check and any recovery poll first. Then it masks the transcript and requests a reason key. A valid reason can add one separate `AI 點睇` message.
+- Failed masking, missing models, free-form output and stale responses produce no follow-up. Failed operator actions show a Cantonese retry message and the technical error stays in local logs.
 - `edit-context` removes an edited message's original body before building the receipt or guided explanation, without consuming another slot in either bounded recent-context window. Run `node --test lib/context-llm.test.js`.
 - The raw-text recent-context store defaults to 1000 chats (`maxChats` constructor option, minimum 1). Each chat keeps an independent mixed inbound/user model window and inbound-only receipt window. Pushing refreshes recency; exceeding the cap preferentially drops a chat whose windows are both empty, otherwise the least-recently-pushed chat, never the current one. Reads do not refresh recency. Removing a thread's final bodies releases those body slots while bounded first-contact metadata remains until evicted.
 - `receipt-queue-isolation` prepares automatic explanations outside the WhatsApp write queue. Another chat's link-rule archive does not wait for that mask call; each receipt follows its archive attempt, and a block receipt and its unblock poll stay together in the write queue.
-- `ignore-skips-queue` keeps a message that ends in ignore out of the WhatsApp write queue, so it does not wait for another chat's paced block or archive.
+- `ignore-skips-queue` keeps an ignored message without a first-contact warning out of the WhatsApp write queue, so it does not wait for another chat's paced block or archive.
 - `receipt-leave` answers 冇問題，唔使理 with `好，唔使理。我冇封鎖，亦冇收埋對話。` and does not include the chat-list name.
 
 ## How to get to it (user POV)
@@ -68,7 +68,7 @@ Exit code `0`. The 收埋先，唔封鎖 text matches `已封存，未封鎖` an
 
 ## Gotchas
 
-- The optional Cantonese paragraph uses the masked transcript only. The name and the phone are appended on this machine. A failed mask still sends the receipt, with `AI 暫時解釋唔到`.
+- Only locally written Cantonese reasons are displayed. The optional model receives a masked transcript, with receipt identity added locally. The owner already has advice and any available controls while that call runs.
 - The model section is absent on a guided confirmation. That confirmation repeats the name, phone, and local reason and does not call the model again.
 - A receipt is not proof that WhatsApp accepted the message. The offline tests assert the string `buildActionNotice` and `applyReviewChoice` produce. A live send requires `[OK] WhatsApp client ready`.
 - Choosing 冇問題，唔使理 does not archive, block, or include the chat-list name.

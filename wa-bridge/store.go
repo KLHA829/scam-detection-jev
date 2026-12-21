@@ -115,7 +115,8 @@ CREATE TABLE IF NOT EXISTS bridge_event_journal (
 	epoch TEXT NOT NULL,
 	seq INTEGER NOT NULL,
 	type TEXT NOT NULL,
-	data_json TEXT NOT NULL
+	data_json TEXT NOT NULL,
+	at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_event_journal_cursor ON bridge_event_journal(epoch, seq);
 `
@@ -126,6 +127,9 @@ CREATE INDEX IF NOT EXISTS idx_bridge_event_journal_cursor ON bridge_event_journ
 		return nil, err
 	}
 	if err := ensureBridgeArchiveStateColumns(ctx, db); err != nil {
+		return nil, err
+	}
+	if err := ensureBridgeEventJournalColumns(ctx, db); err != nil {
 		return nil, err
 	}
 	s := &BridgeStore{
@@ -289,6 +293,41 @@ func backfillTextContent(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func ensureBridgeEventJournalColumns(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(bridge_event_journal)`)
+	if err != nil {
+		return fmt.Errorf("inspect bridge_event_journal schema: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	hasAtMS := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return fmt.Errorf("scan bridge_event_journal column: %w", err)
+		}
+		if name == "at_ms" {
+			hasAtMS = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate bridge_event_journal columns: %w", err)
+	}
+	if !hasAtMS {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE bridge_event_journal ADD COLUMN at_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add bridge_event_journal.at_ms: %w", err)
+		}
+	}
+	return nil
 }
 
 func ensureBridgeArchiveStateColumns(ctx context.Context, db *sql.DB) error {

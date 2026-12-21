@@ -14,7 +14,7 @@ Unsaved contacts are **auto-blocked only** when the current message URL matches 
 - `forwarded-warning-review` drives the WhatsApp message handler: both anti-scam warnings and lures quoting a blocklisted URL route through masked AI review (with a device-checked system prompt note, no raw host leak); benign warnings stay ignored while AI-confirmed lures from unsaved senders block.
 - `no-jevlike-score` blocks after masked LLM confirmation without any legacy scorer path.
 - `saved-alert-only` suspicious DMs from saved contacts open a review card even in automatic mode or before setup. No archive or block runs until the operator chooses. If a queued action finds the contact was just saved, the bot defers it as well.
-- `hold-setup` while the first-run setup poll is unanswered, `holdBlock` suppresses automatic blocks and still lets unsaved chats archive.
+- `hold-setup` while the first-run setup poll is unanswered, the bot stays ask-first (`guided`), suppressing automatic blocks, archives, and labels.
 
 ## How to get to it (user POV)
 

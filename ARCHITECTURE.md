@@ -66,8 +66,10 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    needs `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`). Only the
    context path adds a first-message gate (`applyContextLlmDecision`): on a
    first message from an unsaved sender it also needs `strong: true` or a
-   current-message malicious-host match; the fallback schema has no
-   `strong` field and archives on a `scam` label meeting confidence. A
+   current-message malicious-host match. When this gate holds a confident
+   `archive` or `block` verdict, `warnFirstContact` sends local advice to
+   self-chat without opening a poll or starting a cooldown. The fallback
+   schema has no `strong` field and archives on a `scam` label meeting confidence. A
    non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）`
    (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count
    as saved contacts; a confident context `no_action` with `pitch: false`
@@ -79,9 +81,9 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    operator mode is configured. While the first-run setup poll is
    unanswered (`whatsapp-bot.js` passes `holdBlock` from
    `operator.awaitingChoice()`), `lib/handle-incoming.js` downgrades a
-   block to the automatic archive path (`heldBlock`) — nobody is blocked
-   automatically before setup. Guided mode still waits for operator
-   approval. Models never auto-block.
+   block to an archive recommendation (`heldBlock`) for owner review.
+   Pending setup and guided mode both withhold automatic changes,
+   including applying or clearing contact names. Models never auto-block.
 7. **Operator policy** (`lib/operator-mode.js`, `lib/review-queue.js`,
    `lib/operator-handlers.js`, `lib/operator-commands.js`): saved contacts,
    unknown saved status (unresolved `@lid`, failed contact sync),
@@ -90,10 +92,22 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    restored-chat deferral covers ordinary verdicts only: for an unsaved
    sender, a current-message curated malicious-host match clears it after
    AI confirmation, while guided mode still asks first.
-   Guided-mode Cantonese explanations are masked before their LLM call and
-   can never act. Automatic mode executes the decision and sends a receipt.
+   Guided delivery sends a local Cantonese warning, then the decision poll.
+   The original message stays in the sender's chat. Automatic mode sends
+   a local receipt with the same safety advice and offers recovery after a block.
+   Only after these sends and queue registration does `lib/review-guide.js`
+   mask the inbound history for a separate model call. The handler can return
+   while the call runs. The model can select one locally worded reason and
+   has no action authority. A new warning, edit, session change or resolved
+   poll suppresses a late explanation before the final serialized send.
    All WhatsApp writes are paced serially (`lib/wa-actions.js`,
    `lib/action-pacer.js`, `WA_ACTION_GAP_MS` default 3 s).
+   A saved mode, setup polls and reminder counts belong to a single linked
+   WhatsApp account. Older preferences without a verified account require
+   a fresh choice. An explicit `OPERATOR_MODE` pin applies to the installation.
+   Rebuild the bridge together with the adapter. Authenticated health and
+   ready events supply a new `sessionId` on each connection. The bridge
+   rejects writes with a missing or stale `X-WA-Session` header (HTTP 409).
    `lib/llm-review-cooldown.js` skips ordinary re-review for
    `LLM_REVIEW_COOLDOWN_MS` (default 10 min) after a deferred or successful
    archive verdict; curated malicious-host hits bypass the cooldown.

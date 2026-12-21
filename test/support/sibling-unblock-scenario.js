@@ -52,9 +52,11 @@ async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'),
     }
     const polls = queue.findOpenUnblock();
     if (polls.length !== 2) throw new Error(`Expected two guided unblock polls, got ${polls.length}`);
+    // A reply to the newer block closes both polls, even if both arrived in the same millisecond.
+    polls.sort((a, b) => Number(b.pollId.slice(5)) - Number(a.pollId.slice(5)));
+    await vote(polls[0].pollId, choice);
     // Isolate pending-poll resolution from the independent block-history fallback (#105).
     process.env.BLOCK_LOG_PATH = env.BLOCK_LOG_PATH = path.join(dir, 'poll-only-history.jsonl');
-    await vote(polls[0].pollId, choice);
     const secondPending = !queue.get(polls[1].pollId).resolved;
     const bareTarget = resolveUnblockTarget(null, { openUnblockPolls: queue.findOpenUnblock(), recentBlocks: [] }).kind;
     await transport.handlers.message_create({
