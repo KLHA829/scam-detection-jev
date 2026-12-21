@@ -327,7 +327,7 @@ _NAME_FIELD = (
 _CHINESE_NAME = re.compile(
     rf"(?:{_NAME_FIELD}|收件人|收[貨货]人|[聯联][絡络]人|我[係是]|本人叫?){_FIELD_SEP}"
     r"(?!阿[爸媽妈哥姐弟妹爺爷婆公姨叔嬸婶仔女])"
-    rf"((?:{_COMPOUND}|欧阳|司马|[{_SURNAME}趙赵鄺冼陈黄张刘吴郑马罗杨许谢叶冯邓钟萧谭陆苏卢孙龙])"
+    rf"((?:{_COMPOUND}|欧阳|司马|[{_SURNAME}趙赵鄺冼陈黄张刘吴郑马罗杨许谢叶冯邓钟萧谭陆苏卢孙龙韓韩蔣蒋呂吕韋韦嚴严鄒邹歐欧])"
     rf"(?!{_ORG_TAIL}|{_ROLE}|银行|经理|职员|[議议][員员會会]|氏|師傅|女士|[記记長长](?=$|\W))"
     r"[\u3400-\u9fff]{1,2}?|阿[\u3400-\u9fff])"
     rf"(?=$|\W|先生|女士|小姐|太太|{_PARTICLE}|我?(?:生日|出[生世]|電話|住址|地址|住喺))"
@@ -339,7 +339,7 @@ _LATIN_WORD = (
 )
 _LATIN_NAME = re.compile(
     rf"(?:{_NAME_FIELD}|(?i:{_W_BEFORE}my (?:full )?name is|^(?:full )?name[ \t]*:)){_FIELD_SEP}"
-    rf"({_LATIN_WORD}(?:[ \t]+{_LATIN_WORD}){{1,3}})(?=[ \t]*(?:$|[.,;!?。；！？\n]))",
+    rf"({_LATIN_WORD}(?:[ \t]+{_LATIN_WORD}){{0,3}})(?=[ \t]*(?:$|[.,;!?。，；！？(\n]))",
     re.M,
 )
 
@@ -357,8 +357,8 @@ _STREET = (
 )
 _ADDRESS = re.compile(
     rf"{_ADDRESS_FIELD}{_FIELD_SEP}"
-    rf"((?:{_STREET}(?:\s*{_PLACE}(?:大廈|大厦|中心|樓|楼|閣|阁|苑|園|园))?"
-    rf"|{_PLACE}\s*{_UNIT})(?:,?\s*{_UNIT}){{0,4}}(?:\s*地下)?)"
+    rf"((?:{_STREET}(?:[,，]?\s*{_PLACE}(?:大廈|大厦|中心|樓|楼|閣|阁|苑|園|园))?"
+    rf"|{_PLACE}\s*{_UNIT})(?:[,，]?\s*{_UNIT}){{0,4}}(?:\s*地下)?)"
 )
 _LATIN_ADDRESS = re.compile(
     rf"{_ADDRESS_FIELD}{_FIELD_SEP}"
@@ -375,8 +375,9 @@ _FIELD_RULES = (
     ("address", _ADDRESS),
     ("address", _LATIN_ADDRESS),
 )
-# Fold only full-width ASCII, one code point for one, so offsets stay valid.
-_WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+# Fold full-width ASCII 1:1 so offsets stay valid; keep U+FF0C (，) as a clause
+# delimiter so dates like "1952-09-08，18歲" do not trigger the decimal guard.
+_WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 0xFF0C}
 
 
 def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:

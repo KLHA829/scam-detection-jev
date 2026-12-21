@@ -499,6 +499,17 @@ class ExplicitFieldTests(unittest.TestCase):
             ("地址 ", "大埔雅和路12-16號12/F, C室", "，驗證碼"),
             ("Address: ", "Flat B, 6/F, 12 Lantern Street", ", Kowloon"),
             ("我住喺", "73 Queen's Road East", "。"),
+            ("出生日期：", "1952-09-08", "，18歲。"),
+            ("生日：", "1952年9月8日", "，18歲。"),
+            ("出世年份：", "1952", "，18歲。"),
+            ("我叫", "韩梅梅", "。"),
+            ("姓名：", "蒋欣", "。"),
+            ("我叫", "歐明", "。"),
+            ("My name is ", "Alice", "."),
+            ("Name: ", "Alice", ""),
+            ("Name: ", "Alice Wong", " (HK)"),
+            ("Name: ", "Alice", "，你好"),
+            ("地址：", "九龍青苗街36號，海月大廈12樓A室", "。"),
         ):
             text = cue + value + tail
             with self.subTest(text=text):
