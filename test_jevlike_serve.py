@@ -2553,5 +2553,820 @@ class MaskTemperatureTests(unittest.TestCase):
                 sys.modules["onnxruntime"] = saved_ort
 
 
+class TypedBioLinearHeadTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_last_and_concat_layer_norm_math(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        def layer_norm(value):
+            mean = value.mean(axis=-1, keepdims=True)
+            centered = value - mean
+            variance = np.mean(centered * centered, axis=-1, keepdims=True)
+            return centered / np.sqrt(variance + 1e-5)
+
+        rng = np.random.default_rng(5)
+        hidden = 4
+        layers = 2
+        labels = ["O", "B-X", "I-X"]
+        raw = rng.normal(size=(2, layers * hidden)).astype(np.float32)
+        weight_last = rng.normal(size=(3, hidden)).astype(np.float32)
+        weight_concat = rng.normal(size=(3, layers * hidden)).astype(np.float32)
+        bias = rng.normal(size=(3,)).astype(np.float32)
+
+        head_last = TypedBioLinearHead(
+            weight_last,
+            bias,
+            labels,
+            feature_mode="last",
+            feature_layers=layers,
+            hidden_dim=hidden,
+        )
+        expected_last = (layer_norm(raw[:, -hidden:]) @ weight_last.T + bias).astype(np.float32)
+        np.testing.assert_allclose(head_last.logits(raw), expected_last, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            head_last.logits(raw[:, -hidden:]), expected_last, rtol=1e-5, atol=1e-5
+        )
+        self.assertEqual(head_last.hidden_dim, hidden)
+        self.assertEqual(head_last.input_dim, hidden)
+
+        head_concat = TypedBioLinearHead(
+            weight_concat,
+            bias,
+            labels,
+            feature_mode="concat",
+            feature_layers=layers,
+            hidden_dim=hidden,
+        )
+        reshaped = raw.reshape(2, layers, hidden)
+        expected_concat = (
+            layer_norm(reshaped).reshape(2, layers * hidden) @ weight_concat.T + bias
+        ).astype(np.float32)
+        np.testing.assert_allclose(
+            head_concat.logits(raw), expected_concat, rtol=1e-5, atol=1e-5
+        )
+        self.assertEqual(head_concat.input_dim, layers * hidden)
+        self.assertEqual(head_concat.hidden_dim, hidden)
+
+    def test_scalar_and_per_class_temperature(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        labels = ["O", "B-X", "I-X"]
+        weights = np.zeros((3, 1), dtype=np.float32)
+        bias = np.zeros((3,), dtype=np.float32)
+        logits = np.array([[2.0, -1.0, 0.0], [0.0, 3.0, -2.0]], dtype=np.float32)
+
+        scalar = TypedBioLinearHead(
+            weights,
+            bias,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=2.0,
+        )
+        self.assertEqual(scalar.temperature, 2.0)
+        np.testing.assert_allclose(scalar.apply_temperature(logits), logits / 2.0, rtol=1e-6)
+        shifted = logits / 2.0
+        expected_probs = 1.0 - np.exp(shifted[:, 0]) / np.exp(shifted).sum(axis=1)
+        np.testing.assert_allclose(scalar.pii_probs(logits), expected_probs, rtol=1e-5)
+
+        per_class = TypedBioLinearHead(
+            weights,
+            bias,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=[1.0, 2.0, 4.0],
+        )
+        self.assertEqual(per_class.temperature, [1.0, 2.0, 4.0])
+        expected = logits / np.array([1.0, 2.0, 4.0], dtype=np.float32)
+        np.testing.assert_allclose(per_class.apply_temperature(logits), expected, rtol=1e-6)
+        np.testing.assert_array_equal(per_class.temperature_vector, np.array([1.0, 2.0, 4.0]))
+
+        probing = np.array([[0.0, 3.0, 0.0]], dtype=np.float32)
+        cold = TypedBioLinearHead(
+            weights,
+            bias,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=1.0,
+            threshold=0.8,
+        )
+        hot = TypedBioLinearHead(
+            weights,
+            bias,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=10.0,
+            threshold=0.8,
+        )
+        self.assertEqual(cold.viterbi_decode_row(probing), [1])
+        self.assertEqual(hot.viterbi_decode_row(probing), [0])
+
+        for bad in (0.0, -1.0, [1.0, 2.0], [1.0, 0.0, 2.0], [1.0, True, 2.0], float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    TypedBioLinearHead(
+                        weights,
+                        bias,
+                        labels,
+                        feature_mode="last",
+                        feature_layers=1,
+                        hidden_dim=1,
+                        temperature=bad,
+                    )
+
+    def test_i_start_disallowed_force_o_below_and_labels(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead, viterbi_decode_row
+
+        labels = ["O", "B-X", "I-X"]
+        self.assertEqual(viterbi_decode_row(np.array([[0.0, 4.0, 5.0]]), 0.0, labels), [1])
+        self.assertEqual(viterbi_decode_row(np.array([[0.0, 4.0, 5.0]]), 1.5, labels), [0])
+
+        boundary = np.array([[0.0, float(np.log(4.0)), 0.0]], dtype=np.float32)
+        self.assertEqual(viterbi_decode_row(boundary, 0.79, labels), [1])
+        self.assertEqual(viterbi_decode_row(boundary, 0.82, labels), [1])
+        self.assertEqual(viterbi_decode_row(boundary, 0.84, labels), [0])
+
+        strongly_o = np.array([[10.0, 0.0, 0.0]], dtype=np.float32)
+        self.assertEqual(viterbi_decode_row(strongly_o, 0.0, labels), [0])
+
+        reordered = ["B-X", "I-X", "O"]
+        self.assertEqual(
+            viterbi_decode_row(np.array([[3.0, 0.0, 0.0]]), 0.5, reordered), [0]
+        )
+        self.assertEqual(
+            viterbi_decode_row(np.array([[3.0, 0.0, 0.0]]), 0.99, reordered), [2]
+        )
+
+        head = TypedBioLinearHead(
+            np.zeros((3, 1), dtype=np.float32),
+            np.zeros((3,), dtype=np.float32),
+            reordered,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+        )
+        self.assertEqual(head.o_index, 2)
+        self.assertGreater(float(head.pii_probs(np.array([[3.0, 0.0, 0.0]]))[0]), 0.9)
+        self.assertEqual(head.viterbi_decode_row(np.array([[3.0, 0.0, 0.0]]), 0.5), [0])
+        self.assertEqual(head.viterbi_decode_row(np.array([[3.0, 0.0, 0.0]]), 0.99), [2])
+
+    def test_extracts_linear_keys_and_rejects_bad_configs(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead, typed_bio_state_from_checkpoint
+
+        weight = np.ones((3, 8), dtype=np.float32)
+        bias = np.zeros((3,), dtype=np.float32)
+        state = {"encoder.weight": np.ones((1,)), "linear.weight": weight, "linear.bias": bias}
+        extracted = typed_bio_state_from_checkpoint(state)
+        self.assertEqual(set(extracted), {"linear.weight", "linear.bias"})
+        head = TypedBioLinearHead.from_state_dict(
+            state,
+            {
+                "head_type": "typed_bio_linear_viterbi",
+                "feature_mode": "concat",
+                "feature_layers": 2,
+                "input_dim": 8,
+                "labels": ["O", "B-X", "I-X"],
+                "normalization": "nfkc_zw_ws",
+                "temperature": [1.0, 2.0, 3.0],
+                "mask_threshold": 0.05,
+                "threshold_semantics": "force_o_below",
+            },
+        )
+        self.assertEqual(head.hidden_dim, 4)
+        self.assertEqual(head.feature_mode, "concat")
+        with self.assertRaises(ValueError):
+            TypedBioLinearHead(
+                weight,
+                bias,
+                ["O", "B-X", "I-X"],
+                feature_mode="concat",
+                feature_layers=2,
+                hidden_dim=8,
+            )
+        with self.assertRaises(ValueError):
+            TypedBioLinearHead(
+                weight,
+                bias,
+                ["O", "B-X", "I-X"],
+                feature_mode="concat",
+                feature_layers=2,
+                threshold_semantics="prob_threshold",
+            )
+        with self.assertRaises(ValueError):
+            TypedBioLinearHead(
+                weight,
+                bias,
+                ["O", "B-X", "I-X"],
+                feature_mode="concat",
+                feature_layers=2,
+                normalization="bogus",
+            )
+
+
+class PiiMaskNormTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_normalize_mapping_nfkc_zw_ws_and_surrogates(self):
+        from pii_mask_norm import (
+            ZERO_WIDTH_CHARS,
+            normalize_text_with_map,
+            sanitize_surrogates,
+        )
+
+        self.assertEqual(
+            ZERO_WIDTH_CHARS,
+            frozenset({"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}),
+        )
+        self.assertEqual(sanitize_surrogates("a\ud800b"), "a\ufffdb")
+        self.assertEqual(sanitize_surrogates(""), "")
+        normalized, mapping = normalize_text_with_map(
+            "Ａ\u200b\u200b1\t \u3000x\ufeff", "nfkc_zw_ws"
+        )
+        self.assertEqual(normalized, "A1 x")
+        self.assertEqual(mapping, [(0, 1), (3, 4), (4, 7), (7, 8)])
+        self.assertEqual(normalize_text_with_map("ab", "none"), ("ab", [(0, 1), (1, 2)]))
+        with self.assertRaises(ValueError):
+            normalize_text_with_map("ab", "unknown")
+
+    def test_bridge_zero_width_flags_and_utf16_spans(self):
+        from pii_mask_norm import bridge_zero_width_flags, to_utf16_spans
+
+        bridged = bridge_zero_width_flags("a\u200b\u200cb", [True, False, False, True])
+        self.assertEqual(bridged, [True, True, True, True])
+        untouched = bridge_zero_width_flags("a\u200b\u200cb", [False, False, False, True])
+        self.assertEqual(untouched, [False, False, False, True])
+
+        text = "😀電話ab"
+        spans = [
+            {"start": 1, "end": 3, "label": "phone"},
+            (3, 5),
+            (0, 1),
+            {"start": 5, "end": 5, "label": "empty"},
+        ]
+        self.assertEqual(
+            to_utf16_spans(text, spans),
+            [
+                {"start": 2, "end": 4, "label": "phone"},
+                (4, 6),
+                (0, 2),
+            ],
+        )
+        self.assertEqual(serve._to_utf16_spans(text, spans[:1]), to_utf16_spans(text, spans[:1]))
+
+    def test_decode_bio_per_window_maps_zero_width_and_utf16_emoji_offsets(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import normalize_text_with_map, to_utf16_spans
+
+        original = "😀a\u200bb"
+        normalized, norm_map = normalize_text_with_map(original, "nfkc_zw_ws")
+        self.assertEqual(normalized, "😀ab")
+        offsets = [(0, 1), (1, 2), (2, 3)]
+        logits = np.array(
+            [[10.0, 0.0, 0.0], [-2.0, 10.0, 0.0], [-2.0, 0.0, 10.0]],
+            dtype=np.float32,
+        )
+        spans = decode_bio_row_per_window(
+            original,
+            offsets,
+            logits,
+            0.1,
+            labels=["O", "B-X", "I-X"],
+            special=[False, False, False],
+            norm_map=norm_map,
+            norm_len=len(normalized),
+        )
+        self.assertEqual(spans, [{"start": 1, "end": 4, "label": "model"}])
+        utf16 = to_utf16_spans(original, spans)
+        self.assertEqual([(span["start"], span["end"]) for span in utf16], [(2, 5)])
+        self.assertEqual(serve._to_utf16_spans(original, spans), utf16)
+
+    def test_sliding_window_decoding_is_per_window(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+
+        labels = ["O", "B-X", "I-X"]
+        text = "ab"
+        offsets = [(0, 1), (1, 2)]
+        logits = np.array([[0.0, 10.0, 0.0], [5.0, 0.0, 10.0]], dtype=np.float32)
+        global_spans = decode_bio_row_per_window(text, offsets, logits, 0.1, labels=labels)
+        self.assertEqual([(span["start"], span["end"]) for span in global_spans], [(0, 2)])
+        window_spans = decode_bio_row_per_window(
+            text,
+            offsets,
+            logits,
+            0.1,
+            labels=labels,
+            window_starts=[0, 1, 2],
+            special=[False, False],
+        )
+        self.assertEqual(window_spans, [])
+
+
+def _save_tiny_bio_checkpoint(
+    root: Path,
+    *,
+    hidden_size: int = 8,
+    feature_layers: int = 2,
+    feature_mode: str = "concat",
+    temperature=1.0,
+    context_tokens: int = 12,
+    mask_threshold: float = 0.05,
+    labels=("O", "B-X", "I-X"),
+    seed: int = 13,
+):
+    import torch
+
+    enc_dir, _attention_ckpt = _save_tiny_bert_and_checkpoint(
+        root / "model",
+        hidden_size=hidden_size,
+        rank=2,
+        context_tokens=context_tokens,
+        seed=seed,
+    )
+    input_dim = hidden_size * feature_layers if feature_mode == "concat" else hidden_size
+    generator = torch.Generator().manual_seed(seed)
+    weight = torch.randn(len(labels), input_dim, generator=generator) * 0.2
+    bias = torch.tensor([-2.0 if label == "O" else 2.0 for label in labels], dtype=torch.float32)
+    config = {
+        "task": "pii_mask",
+        "head_type": "typed_bio_linear_viterbi",
+        "feature_mode": feature_mode,
+        "feature_layers": feature_layers,
+        "layers": feature_layers,
+        "input_dim": input_dim,
+        "labels": list(labels),
+        "normalization": "nfkc_zw_ws",
+        "threshold_semantics": "force_o_below",
+        "temperature": temperature,
+        "mask_threshold": mask_threshold,
+        "context_tokens": context_tokens,
+        "per_window_decode": True,
+        "hf_model": str(enc_dir),
+    }
+    ckpt = root / f"bio-{feature_mode}.pt"
+    torch.save(
+        {
+            "task": "pii_mask",
+            "head_type": "typed_bio_linear_viterbi",
+            "config": config,
+            "state_dict": {
+                "linear.weight": weight,
+                "linear.bias": bias,
+            },
+        },
+        ckpt,
+    )
+    return enc_dir, ckpt
+
+
+class TypedBioOnnxExportAndServeTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_attention_head_detection_defaults_stay_unchanged(self):
+        self.assertFalse(serve._is_typed_bio_config({"task": "pii_mask", "rank": 4}))
+        self.assertEqual(
+            serve._bio_encoder_feature_settings({"task": "pii_mask", "rank": 4}),
+            ("last", 0),
+        )
+        self.assertFalse(serve._is_typed_bio_config({}))
+
+    def test_export_head_typed_bio_metadata_roundtrip(self):
+        import importlib.util
+
+        import numpy as np
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_bio_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "bio.pt"
+            weight = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 100
+            bias = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float32)
+            config = {
+                "task": "pii_mask",
+                "head_type": "typed_bio_linear_viterbi",
+                "feature_mode": "concat",
+                "feature_layers": 2,
+                "layers": 2,
+                "input_dim": 8,
+                "labels": ["O", "B-X", "I-X"],
+                "normalization": "nfkc_zw_ws",
+                "threshold_semantics": "force_o_below",
+                "temperature": [1.2, 0.8, 1.0],
+                "mask_threshold": 0.05,
+                "context_tokens": 12,
+                "per_window_decode": True,
+                "hf_model": "tiny/encoder",
+            }
+            torch.save(
+                {
+                    "task": "pii_mask",
+                    "head_type": "typed_bio_linear_viterbi",
+                    "config": config,
+                    "state_dict": {"linear.weight": weight, "linear.bias": bias},
+                },
+                checkpoint,
+            )
+            _payload, loaded_config, head_state = exporter.validate_checkpoint(checkpoint)
+            self.assertEqual(loaded_config["head_type"], "typed_bio_linear_viterbi")
+            self.assertIn("linear.weight", head_state)
+            cache = root / "cache"
+            npz_path, json_path, exported = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state
+            )
+            self.assertTrue(exported)
+            with np.load(npz_path) as arrays:
+                self.assertEqual(set(arrays.files), {"weight", "bias"})
+                np.testing.assert_array_equal(arrays["weight"], weight.numpy())
+                np.testing.assert_array_equal(arrays["bias"], bias.numpy())
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["format_version"], 1)
+            self.assertEqual(meta["head_type"], "typed_bio_linear_viterbi")
+            self.assertEqual(meta["hidden_size"], 4)
+            self.assertEqual(meta["input_dim"], 8)
+            self.assertEqual(meta["feature_mode"], "concat")
+            self.assertEqual(meta["feature_layers"], 2)
+            self.assertEqual(meta["labels"], ["O", "B-X", "I-X"])
+            self.assertEqual(meta["temperature"], [1.2, 0.8, 1.0])
+            self.assertEqual(meta["threshold_semantics"], "force_o_below")
+            self.assertEqual(meta["config"], loaded_config)
+            _npz2, _json2, exported2 = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state
+            )
+            self.assertFalse(exported2)
+            _npz3, _json3, exported3 = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state, force=True
+            )
+            self.assertTrue(exported3)
+
+    def test_load_onnx_runtime_reads_typed_bio_metadata(self):
+        import types
+
+        import numpy as np
+
+        class FakeOutput:
+            def __init__(self, name):
+                self.name = name
+                self.shape = ("batch", "seq", 4)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [
+                    FakeOutput("hidden_state_0"),
+                    FakeOutput("hidden_state_1"),
+                ]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 4,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.zeros((3,), dtype=np.float32),
+                )
+                config = {
+                    "task": "pii_mask",
+                    "head_type": "typed_bio_linear_viterbi",
+                    "feature_mode": "concat",
+                    "feature_layers": 2,
+                    "input_dim": 8,
+                    "labels": ["O", "B-X", "I-X"],
+                    "normalization": "nfkc_zw_ws",
+                    "threshold_semantics": "force_o_below",
+                    "temperature": [1.2, 0.8, 1.0],
+                    "mask_threshold": 0.05,
+                    "context_tokens": 12,
+                }
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "head_type": "typed_bio_linear_viterbi",
+                            "hidden_size": 4,
+                            "input_dim": 8,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "config": config,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                from pii_mask_head import TypedBioLinearHead
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"JEVLIKE_ONNX_CACHE_DIR": str(cache), "JEVLIKE_ENCODER": encoder_id},
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+                self.assertIsInstance(runtime["head"], TypedBioLinearHead)
+                self.assertEqual(runtime["head"].feature_mode, "concat")
+                self.assertEqual(runtime["head"].feature_layers, 2)
+                self.assertEqual(runtime["head"].labels, ["O", "B-X", "I-X"])
+                self.assertEqual(runtime["temperature"], [1.2, 0.8, 1.0])
+                self.assertEqual(runtime["threshold"], 0.05)
+                self.assertEqual(
+                    runtime["encoder"].output_names,
+                    ["hidden_state_0", "hidden_state_1"],
+                )
+                self.assertEqual(runtime["encoder"].feature_mode, "concat")
+                self.assertEqual(
+                    serve._bio_encoder_feature_settings(
+                        {"head_type": "typed_bio_linear_viterbi", "layers": 2, "input_dim": 8},
+                        enc_dir,
+                    ),
+                    ("concat", 2),
+                )
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_exported_typed_bio_onnx_matches_torch_for_last_and_concat(self):
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        from pii_mask_head import TypedBioLinearHead
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rows = [
+                    "電話91234567",
+                    "",
+                    "😀 驗證碼123456",
+                    "普通訊息" * 5 + "電話91234567",
+                    "a\u200bb",
+                ]
+                for feature_mode, temperature in (
+                    ("concat", [1.1, 0.9, 1.0]),
+                    ("last", 1.25),
+                ):
+                    with self.subTest(feature_mode=feature_mode):
+                        enc_dir, ckpt = _save_tiny_bio_checkpoint(
+                            root / feature_mode,
+                            feature_mode=feature_mode,
+                            temperature=temperature,
+                        )
+                        cache = root / f"cache-{feature_mode}"
+                        base_env = {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ENCODER": str(enc_dir),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_DEVICE": "cpu",
+                        }
+                        with patch.dict(
+                            os.environ, dict(base_env, JEVLIKE_BACKEND="torch")
+                        ):
+                            serve.load_runtime()
+                            self.assertEqual(serve._BACKEND, "torch")
+                            self.assertIsInstance(serve._MASK_HEAD, TypedBioLinearHead)
+                            torch_spans = serve.model_mask_spans_batch(rows)
+                            self.assertEqual(serve._MASK_TEMPERATURE, temperature)
+                        with patch.dict(
+                            os.environ, dict(base_env, JEVLIKE_BACKEND="onnx")
+                        ):
+                            serve.load_runtime()
+                            self.assertEqual(serve._BACKEND, "onnx")
+                            self.assertIsInstance(serve._MASK_HEAD, TypedBioLinearHead)
+                            self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+                            onnx_spans = serve.model_mask_spans_batch(rows)
+                            single_spans = [serve.model_mask_spans(row) for row in rows]
+                        self.assertEqual(onnx_spans, torch_spans)
+                        self.assertEqual(single_spans, torch_spans)
+                        self.assertEqual(onnx_spans[1], [])
+                        self.assertTrue(any(onnx_spans))
+                        if feature_mode == "concat":
+                            meta = json.loads(
+                                (serve._encoder_cache_dir(cache, str(enc_dir)) / "tokenizer_meta.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            self.assertEqual(meta["feature_mode"], "concat")
+                            self.assertEqual(meta["feature_layers"], 2)
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_pullfrog_review_regressions(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            BIO_LABELS,
+            TypedBioLinearHead,
+            decode_bio_row_per_window,
+            resolve_bio_feature_mode,
+        )
+        from pii_mask_norm import normalize_text_with_map
+
+        classes = len(BIO_LABELS)
+        hidden = 4
+        layers = 2
+        width = hidden * layers
+        weight = np.zeros((classes, width), dtype=np.float32)
+        bias = np.zeros((classes,), dtype=np.float32)
+        state = {"linear.weight": weight, "linear.bias": bias}
+
+        # 1. Shared feature-mode resolution across input_dim-only, hidden_dim-only, and "auto".
+        for cfg in (
+            {"layers": layers, "input_dim": width},
+            {"layers": layers, "hidden_dim": hidden},
+            {"layers": layers, "feature_mode": "auto"},
+        ):
+            self.assertEqual(
+                resolve_bio_feature_mode(cfg, input_dim=width, hidden_dim=hidden),
+                ("concat", layers, hidden),
+            )
+            head = TypedBioLinearHead.from_state_dict(state, cfg, hidden_dim=hidden)
+            self.assertEqual(head.feature_mode, "concat")
+            self.assertEqual(head.hidden_dim, hidden)
+            self.assertEqual(head.feature_layers, layers)
+        head_auto = TypedBioLinearHead(
+            weight,
+            bias,
+            feature_mode="auto",
+            feature_layers=layers,
+            hidden_dim=hidden,
+        )
+        self.assertEqual(head_auto.feature_mode, "concat")
+        with self.assertRaises(ValueError):
+            resolve_bio_feature_mode({"feature_mode": "bogus"}, input_dim=width, hidden_dim=hidden)
+
+        # 2. temperature: null defaults to 1.0 (matching AttentionHead).
+        head_null_temp = TypedBioLinearHead.from_state_dict(
+            state, {"layers": layers, "input_dim": width, "temperature": None}, hidden_dim=hidden
+        )
+        self.assertEqual(head_null_temp.temperature, 1.0)
+
+        # 3. Lure clearing runs on normalized text so fullwidth / zero-width lures stay unmasked.
+        for raw, norm_word in (("ＦＰＳ轉賬", "FPS"), ("驗\u200b證碼通知", "驗證碼")):
+            norm_text, norm_map = normalize_text_with_map(raw, "nfkc_zw_ws")
+            idx = norm_text.index(norm_word)
+            offsets = [(idx, idx + len(norm_word))]
+            logits = np.full((1, classes), -10.0, dtype=np.float32)
+            logits[0, BIO_LABELS.index("B-OTP")] = 10.0
+            spans = decode_bio_row_per_window(
+                raw,
+                offsets,
+                logits,
+                0.05,
+                labels=BIO_LABELS,
+                norm_map=norm_map,
+                norm_len=len(norm_map),
+                norm_text=norm_text,
+            )
+            self.assertEqual(spans, [], f"expected lure {raw!r} to be cleared")
+
+        # 4. per_window_decode: false passes window_starts=None in _decode_bio_prepared.
+        head_flat = TypedBioLinearHead(
+            weight,
+            bias,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=width,
+            per_window_decode=False,
+        )
+        captured = {}
+
+        def fake_decode(*args, **kwargs):
+            captured["window_starts"] = kwargs.get("window_starts")
+            captured["norm_text"] = kwargs.get("norm_text")
+            return []
+
+        saved = _save_serve_globals()
+        try:
+            serve._MASK_THRESHOLD = 0.05
+            with patch("pii_mask_head.decode_bio_row_per_window", side_effect=fake_decode):
+                serve._decode_bio_prepared(
+                    [
+                        {
+                            "safe_text": "hello",
+                            "normalized_text": "hello",
+                            "norm_map": [(i, i + 1) for i in range(5)],
+                            "first_window": 0,
+                            "window_count": 2,
+                        }
+                    ],
+                    [{"offsets": [(0, 2)]}, {"offsets": [(2, 5)]}],
+                    [np.zeros((1, classes), dtype=np.float32), np.zeros((1, classes), dtype=np.float32)],
+                    head_flat,
+                )
+        finally:
+            _restore_serve_globals(saved)
+        self.assertIsNone(captured["window_starts"])
+        self.assertEqual(captured["norm_text"], "hello")
+
+        # 5. ONNX cache mode helper uses head_meta fields when config omits input_dim/feature_mode.
+        cfg_hidden_only = {"head_type": "typed_bio_linear_viterbi", "hidden_dim": hidden, "layers": layers}
+        head_meta_concat = {
+            "head_type": "typed_bio_linear_viterbi",
+            "feature_mode": "concat",
+            "feature_layers": layers,
+            "input_dim": width,
+            "hidden_size": hidden,
+        }
+        self.assertEqual(
+            serve._bio_encoder_feature_settings(cfg_hidden_only, head_meta=head_meta_concat),
+            ("concat", layers),
+        )
+        # Even without feature_mode in head_meta, input_dim + hidden_size resolves concat.
+        head_meta_width_only = {
+            "head_type": "typed_bio_linear_viterbi",
+            "input_dim": width,
+            "hidden_size": hidden,
+        }
+        self.assertEqual(
+            serve._bio_encoder_feature_settings(cfg_hidden_only, head_meta=head_meta_width_only),
+            ("concat", layers),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

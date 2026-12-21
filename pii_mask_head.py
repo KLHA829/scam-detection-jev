@@ -292,7 +292,12 @@ def encoder_source_identity(encoder_id: str) -> tuple[str | None, bool]:
     return (None if digest is None else f"hf-cache:{digest}"), False
 
 
-def onnx_encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
+def onnx_encoder_cache_valid(
+    directory: Path,
+    encoder_id: str,
+    feature_mode: str = "last",
+    feature_layers: int = 0,
+) -> bool:
     required = (
         directory / "encoder.onnx",
         directory / "encoder.onnx.data",
@@ -313,6 +318,19 @@ def onnx_encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
         return False
     if "encoder_fingerprint" not in meta:
         return False
+    expected_mode = str(feature_mode or "last")
+    if str(meta.get("feature_mode") or "last") != expected_mode:
+        return False
+    if expected_mode == "concat":
+        meta_layers = meta.get("feature_layers")
+        if (
+            not isinstance(meta_layers, int)
+            or isinstance(meta_layers, bool)
+            or meta_layers <= 0
+        ):
+            return False
+        if int(feature_layers) > 0 and meta_layers != int(feature_layers):
+            return False
     fingerprint, is_local = encoder_source_identity(encoder_id)
     if is_local:
         return fingerprint is not None and meta.get("encoder_fingerprint") == fingerprint
@@ -321,3 +339,598 @@ def onnx_encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
     if fingerprint is not None:
         return meta.get("encoder_fingerprint") == fingerprint
     return True
+
+
+TYPED_BIO_HEAD_TYPE = "typed_bio_linear_viterbi"
+BIO_LABELS = (
+    "O",
+    "B-PHONE",
+    "I-PHONE",
+    "B-NAME",
+    "I-NAME",
+    "B-OTP",
+    "I-OTP",
+    "B-ID",
+    "I-ID",
+    "B-DOB",
+    "I-DOB",
+    "B-ADDR",
+    "I-ADDR",
+    "B-CARD",
+    "I-CARD",
+    "B-ACCT",
+    "I-ACCT",
+    "B-EMAIL",
+    "I-EMAIL",
+    "B-SOCIAL",
+    "I-SOCIAL",
+    "B-URL",
+    "I-URL",
+)
+
+
+def _to_numpy_array(value):
+    import numpy as np
+
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if hasattr(value, "cpu"):
+        value = value.cpu()
+    if hasattr(value, "numpy"):
+        value = value.numpy()
+    return np.asarray(value, dtype=np.float32)
+
+
+def typed_bio_state_from_checkpoint(state: dict) -> dict:
+    """Keep typed BIO linear weights whether stored bare, linear.*, or head.linear.*."""
+    if not isinstance(state, dict):
+        raise ValueError("checkpoint state_dict is not a mapping")
+    weight = None
+    bias = None
+    for key in ("linear.weight", "head.linear.weight", "weight", "head.weight"):
+        if key in state:
+            weight = state[key]
+            break
+    for key in ("linear.bias", "head.linear.bias", "bias", "head.bias"):
+        if key in state:
+            bias = state[key]
+            break
+    if weight is None or bias is None:
+        raise ValueError("checkpoint has no TypedBioLinearHead weights")
+    return {"linear.weight": weight, "linear.bias": bias}
+
+
+def _resolve_bio_temperature(temperature, classes: int):
+    import math
+    import numbers
+
+    import numpy as np
+
+    def one(value):
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError(
+                f"invalid mask temperature: {temperature!r} "
+                "(expected positive finite number or per-class list)"
+            )
+        number = float(value)
+        if not math.isfinite(number) or number <= 0.0:
+            raise ValueError(
+                f"invalid mask temperature: {temperature!r} "
+                "(expected positive finite number or per-class list)"
+            )
+        return number
+
+    if isinstance(temperature, (bool, numbers.Real)):
+        scalar = one(temperature)
+        return scalar, np.full(classes, scalar, dtype=np.float32)
+    if hasattr(temperature, "ndim") and int(temperature.ndim) == 0 and hasattr(temperature, "item"):
+        scalar = one(temperature.item())
+        return scalar, np.full(classes, scalar, dtype=np.float32)
+    try:
+        values = list(temperature)
+    except TypeError as exc:
+        raise ValueError(
+            f"invalid mask temperature: {temperature!r} "
+            "(expected positive finite number or per-class list)"
+        ) from exc
+    if len(values) != classes:
+        raise ValueError(
+            f"per-class temperature length {len(values)} does not match {classes} classes"
+        )
+    parsed = [one(value) for value in values]
+    return parsed, np.asarray(parsed, dtype=np.float32)
+
+
+def _o_index(labels) -> int:
+    try:
+        return list(labels).index("O")
+    except ValueError:
+        return 0
+
+
+def _bio_transitions(labels):
+    o_idx = _o_index(labels)
+    label_to_idx = {label: index for index, label in enumerate(labels)}
+    i_prev: dict[int, tuple[int, int]] = {}
+    for index, label in enumerate(labels):
+        if label.startswith("I-"):
+            span_type = label[2:]
+            i_prev[index] = (
+                label_to_idx.get(f"B-{span_type}", o_idx),
+                label_to_idx.get(f"I-{span_type}", index),
+            )
+    return o_idx, i_prev
+
+
+def viterbi_decode_row(
+    logits,
+    threshold: float,
+    labels: list[str] | tuple[str, ...] | None = None,
+) -> list[int]:
+    """Decode one row's token logits with BIO constraints and force_o_below threshold."""
+    import numpy as np
+
+    label_list = list(BIO_LABELS if labels is None else labels)
+    logits = np.asarray(logits, dtype=np.float32)
+    if logits.ndim != 2:
+        raise ValueError("logits must be 2-D [tokens, classes]")
+    length, classes = logits.shape
+    if length == 0:
+        return []
+    if classes != len(label_list):
+        raise ValueError(f"logit classes {classes} != labels {len(label_list)}")
+    o_idx, i_prev = _bio_transitions(label_list)
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    log_probs = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+    p_pii = 1.0 - np.exp(log_probs[:, o_idx])
+    scores = log_probs.copy()
+    force_o = p_pii < float(threshold)
+    if force_o.any():
+        forced = np.full((int(force_o.sum()), classes), -1e9, dtype=np.float32)
+        forced[:, o_idx] = log_probs[force_o, o_idx]
+        scores[force_o] = forced
+    back = np.zeros((length, classes), dtype=np.int16)
+    dp = scores[0].copy()
+    for cls in i_prev:
+        dp[cls] = -1e9
+    for position in range(1, length):
+        max_all = int(np.argmax(dp))
+        new_dp = dp[max_all] + scores[position]
+        back[position] = max_all
+        for cls in range(classes):
+            if cls in i_prev:
+                prev_a, prev_b = i_prev[cls]
+                if dp[prev_a] >= dp[prev_b]:
+                    best_prev, best_value = int(prev_a), dp[prev_a]
+                else:
+                    best_prev, best_value = int(prev_b), dp[prev_b]
+                new_dp[cls] = best_value + scores[position, cls]
+                back[position, cls] = best_prev
+        dp = new_dp
+    end_cls = int(np.argmax(dp))
+    path = [0] * length
+    path[-1] = end_cls
+    for position in range(length - 1, 0, -1):
+        path[position - 1] = int(back[position, path[position]])
+    return path
+
+
+def resolve_bio_feature_mode(
+    config: dict | None,
+    *,
+    input_dim: int | None = None,
+    hidden_dim: int | None = None,
+) -> tuple[str, int, int | None]:
+    """Single source of truth for typed BIO (feature_mode, feature_layers, hidden_dim).
+
+    Normalizes missing/empty/"auto" consistently across head construction,
+    torch/ONNX loaders, and ONNX export.
+    """
+    cfg = dict(config or {})
+    raw_layers = cfg.get("feature_layers")
+    if raw_layers is None:
+        raw_layers = cfg.get("layers", 4)
+    if raw_layers is None:
+        raw_layers = 4
+    if isinstance(raw_layers, bool) or not isinstance(raw_layers, int) or raw_layers <= 0:
+        raise ValueError(f"feature_layers must be a positive integer, got {raw_layers!r}")
+    feature_layers = int(raw_layers)
+
+    def _positive_int(value, name: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"invalid {name}: {value!r}")
+        number = int(value)
+        if number != value or number <= 0:
+            raise ValueError(f"invalid {name}: {value!r}")
+        return number
+
+    cfg_input = _positive_int(cfg.get("input_dim"), "input_dim")
+    arg_input = _positive_int(input_dim, "input_dim")
+    if arg_input is not None and cfg_input is not None and arg_input != cfg_input:
+        raise ValueError(f"config input_dim {cfg_input} != weight width {arg_input}")
+    width = arg_input if arg_input is not None else cfg_input
+
+    cfg_hidden = _positive_int(cfg.get("hidden_dim"), "hidden_dim")
+    arg_hidden = _positive_int(hidden_dim, "hidden_dim")
+    if arg_hidden is not None and cfg_hidden is not None and arg_hidden != cfg_hidden:
+        raise ValueError(f"config hidden_dim {cfg_hidden} != encoder hidden_dim {arg_hidden}")
+    hidden = arg_hidden if arg_hidden is not None else cfg_hidden
+
+    raw_mode = cfg.get("feature_mode")
+    mode = "" if raw_mode is None else str(raw_mode).strip()
+    if mode not in {"", "auto", "last", "concat"}:
+        raise ValueError(f"unknown feature mode: {mode}")
+    if mode in {"", "auto"}:
+        if (
+            width is not None
+            and hidden is not None
+            and feature_layers > 1
+            and width == feature_layers * hidden
+            and width != hidden
+        ):
+            mode = "concat"
+        else:
+            mode = "last"
+
+    if hidden is None and width is not None:
+        if mode == "last":
+            hidden = width
+        elif mode == "concat" and width % feature_layers == 0:
+            hidden = width // feature_layers
+    return mode, feature_layers, hidden
+
+
+def decode_bio_row_per_window(
+    text: str,
+    offsets,
+    token_logits,
+    threshold: float,
+    labels: list[str] | tuple[str, ...] | None = None,
+    window_starts=None,
+    special=None,
+    norm_map: list[tuple[int, int]] | None = None,
+    norm_len: int | None = None,
+    norm_text: str | None = None,
+) -> list[dict]:
+    """Decode each sliding window separately, then union spans onto original text."""
+    from itertools import pairwise
+
+    import numpy as np
+
+    from pii_mask_norm import bridge_zero_width_flags
+
+    label_list = list(BIO_LABELS if labels is None else labels)
+    o_idx = _o_index(label_list)
+    logits_array = np.asarray(token_logits, dtype=np.float32)
+    offset_list = [(int(item[0]), int(item[1])) for item in offsets]
+    token_count = len(offset_list)
+    if logits_array.ndim != 2 or logits_array.shape[0] != token_count:
+        raise ValueError("token_logits must align with offsets")
+    special_array = (
+        np.asarray(special, dtype=bool)
+        if special is not None
+        else np.zeros(token_count, dtype=bool)
+    )
+    if window_starts is None:
+        boundaries = [0, token_count]
+    else:
+        raw = [max(0, min(int(value), token_count)) for value in window_starts]
+        if not raw:
+            boundaries = [0, token_count]
+        else:
+            if raw[0] != 0:
+                raw.insert(0, 0)
+            if raw[-1] != token_count:
+                raw.append(token_count)
+            boundaries = sorted(set(raw))
+            if boundaries[0] != 0:
+                boundaries.insert(0, 0)
+            if boundaries[-1] != token_count:
+                boundaries.append(token_count)
+    if norm_map is not None:
+        map_len = len(norm_map) if norm_len is None else int(norm_len)
+        flags = [False] * map_len
+        flag_limit = min(map_len, len(norm_map))
+    else:
+        flags = [False] * len(text)
+        flag_limit = len(text)
+    for start_boundary, end_boundary in pairwise(boundaries):
+        if end_boundary <= start_boundary:
+            continue
+        active = [
+            index
+            for index in range(start_boundary, end_boundary)
+            if not special_array[index] and offset_list[index][1] > offset_list[index][0]
+        ]
+        if not active:
+            continue
+        decoded = viterbi_decode_row(logits_array[active], threshold, labels=label_list)
+        for token_index, cls in zip(active, decoded, strict=True):
+            if cls == o_idx:
+                continue
+            span_start, span_end = offset_list[token_index]
+            clamped_start = max(0, min(span_start, flag_limit))
+            clamped_end = max(0, min(span_end, flag_limit))
+            for position in range(clamped_start, clamped_end):
+                flags[position] = True
+    if norm_map is not None:
+        if norm_text is not None:
+            clear_lure_chars(norm_text, flags)
+        orig_flags = [False] * len(text)
+        for normalized_index, flag in enumerate(flags):
+            if not flag:
+                continue
+            orig_start, orig_end = norm_map[normalized_index]
+            for position in range(
+                max(0, int(orig_start)), min(len(text), int(orig_end))
+            ):
+                orig_flags[position] = True
+        flags = orig_flags
+        bridge_zero_width_flags(text, flags)
+        if norm_text is None:
+            clear_lure_chars(text, flags)
+    else:
+        bridge_zero_width_flags(text, flags)
+        clear_lure_chars(text, flags)
+    return spans_from_flags(text, flags)
+
+
+class TypedBioLinearHead:
+    """NumPy linear BIO tagger on frozen-encoder features with Viterbi decoding."""
+
+    def __init__(
+        self,
+        weight,
+        bias,
+        labels=None,
+        *,
+        feature_mode: str = "last",
+        feature_layers: int = 4,
+        hidden_dim: int | None = None,
+        normalization: str = "none",
+        temperature=1.0,
+        threshold: float = 0.5,
+        eps: float = 1e-5,
+        threshold_semantics: str = "force_o_below",
+        per_window_decode: bool = True,
+    ):
+        if labels is None:
+            label_list = list(BIO_LABELS)
+        else:
+            try:
+                label_list = [str(label) for label in labels]
+            except TypeError as exc:
+                raise ValueError("labels must be a sequence of strings") from exc
+        if not label_list:
+            raise ValueError("labels must not be empty")
+        self.labels = label_list
+        self.num_classes = len(label_list)
+        self.o_index = _o_index(label_list)
+        weight_array = _to_numpy_array(weight)
+        if weight_array.ndim != 2:
+            raise ValueError(f"weight must be 2-D, got shape {weight_array.shape}")
+        if int(weight_array.shape[0]) != self.num_classes:
+            raise ValueError(
+                f"labels count {self.num_classes} != weight rows {int(weight_array.shape[0])}"
+            )
+        bias_array = _to_numpy_array(bias)
+        if bias_array.ndim != 1 or int(bias_array.shape[0]) != self.num_classes:
+            raise ValueError(
+                f"bias shape {bias_array.shape} != ({self.num_classes},)"
+            )
+        input_dim = int(weight_array.shape[1])
+        feature_mode, feature_layers, resolved_hidden = resolve_bio_feature_mode(
+            {
+                "feature_mode": feature_mode,
+                "feature_layers": feature_layers,
+                "input_dim": input_dim,
+                "hidden_dim": hidden_dim,
+            },
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+        )
+        if feature_mode == "concat":
+            if input_dim % feature_layers != 0:
+                raise ValueError(
+                    f"input_dim {input_dim} is not divisible by feature_layers {feature_layers}"
+                )
+            inferred_hidden = input_dim // feature_layers
+            if resolved_hidden is not None and resolved_hidden != inferred_hidden:
+                raise ValueError(
+                    f"input_dim {input_dim} != feature_layers*hidden_dim "
+                    f"({feature_layers}*{resolved_hidden}={feature_layers * resolved_hidden})"
+                )
+            hidden_dim = inferred_hidden
+        else:
+            if resolved_hidden is not None and input_dim != resolved_hidden:
+                raise ValueError(
+                    f"input_dim {input_dim} != hidden_dim {resolved_hidden} for feature_mode=last"
+                )
+            hidden_dim = input_dim
+        normalization = str(normalization or "none")
+        if normalization not in {"none", "nfkc_zw_ws"}:
+            raise ValueError(f"unknown normalization mode: {normalization}")
+        threshold_semantics = str(threshold_semantics or "force_o_below")
+        if threshold_semantics != "force_o_below":
+            raise ValueError(
+                "typed_bio_linear_viterbi requires force_o_below threshold semantics"
+            )
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError(f"invalid mask threshold: {threshold!r}")
+        threshold_value = float(threshold)
+        if not math.isfinite(threshold_value):
+            raise ValueError(f"invalid mask threshold: {threshold!r}")
+        if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+            raise ValueError(f"invalid layer norm eps: {eps!r}")
+        eps_value = float(eps)
+        if not math.isfinite(eps_value) or eps_value <= 0.0:
+            raise ValueError(f"invalid layer norm eps: {eps!r}")
+        temperature_value, temperature_vector = _resolve_bio_temperature(
+            temperature, self.num_classes
+        )
+        self.weight = weight_array
+        self.bias = bias_array
+        self.input_dim = input_dim
+        self.feature_mode = feature_mode
+        self.feature_layers = feature_layers
+        self.hidden_dim = int(hidden_dim)
+        self.normalization = normalization
+        self.temperature = temperature_value
+        self.temperature_vector = temperature_vector
+        self.threshold = threshold_value
+        self.threshold_semantics = threshold_semantics
+        self.eps = eps_value
+        self.per_window_decode = bool(per_window_decode)
+
+    @classmethod
+    def from_state_dict(cls, state_dict, config=None, hidden_dim: int | None = None):
+        config = dict(config or {})
+        state = typed_bio_state_from_checkpoint(state_dict)
+        weight = _to_numpy_array(state["linear.weight"])
+        bias = _to_numpy_array(state["linear.bias"])
+        labels = config.get("labels")
+        if labels is None:
+            labels = BIO_LABELS
+        feature_mode, feature_layers, resolved_hidden = resolve_bio_feature_mode(
+            config,
+            input_dim=int(weight.shape[1]),
+            hidden_dim=hidden_dim,
+        )
+        eps = config.get("eps", 1e-5)
+        if eps is None:
+            eps = 1e-5
+        temperature = config.get("temperature", 1.0)
+        if temperature is None:
+            temperature = 1.0
+        return cls(
+            weight,
+            bias,
+            labels,
+            feature_mode=feature_mode,
+            feature_layers=feature_layers,
+            hidden_dim=resolved_hidden,
+            normalization=config.get("normalization") or "none",
+            temperature=temperature,
+            threshold=config.get("mask_threshold", 0.5),
+            eps=eps,
+            threshold_semantics=config.get("threshold_semantics") or "force_o_below",
+            per_window_decode=bool(config.get("per_window_decode", True)),
+        )
+
+    @classmethod
+    def from_torch_checkpoint(cls, path, hidden_dim: int | None = None):
+        """Optional torch load helper; runtime inference itself stays torch-free."""
+        import torch
+
+        checkpoint = Path(path)
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if (
+            not isinstance(payload, dict)
+            or "config" not in payload
+            or "state_dict" not in payload
+        ):
+            raise ValueError(f"{checkpoint} is not a valid pii_mask checkpoint")
+        config = dict(payload.get("config") or {})
+        if config.get("task") != "pii_mask":
+            raise ValueError(f"{checkpoint} is not a pii_mask checkpoint")
+        head_type = str(payload.get("head_type") or config.get("head_type") or "")
+        if head_type and head_type != TYPED_BIO_HEAD_TYPE:
+            raise ValueError(f"{checkpoint} is not a {TYPED_BIO_HEAD_TYPE} checkpoint")
+        if head_type == TYPED_BIO_HEAD_TYPE and not config.get("head_type"):
+            config["head_type"] = head_type
+        return cls.from_state_dict(payload["state_dict"], config, hidden_dim=hidden_dim)
+
+    def normalized_features(self, raw):
+        import numpy as np
+
+        values = np.asarray(raw, dtype=np.float32)
+        if self.feature_mode == "last":
+            if values.ndim < 1:
+                raise ValueError("raw features must have at least one dimension")
+            width = int(values.shape[-1])
+            if width == self.hidden_dim:
+                last = values
+            elif width == self.feature_layers * self.hidden_dim:
+                last = values[..., -self.hidden_dim :]
+            else:
+                raise ValueError(
+                    f"raw feature width {width} != hidden_dim {self.hidden_dim}"
+                )
+            mean = last.mean(axis=-1, keepdims=True)
+            centered = last - mean
+            variance = np.mean(centered * centered, axis=-1, keepdims=True)
+            return (centered / np.sqrt(variance + self.eps)).astype(np.float32)
+        expected = self.feature_layers * self.hidden_dim
+        if values.ndim < 1 or int(values.shape[-1]) != expected:
+            width = int(values.shape[-1]) if values.ndim >= 1 else None
+            raise ValueError(
+                f"raw feature width {width} != layers*hidden_dim "
+                f"({self.feature_layers}*{self.hidden_dim}={expected})"
+            )
+        reshaped = values.reshape(
+            *values.shape[:-1], self.feature_layers, self.hidden_dim
+        )
+        mean = reshaped.mean(axis=-1, keepdims=True)
+        centered = reshaped - mean
+        variance = np.mean(centered * centered, axis=-1, keepdims=True)
+        normed = centered / np.sqrt(variance + self.eps)
+        return normed.reshape(*values.shape[:-1], expected).astype(np.float32)
+
+    def logits(self, raw):
+        features = self.normalized_features(raw)
+        return (features @ self.weight.T + self.bias).astype("float32")
+
+    def apply_temperature(self, logits):
+        import numpy as np
+
+        values = np.asarray(logits, dtype=np.float32)
+        if values.ndim < 1 or int(values.shape[-1]) != self.num_classes:
+            raise ValueError(
+                f"logits must have {self.num_classes} classes, got shape {values.shape}"
+            )
+        return (values / self.temperature_vector).astype(np.float32)
+
+    def pii_probs(self, logits, apply_temperature: bool = True):
+        import numpy as np
+
+        scaled = (
+            self.apply_temperature(logits)
+            if apply_temperature
+            else np.asarray(logits, dtype=np.float32)
+        )
+        shifted = scaled - scaled.max(axis=-1, keepdims=True)
+        exp_values = np.exp(shifted)
+        probs = exp_values / exp_values.sum(axis=-1, keepdims=True)
+        return (1.0 - probs[..., self.o_index]).astype(np.float32)
+
+    def viterbi_decode_row(self, logits, threshold: float | None = None) -> list[int]:
+        threshold_value = self.threshold if threshold is None else float(threshold)
+        scaled = self.apply_temperature(logits)
+        return viterbi_decode_row(scaled, threshold_value, labels=self.labels)
+
+    def decode_spans(
+        self,
+        text: str,
+        offsets,
+        raw_logits,
+        threshold: float | None = None,
+        window_starts=None,
+        special=None,
+        norm_map: list[tuple[int, int]] | None = None,
+        norm_len: int | None = None,
+    ) -> list[dict]:
+        threshold_value = self.threshold if threshold is None else float(threshold)
+        scaled = self.apply_temperature(raw_logits)
+        return decode_bio_row_per_window(
+            text,
+            offsets,
+            scaled,
+            threshold_value,
+            labels=self.labels,
+            window_starts=window_starts,
+            special=special,
+            norm_map=norm_map,
+            norm_len=norm_len,
+        )
