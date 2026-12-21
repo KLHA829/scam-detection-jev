@@ -8,10 +8,10 @@ This folder holds the **PII mask AttentionHead** checkpoint only (~2.3 MB). The 
 
 | | |
 |--|--|
-| Tag | `jevlike-pii-mask-hn2` |
-| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2 |
-| 資產 | `jevlike_hf_pii_mask_hn2.pt`（約 2.3 MB） |
-| SHA-256 | `55a52625d328f58e5aa227039b31f83308f8a5e2b233ca61ad7de614a8a9a5fa` |
+| Tag | `jevlike-pii-mask-hn3` |
+| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn3 |
+| 資產 | `jevlike_hf_pii_mask_hn3.pt`（約 304 KB） |
+| SHA-256 | `e3d358783ae04ba1105be268c49bc295ec84266a49cfd8b71adfaca151830718` |
 
 ```bash
 scripts/download_pii_mask_ckpt.sh
@@ -19,7 +19,7 @@ scripts/download_pii_mask_ckpt.sh
 
 預設寫入 `models/jevlike_hf_pii_mask.pt`；設咗 `JEVLIKE_MASK_CKPT` 就寫去嗰個路徑（相對路徑由 repo root 計）。腳本會核對 SHA-256。`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。
 
-`hn2` 喺 scam-detection-jev-lab `fixtures/pii-mask-eval.json`（85 案）嘅固定評估：precision 0.9805、recall 1.0000、F1 0.9901；67/67 個 secret 全遮，36/36 條 hard-negative 冇誤遮。
+`hn3` 係用精確凸最佳化 L2 logistic regression（`rank=32`、`l2=3e-3`、`temperature=0.9043`、`mask_threshold=0.5`）喺凍結 `hfl/chinese-roberta-wwm-ext` 上訓練嘅反過擬合校準頭。喺零洩漏盲測 `ood_test`（410 案）：字元準確率 96.28%、precision 0.9126、recall 0.8687、F1 0.8901、NLL 0.0956、ECE 0.0045（對比 `hn2`：F1 0.7636、NLL 0.6783、ECE 0.0830）；`fixtures/legit-messages.json`（337 條）有遮行數由 234 降到 157，明顯非人名誤遮由 109 降到 47。需要已合併嘅 PR #364（支援可選 `config["temperature"]`）。
 
 **不要** 把 `hfl/chinese-roberta-wwm-ext` 編碼器（約 400 MB）commit 進 repo。第一次跑 `python jevlike_serve.py` 會寫入 Hugging Face cache（通常 `~/.cache/huggingface/`），Raspberry Pi 上可能要數分鐘。
 
@@ -69,7 +69,7 @@ python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_h
 
 1. 下載模型 / Download checkpoint:
    - macOS / Raspberry Pi: `scripts/download_pii_mask_ckpt.sh`
-   - Windows (Git Bash): `bash scripts/download_pii_mask_ckpt.sh`（若失敗，手動下載 `jevlike_hf_pii_mask_hn2.pt` 到 `models/jevlike_hf_pii_mask.pt` 並核對上方 SHA-256）
+   - Windows (Git Bash): `bash scripts/download_pii_mask_ckpt.sh`（若失敗，手動下載 `jevlike_hf_pii_mask_hn3.pt` 到 `models/jevlike_hf_pii_mask.pt` 並核對上方 SHA-256）
 2. 啟動 worker / Start worker（記得先 `export` / 設定 `JEVLIKE_MASK_CKPT`，因為 worker 唔會自動讀 `.env`）：
    - macOS / Raspberry Pi: `JEVLIKE_MASK_CKPT=models/jevlike_hf_pii_mask.pt .venv/bin/python jevlike_serve.py`
    - Windows (PowerShell): `$env:JEVLIKE_MASK_CKPT="models/jevlike_hf_pii_mask.pt"; .\.venv\Scripts\python.exe jevlike_serve.py`
@@ -80,6 +80,6 @@ python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_h
    - **搵唔到模型 / Missing model**: 重新執行 `scripts/download_pii_mask_ckpt.sh` 或檢查 `JEVLIKE_MASK_CKPT` 路徑。
    - **模型或環境唔相容（或模型檔損壞） / Incompatible or corrupt model or runtime**:
      - macOS / Raspberry Pi / Windows (Git Bash): `JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh`
-     - Windows (PowerShell): `$env:JEVLIKE_CKPT_FORCE="1"; bash scripts/download_pii_mask_ckpt.sh`（若無 Git Bash，手動重新下載 `jevlike_hf_pii_mask_hn2.pt` 覆蓋並核對上方 SHA-256）
+     - Windows (PowerShell): `$env:JEVLIKE_CKPT_FORCE="1"; bash scripts/download_pii_mask_ckpt.sh`（若無 Git Bash，手動重新下載 `jevlike_hf_pii_mask_hn3.pt` 覆蓋並核對上方 SHA-256）
      - 若仍然報錯，重建 `.venv` 並安裝 `requirements-onnx.txt`（或兼容嘅 CPU torch）。
 

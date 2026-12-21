@@ -4,9 +4,9 @@
 # asset; Hugging Face Hub supplies it the first time jevlike_serve.py starts.
 #
 # Canonical release:
-#   Tag:    jevlike-pii-mask-hn2
-#   Asset:  jevlike_hf_pii_mask_hn2.pt
-#   SHA256: 55a52625d328f58e5aa227039b31f83308f8a5e2b233ca61ad7de614a8a9a5fa
+#   Tag:    jevlike-pii-mask-hn3
+#   Asset:  jevlike_hf_pii_mask_hn3.pt
+#   SHA256: e3d358783ae04ba1105be268c49bc295ec84266a49cfd8b71adfaca151830718
 #
 # Usage:
 #   scripts/download_pii_mask_ckpt.sh
@@ -19,9 +19,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${JEVLIKE_RELEASE_REPO:-KLHA829/scam-detection-jev}"
-TAG="jevlike-pii-mask-hn2"
-ASSET="jevlike_hf_pii_mask_hn2.pt"
-EXPECTED_SHA256="55a52625d328f58e5aa227039b31f83308f8a5e2b233ca61ad7de614a8a9a5fa"
+TAG="jevlike-pii-mask-hn3"
+ASSET="jevlike_hf_pii_mask_hn3.pt"
+EXPECTED_SHA256="e3d358783ae04ba1105be268c49bc295ec84266a49cfd8b71adfaca151830718"
 DEST="${JEVLIKE_MASK_CKPT:-$ROOT/models/jevlike_hf_pii_mask.pt}"
 case "$DEST" in
   /*) ;;
@@ -33,7 +33,7 @@ TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 # API fallback cannot assume the POSIX name.
 PY="$(command -v python3 || command -v python || true)"
 DOWNLOAD_URL="${JEVLIKE_DOWNLOAD_URL:-https://github.com/${REPO}/releases/download/${TAG}/${ASSET}}"
-MIN_BYTES="${JEVLIKE_CKPT_MIN_BYTES:-1000000}"
+MIN_BYTES="${JEVLIKE_CKPT_MIN_BYTES:-100000}"
 
 mkdir -p "$DIR"
 TMP="$DIR/.${ASSET}.partial"
