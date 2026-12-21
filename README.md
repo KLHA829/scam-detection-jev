@@ -201,7 +201,7 @@ npm start
 
 揀好處理方式之後，喺 WhatsApp 同自己嘅對話撳「睇檢查狀態」，就會見到上次幾時成功檢查訊息。檢查中斷同恢復嗰陣，機械人會喺呢度提你。冇提醒唔代表安全。
 
-掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
+掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-v4-bio](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v4-bio)（上一個 `jevlike-pii-mask-hn2` `AttentionHead` fallback Release 仍然可用）（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
 
 </details>
 
@@ -286,9 +286,9 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_RELEASE_REPO` | `KLHA829/scam-detection-jev` | GitHub release repository. |
-| `JEVLIKE_DOWNLOAD_URL` | `https://github.com/{repo}/releases/download/jevlike-pii-mask-hn2/jevlike_hf_pii_mask_hn2.pt` | Direct download URL override. |
+| `JEVLIKE_DOWNLOAD_URL` | `https://github.com/{repo}/releases/download/jevlike-pii-mask-v4-bio/jevlike_hf_pii_mask_v4_concat_perclass.pt` | Direct download URL override. |
 | `JEVLIKE_MASK_CKPT` | Repo `models/jevlike_hf_pii_mask.pt` | Helper destination (relative paths resolve from repo root). |
-| `JEVLIKE_CKPT_MIN_BYTES` | `1000000` | Minimum size accepted as a checkpoint. |
+| `JEVLIKE_CKPT_MIN_BYTES` | `200000` | Minimum size accepted as a checkpoint. |
 | `JEVLIKE_CKPT_FORCE` | `0` | Exactly `1` bypasses the existing-destination shortcut and downloads again. |
 | `GH_TOKEN`, `GITHUB_TOKEN` | Unset | Optional GitHub auth; first nonempty token wins. Never commit tokens. |
 
@@ -302,7 +302,7 @@ Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can
 
 ### Known Limits & Unverified Areas
 
-- **Local PII masking:** Tested on synthetic sets only — not zero-PII on real-world Hong Kong Cantonese chats. With the published `jevlike-pii-mask-hn2` head (`torch==2.12.1+cpu`), `main` leaked `1949` in `"Born in 1949, please call back."` and left partial fragments on a few birth-date/address examples (see PR #356 for explicit-field post-masking coverage). Ambiguous brand/person names such as `我係周大福` are over-masked as `<NAME_1>` by the neural head and cannot be separated structurally without a brand list.
+- **Local PII masking:** Tested on synthetic sets only — not zero-PII on real-world Hong Kong Cantonese chats. The published `jevlike-pii-mask-v4-bio` checkpoint (typed BIO, requires PR #366 runtime) reports synthetic-only evals: `blind_hk_holdout_v2` F1 0.9169, `ood_test` F1 0.9362, `independent_hk_stress` F1 0.8932, and 27/322 clear non-name overmask on `legit-messages.json`. Known limitations: `whitespace_noise` and `emoji_noise` metamorphic drops still exceed 0.03; ambiguous brand/person names such as `我係周大福` are over-masked as `<NAME_1>` by the neural head and cannot be separated structurally without a brand list. With the earlier `jevlike-pii-mask-hn2` head (`torch==2.12.1+cpu`), `main` leaked `1949` in `"Born in 1949, please call back."` and left partial fragments on a few birth-date/address examples (see PR #356 for explicit-field post-masking coverage); `hn2` remains available as the previous AttentionHead fallback release.
 - **Status & missed messages:** Tapping **睇檢查狀態** shows the last successfully masked check and any recorded replay/check gap (stalled-stream gaps currently send a one-time reconnect notice rather than persisting on the status screen). Absence of a warning never guarantees a message is safe.
 - **Real-phone behaviour:** Whether older Hong Kong Cantonese adults notice a self-chat warning in time while a payment request is on screen has **not** been tested with real people yet (see the usability protocol in PR #357).
 - **Native OS startup:** Automated CI covers Linux containers and offline stubs only. Native Windows, macOS, and Raspberry Pi startup must be verified manually before handing a device to an older adult (see PR #359).
