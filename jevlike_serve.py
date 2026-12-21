@@ -406,18 +406,36 @@ def _is_typed_bio_config(config) -> bool:
     return str((config or {}).get("head_type") or "") == "typed_bio_linear_viterbi"
 
 
-def _bio_encoder_feature_settings(config: dict, enc_dir: Path | None = None) -> tuple[str, int]:
-    if not _is_typed_bio_config(config):
+def _bio_encoder_feature_settings(
+    config: dict,
+    enc_dir: Path | None = None,
+    head_meta: dict | None = None,
+) -> tuple[str, int]:
+    meta = dict(head_meta or {})
+    merged = dict(config or {})
+    if not merged.get("head_type") and meta.get("head_type"):
+        merged["head_type"] = meta.get("head_type")
+    if not _is_typed_bio_config(merged):
         return "last", 0
     from pii_mask_head import resolve_bio_feature_mode
 
+    for key in ("feature_mode", "feature_layers", "input_dim", "hidden_dim"):
+        if merged.get(key) is None and meta.get(key) is not None:
+            merged[key] = meta.get(key)
+    if merged.get("hidden_dim") is None and meta.get("hidden_size") is not None:
+        merged["hidden_dim"] = meta.get("hidden_size")
     hidden_size = None
     if enc_dir is not None:
         tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
         candidate = tokenizer_meta.get("hidden_size")
         if isinstance(candidate, int) and not isinstance(candidate, bool):
             hidden_size = candidate
-    mode, layers, _resolved_hidden = resolve_bio_feature_mode(config, hidden_dim=hidden_size)
+    input_dim = merged.get("input_dim")
+    mode, layers, _resolved_hidden = resolve_bio_feature_mode(
+        merged,
+        input_dim=input_dim if isinstance(input_dim, int) and not isinstance(input_dim, bool) else None,
+        hidden_dim=hidden_size,
+    )
     return mode, layers
 
 
@@ -469,7 +487,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         or DEFAULT_ENCODER
     )
     enc_dir = _encoder_cache_dir(cache_dir, encoder)
-    feature_mode, feature_layers = _bio_encoder_feature_settings(config, enc_dir)
+    feature_mode, feature_layers = _bio_encoder_feature_settings(config, enc_dir, head_meta=head_meta)
     cache_ready = (
         head_npz.is_file()
         and head_json.is_file()
@@ -539,6 +557,15 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
             config,
             hidden_dim=meta_hidden if isinstance(meta_hidden, int) else None,
         )
+        if not _onnx_encoder_cache_valid(
+            enc_dir,
+            encoder,
+            feature_mode=head.feature_mode,
+            feature_layers=head.feature_layers,
+        ):
+            raise IncompatibleMaskRuntimeError(
+                f"ONNX encoder cache does not match BIO head ({head.feature_mode}, layers={head.feature_layers})"
+            )
         temperature = head.temperature
     else:
         temperature = resolve_mask_temperature(config)

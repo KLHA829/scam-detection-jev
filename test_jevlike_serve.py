@@ -3343,6 +3343,30 @@ class TypedBioOnnxExportAndServeTests(unittest.TestCase):
         self.assertIsNone(captured["window_starts"])
         self.assertEqual(captured["norm_text"], "hello")
 
+        # 5. ONNX cache mode helper uses head_meta fields when config omits input_dim/feature_mode.
+        cfg_hidden_only = {"head_type": "typed_bio_linear_viterbi", "hidden_dim": hidden, "layers": layers}
+        head_meta_concat = {
+            "head_type": "typed_bio_linear_viterbi",
+            "feature_mode": "concat",
+            "feature_layers": layers,
+            "input_dim": width,
+            "hidden_size": hidden,
+        }
+        self.assertEqual(
+            serve._bio_encoder_feature_settings(cfg_hidden_only, head_meta=head_meta_concat),
+            ("concat", layers),
+        )
+        # Even without feature_mode in head_meta, input_dim + hidden_size resolves concat.
+        head_meta_width_only = {
+            "head_type": "typed_bio_linear_viterbi",
+            "input_dim": width,
+            "hidden_size": hidden,
+        }
+        self.assertEqual(
+            serve._bio_encoder_feature_settings(cfg_hidden_only, head_meta=head_meta_width_only),
+            ("concat", layers),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
