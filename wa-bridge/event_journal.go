@@ -18,7 +18,7 @@ func (s *BridgeStore) StartJournalEpoch(ctx context.Context, epoch string) (bool
 	if err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM bridge_event_journal)`).Scan(&fresh); err != nil {
 		return false, fmt.Errorf("check journal history: %w", err)
 	}
-	return fresh, s.appendJournal(ctx, epoch, 0, journalEpochStartType, nil)
+	return fresh, s.appendJournal(ctx, epoch, 0, journalEpochStartType, nil, 0)
 }
 
 func (s *BridgeStore) BindJournalOwner(ctx context.Context, epoch, owner string) error {
@@ -38,18 +38,18 @@ func (s *BridgeStore) BindJournalOwner(ctx context.Context, epoch, owner string)
 }
 
 func (s *BridgeStore) AppendJournalEvent(ctx context.Context, epoch string, evt BridgeEvent) error {
-	return s.appendJournal(ctx, epoch, evt.Seq, evt.Type, evt.Data)
+	return s.appendJournal(ctx, epoch, evt.Seq, evt.Type, evt.Data, evt.At)
 }
 
-func (s *BridgeStore) appendJournal(ctx context.Context, epoch string, seq uint64, eventType string, data any) error {
+func (s *BridgeStore) appendJournal(ctx context.Context, epoch string, seq uint64, eventType string, data any, atMs int64) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("marshal journal event: %w", err)
 	}
 	if _, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO bridge_event_journal(epoch, seq, type, data_json) VALUES ($1, $2, $3, $4)`,
-		epoch, int64(seq), eventType, string(raw),
+		`INSERT INTO bridge_event_journal(epoch, seq, type, data_json, at_ms) VALUES ($1, $2, $3, $4, $5)`,
+		epoch, int64(seq), eventType, string(raw), atMs,
 	); err != nil {
 		return fmt.Errorf("append journal event: %w", err)
 	}
@@ -83,7 +83,7 @@ func (s *BridgeStore) JournalEventsAfter(ctx context.Context, epoch string, seq 
 	}
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT log_id, epoch, seq, type, data_json FROM bridge_event_journal WHERE log_id > ? ORDER BY log_id LIMIT ?`,
+		`SELECT log_id, epoch, seq, type, data_json, at_ms FROM bridge_event_journal WHERE log_id > ? ORDER BY log_id LIMIT ?`,
 		start, maxJournalEvents+1,
 	)
 	if err != nil {
@@ -99,7 +99,7 @@ func (s *BridgeStore) JournalEventsAfter(ctx context.Context, epoch string, seq 
 			evt      BridgeEvent
 			raw      string
 		)
-		if err := rows.Scan(&logID, &evtEpoch, &evtSeq, &evt.Type, &raw); err != nil {
+		if err := rows.Scan(&logID, &evtEpoch, &evtSeq, &evt.Type, &raw, &evt.At); err != nil {
 			return nil, false, fmt.Errorf("scan journal event: %w", err)
 		}
 		// Per-epoch sequence numbers alone cannot detect an entire missing epoch.

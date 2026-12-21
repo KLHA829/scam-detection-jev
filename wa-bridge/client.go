@@ -2122,6 +2122,9 @@ func (b *WhatsmeowBridge) MuteChat(ctx context.Context, chatID string, muted boo
 	if cli == nil {
 		return errNotReady
 	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
+	}
 	return cli.SendAppState(ctx, appstate.BuildMute(target, muted, 0))
 }
 
@@ -2141,6 +2144,9 @@ func (b *WhatsmeowBridge) BlockContact(ctx context.Context, id string, blocked b
 	cli := b.currentClient()
 	if cli == nil {
 		return errNotReady
+	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
 	}
 	_, err = cli.UpdateBlocklist(ctx, target, action, "")
 	return err

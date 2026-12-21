@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,11 +39,12 @@ var gapReplayableEventTypes = map[string]bool{
 }
 
 type BridgeEvent struct {
-	ID   string `json:"id,omitempty"`
-	Seq  uint64 `json:"seq,omitempty"`
-	At   int64  `json:"at,omitempty"`
-	Type string `json:"type"`
-	Data any    `json:"data,omitempty"`
+	ID         string `json:"id,omitempty"`
+	Seq        uint64 `json:"seq,omitempty"`
+	At         int64  `json:"at,omitempty"`
+	Type       string `json:"type"`
+	Data       any    `json:"data,omitempty"`
+	Superseded bool   `json:"superseded,omitempty"`
 }
 
 type EventHub struct {
@@ -438,6 +440,8 @@ func (h *EventHub) subscribe(buffer int, cursor string, stream bool) (<-chan Bri
 		buffer = 64
 	}
 
+	trimmedCursor := strings.TrimSpace(cursor)
+	epoch, seq, validCursor := splitEventCursor(trimmedCursor)
 	h.mu.Lock()
 	sub := &eventSubscriber{stream: stream}
 	var replay []BridgeEvent
@@ -455,10 +459,31 @@ func (h *EventHub) subscribe(buffer int, cursor string, stream bool) (<-chan Bri
 			Data: map[string]any{"qr": h.lastQR},
 		})
 	}
+	// Health can be stale by the time a subscriber connects. Bind the
+	// current owner before replaying a vote or message from before ready.
+	if h.ready != nil && (!validCursor || epoch != h.epoch || seq < h.ready.Seq) {
+		for i, evt := range replay {
+			if evt.ID == h.ready.ID {
+				break
+			}
+			if gapReplayableEventTypes[evt.Type] {
+				replay = slices.Insert(replay, i, BridgeEvent{Type: "ready", Data: h.ready.Data})
+				break
+			}
+		}
+	}
 	ch := make(chan BridgeEvent, len(replay)+buffer)
 	for _, evt := range replay {
 		if stream && gapReplayableEventTypes[evt.Type] {
 			h.fresh = false
+		}
+		// Keep cursor order, but an earlier connection transition must not
+		// invalidate work already running against the current ready session.
+		if h.ready != nil && evt.ID != "" && evt.Seq < h.ready.Seq {
+			switch evt.Type {
+			case "disconnected", "auth_failure", "authenticated", "ready":
+				evt.Superseded = true
+			}
 		}
 		ch <- evt
 	}
