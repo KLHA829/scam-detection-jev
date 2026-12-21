@@ -25,6 +25,7 @@ ENV NODE_ENV=production \
     LLM_REVIEW_COOLDOWN_PATH=/data/llm-review-cooldown.json \
     BOT_CONTACT_NAMES_PATH=/data/bot-contact-names.json \
     USER_RESTORED_CHATS_PATH=/data/user-restored-chats.json \
+    RECENT_CONTEXT_PATH=/data/recent-context.json \
     BLOCK_LOG_PATH=/data/blocks.jsonl
 
 WORKDIR /app

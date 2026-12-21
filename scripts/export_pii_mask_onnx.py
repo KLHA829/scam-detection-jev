@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +160,43 @@ def export_head(cache_dir: Path, checkpoint: Path, config: dict, head_state: dic
     return npz_path, json_path, True
 
 
+def _write_bert_weights(path: Path, state: dict) -> None:
+    """Attach the FP32 weights one at a time, keeping the graph small enough for low-RAM hosts."""
+    import onnx
+
+    model = onnx.load(str(path))
+    graph = model.graph
+    if [item.name for item in graph.input[:2]] != ["input_ids", "attention_mask"]:
+        raise ValueError("unexpected BERT encoder inputs")
+    # Fold single-use linear weight transposes here. Otherwise ORT materializes a
+    # private copy of every matrix at startup instead of mapping the data file.
+    uses = Counter(name for node in graph.node for name in node.input)
+    uses.update(output.name for output in graph.output)
+    transposes = {
+        node.input[0]: node
+        for node in graph.node
+        if node.op_type == "Transpose"
+        and not node.domain
+        and uses[node.input[0]] == 1
+        and any(attr.name == "perm" and list(attr.ints) == [1, 0] for attr in node.attribute)
+    }
+    for param in graph.input[2:]:
+        weight = state[param.name]
+        name = param.name
+        transpose = transposes.get(name)
+        if transpose is not None:
+            weight = weight.t().contiguous()
+            name = transpose.output[0]
+            graph.node.remove(transpose)
+        tensor = onnx.numpy_helper.from_array(weight.numpy(), name=name)
+        onnx.external_data_helper.set_external_data(tensor, "encoder.onnx.data")
+        onnx.external_data_helper.save_external_data(tensor, str(path.parent))
+        tensor.ClearField("raw_data")
+        graph.initializer.append(tensor)
+    del graph.input[2:]
+    onnx.save_model(model, str(path))
+
+
 def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tuple[Path, bool]:
     target = encoder_dir(cache_dir, encoder_id)
     if not force and encoder_cache_valid(target, encoder_id):
@@ -166,7 +204,7 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
 
     import onnx
     import torch
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoModel, AutoTokenizer, BertModel
 
     tokenizer = AutoTokenizer.from_pretrained(encoder_id, use_fast=True)
     try:
@@ -188,14 +226,18 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
     try:
         onnx_path = stage / "encoder.onnx"
         hidden_size = int(model.config.hidden_size)
+        stream_weights = type(model) is BertModel and model.dtype == torch.float32
+        module = EncoderModule(model)
         ids = torch.ones(2, 8, dtype=torch.long)
         mask = torch.ones(2, 8, dtype=torch.long)
         with torch.inference_mode():
             torch.onnx.export(
-                EncoderModule(model),
+                module,
                 (ids, mask),
                 str(onnx_path),
                 dynamo=False,
+                export_params=not stream_weights,
+                do_constant_folding=not stream_weights,
                 opset_version=17,
                 input_names=["input_ids", "attention_mask"],
                 output_names=["last_hidden_state"],
@@ -205,16 +247,19 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
                     "last_hidden_state": {0: "batch", 1: "sequence"},
                 },
             )
-        del model, ids, mask
+        if stream_weights:
+            _write_bert_weights(onnx_path, module.state_dict())
+        del module, model, ids, mask
         gc.collect()
-        exported = onnx.load(str(onnx_path))
-        onnx.save_model(
-            exported,
-            str(onnx_path),
-            save_as_external_data=True,
-            all_tensors_to_one_file=True,
-            location="encoder.onnx.data",
-        )
+        if not stream_weights:
+            exported = onnx.load(str(onnx_path))
+            onnx.save_model(
+                exported,
+                str(onnx_path),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location="encoder.onnx.data",
+            )
         tokenizer.backend_tokenizer.save(str(stage / "tokenizer.json"))
         from pii_mask_head import encoder_source_identity
 

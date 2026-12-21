@@ -7,6 +7,7 @@ const { createActionPacer } = require('../../lib/action-pacer');
 async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails = false } = {}) {
   const events = [];
   const notices = [];
+  const guides = [];
   const prompts = [];
   let maskPending = false;
   let bArchivedWhileMaskPending = false;
@@ -16,7 +17,11 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   const transport = {
     getSelfWid: () => 'self@c.us',
     async sendText(_wid, text) {
-      const name = text.includes('左邊：Local A') ? 'A' : 'B';
+      if (text.startsWith('AI 點睇')) {
+        guides.push(text);
+        return { id: `guide-${guides.length}` };
+      }
+      const name = text.includes('邊個：Local A') ? 'A' : 'B';
       events.push(`${name}:receipt`);
       notices.push(text);
       return { id: `out-${notices.length}` };
@@ -45,6 +50,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
           return { messages: messages.map(() => ({ spans: [] })) };
         }
         if (key.includes('chat A')) {
+          events.push('A:mask-started');
           maskPending = true;
           started();
           await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -78,7 +84,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
         }
         prompts.push(parsed);
         return new Response(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ guide: '唔好撳連結，請用官方電話核實。' }) } }],
+          choices: [{ message: { content: JSON.stringify({ guide: 'suspicious_link' }) } }],
         }), { status: 200 });
       },
     },
@@ -97,8 +103,9 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   await maskStarted;
   const bStarted = performance.now();
   const b = handleWaMessage(message('B', '85290002222'), deps);
-  await Promise.all([a, b]);
-  return { archiveLatency, bArchivedWhileMaskPending, events, notices, prompts };
+  const results = await Promise.all([a, b]);
+  await Promise.all(results.map((result) => result.explanation));
+  return { archiveLatency, bArchivedWhileMaskPending, events, notices, guides, prompts };
 }
 
 module.exports = { measureReceiptLatency };

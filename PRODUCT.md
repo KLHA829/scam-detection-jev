@@ -53,10 +53,9 @@ Documented behavior the product must deliver:
 4. Auto-block **only** the narrow case: unsaved contact + current-message
    curated malicious-host URL + AI-confirmed archive/scam recommendation +
    an operator mode already chosen (`OPERATOR_MODE` set, or the first
-   self-chat setup poll answered). Before setup that same case is
-   downgraded to the automatic archive path — nobody is blocked
-   automatically; guided mode still waits for operator approval on the
-   review card.
+   self-chat setup poll answered). Before setup and in guided mode,
+   the bot asks before changing a chat and leaves contact names alone
+   unless the owner explicitly chooses a block.
 5. Give the operator a local audit trail: self-chat review cards, receipts
    with chat name and phone, `blocks.jsonl`, and operator commands
    (`unblock` / `list` / `help`).
@@ -107,7 +106,9 @@ From DESIGN_DECISIONS.md "Deferred"/"Rejected" and AGENTS.md:
 
 - No runtime network lookups of phone numbers or URLs (no Scameter or other
   external registries); threat-feed refresh is manual/cron only.
-- No image, voice, or OCR screening; conversation-level scoring beyond the
+- No image-based enforcement, voice, or OCR screening; optional [image
+  fingerprints](IMAGE_HASHES.md) only support explicit private collection and
+  local shadow metrics. Conversation-level scoring beyond the
   context-LLM window is deferred.
 - No LLM-based PII redaction — the local mask head owns desensitisation.
 - Never auto-block saved contacts (if the operator explicitly chooses Block

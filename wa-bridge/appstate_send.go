@@ -278,7 +278,7 @@ func (b *WhatsmeowBridge) sendAppStateWithOperationAndInternals(
 		if targetJID := contactJIDFromPatch(patch); targetJID != "" && b.store != nil {
 			surviving, err := b.hasAnyActiveMutationForPatch(ctx, patch)
 			if err != nil || surviving {
-				_ = b.store.MarkUnreconciledContact(ctx, targetJID)
+				b.markContactUnreconciled(ctx, targetJID)
 			}
 			if err == nil && surviving {
 				// Another key still holds a record for this contact, so the
@@ -367,6 +367,9 @@ func (b *WhatsmeowBridge) sendAppStatePatchWithKeyLoop(
 			}
 		}
 
+		if err := b.ensureLoggedIn(ctx); err != nil {
+			return appStateCommittedMutation{}, err
+		}
 		resp, err := internals.SendIQ(ctx, whatsmeow.DangerousInfoQuery{
 			Namespace: "w:sync:app:state",
 			Type:      "set",
@@ -438,5 +441,14 @@ func (b *WhatsmeowBridge) sendAppStatePatchWithKeyLoop(
 			}
 		}()
 		return committed, nil
+	}
+}
+
+// markContactUnreconciled flags a contact whose displayed name is ambiguous. If the
+// flag cannot be saved, contact sync is invalidated so the contact never looks reconciled.
+func (b *WhatsmeowBridge) markContactUnreconciled(ctx context.Context, jid string) {
+	if err := b.store.MarkUnreconciledContact(ctx, jid); err != nil {
+		b.log.Warnf("failed to mark contact %s unreconciled: %v", jid, err)
+		b.invalidateContactSync()
 	}
 }

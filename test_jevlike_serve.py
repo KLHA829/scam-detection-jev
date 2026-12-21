@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import jevlike_serve as serve
+from test_url_parity_invariants import UrlParityInvariantsTests  # noqa: F401
 
 
 def tiny_mask_runtime(torch):
@@ -514,6 +515,15 @@ class MaskSpanTests(unittest.TestCase):
         self.assertEqual(text[1:9], "91234567")
         self.assertEqual(spans, [{"start": 2, "end": 10, "label": "phone"}])
 
+    def test_utf16_boundaries_inside_and_around_non_bmp_text(self):
+        text = "甲😀\ud800𠀀乙"
+        self.assertEqual(serve._sanitize_surrogates(text), "甲😀\ufffd𠀀乙")
+        spans = [{"start": 3, "end": 5}, {"start": 1, "end": 4}, {"start": 0, "end": 1}]
+        self.assertEqual(
+            serve._to_utf16_spans(text, spans),
+            [{"start": 4, "end": 7}, {"start": 1, "end": 6}, {"start": 0, "end": 1}],
+        )
+
 
 class LabelMetricTests(unittest.TestCase):
     def test_authorized_requires_the_bearer_when_a_key_is_set(self):
@@ -668,6 +678,8 @@ class UnloadedWorkerTests(unittest.TestCase):
             self.assertEqual(res.status, 200)
             self.assertFalse(body["ok"])
             self.assertFalse(body["pii_mask"])
+            self.assertIsNone(body["pii_mask_threshold"])
+            self.assertIsNone(body["mask_temperature"])
 
             mask = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
@@ -989,6 +1001,27 @@ class OnnxBatchPathTests(unittest.TestCase):
             self.assertTrue((ids[mask == 0] == 0).all())
             self.assertTrue((mask[ids != 0] == 1).all())
 
+    def test_onnx_trims_padding_before_batching(self):
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                runtime = self._runtime()
+                tokenizer = runtime["_TOKENIZER"]
+                tokenizer.padding_side = side
+                window, = tokenizer.encode_windows("電話", 96, 48)
+                expected = window.ids.copy()
+                index = 0 if side == "left" else len(expected)
+                window.ids.insert(index, 0)
+                window.attention_mask.insert(index, 0)
+                window.offsets.insert(index, (0, 0))
+                with (
+                    patch.object(tokenizer, "encode_windows", return_value=[window]),
+                    patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}),
+                ):
+                    serve.model_mask_spans("電話")
+                ids, mask = runtime["session"].seen_inputs[-1]
+                self.assertEqual(ids.tolist(), [expected])
+                self.assertTrue((mask == 1).all())
+
     def test_onnx_option_cache_invalidates_on_option_change(self):
         runtime = self._runtime()
         with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
@@ -1171,6 +1204,7 @@ def _save_serve_globals():
         "device": serve._DEVICE,
         "head": serve._MASK_HEAD,
         "threshold": serve._MASK_THRESHOLD,
+        "temperature": serve._MASK_TEMPERATURE,
         "cfg": serve._MASK_CFG,
         "path": serve._MASK_PATH,
         "cache": serve._MASK_OPTION_CACHE,
@@ -1185,6 +1219,7 @@ def _restore_serve_globals(saved):
     serve._DEVICE = saved["device"]
     serve._MASK_HEAD = saved["head"]
     serve._MASK_THRESHOLD = saved["threshold"]
+    serve._MASK_TEMPERATURE = saved["temperature"]
     serve._MASK_CFG = saved["cfg"]
     serve._MASK_PATH = saved["path"]
     serve._MASK_OPTION_CACHE = saved["cache"]
@@ -1401,11 +1436,11 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
 class OnnxEndToEndParityTests(unittest.TestCase):
     def test_exported_onnx_runtime_matches_torch_spans_across_mixed_and_windowed_batches(self):
         try:
-            import numpy  # noqa: F401
-            import onnx  # noqa: F401
+            import numpy as np
+            import onnx
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
-            import torch  # noqa: F401
+            import torch
             import transformers  # noqa: F401
             import jevlike.model  # noqa: F401
         except ImportError as exc:
@@ -1446,6 +1481,10 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     serve.load_runtime()
                     self.assertEqual(serve._BACKEND, "torch")
                     torch_spans = serve.model_mask_spans_batch(rows)
+                    ids = torch.tensor([[2, 4, 5, 3], [2, 6, 3, 1]])
+                    mask = (ids != 1).long()
+                    with torch.inference_mode():
+                        hidden = serve._ENCODER(input_ids=ids, attention_mask=mask).last_hidden_state.numpy()
 
                 with patch.dict(
                     os.environ,
@@ -1464,7 +1503,17 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
                     onnx_spans = serve.model_mask_spans_batch(rows)
                     onnx_single = [serve.model_mask_spans(row) for row in rows]
+                    np.testing.assert_allclose(
+                        serve._ENCODER(ids.numpy(), mask.numpy()), hidden, rtol=1e-5, atol=1e-5
+                    )
 
+                path = serve._encoder_cache_dir(cache, str(enc_dir)) / "encoder.onnx"
+                onnx.checker.check_model(str(path))
+                graph = onnx.load(str(path), load_external_data=False).graph
+                self.assertEqual([item.name for item in graph.input], ["input_ids", "attention_mask"])
+                weights = {tensor.name for tensor in graph.initializer if tensor.data_location == onnx.TensorProto.EXTERNAL}
+                self.assertTrue(weights)
+                self.assertFalse(any(node.op_type == "Transpose" and node.input[0] in weights for node in graph.node))
                 self.assertEqual(onnx_spans, torch_spans)
                 self.assertEqual(onnx_single, torch_spans)
                 self.assertEqual(onnx_spans[1], [])
@@ -1892,6 +1941,457 @@ class RegressionFixTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class MaskTemperatureTests(unittest.TestCase):
+    def test_resolve_mask_temperature_defaults_and_valid_values(self):
+        self.assertEqual(serve.resolve_mask_temperature(None), 1.0)
+        self.assertEqual(serve.resolve_mask_temperature({}), 1.0)
+        self.assertEqual(
+            serve.resolve_mask_temperature({"task": "pii_mask", "mask_threshold": 0.5}),
+            1.0,
+        )
+        self.assertEqual(serve.resolve_mask_temperature({"temperature": None}), 1.0)
+        self.assertEqual(serve.resolve_mask_temperature({"temperature": 1}), 1.0)
+        self.assertIsInstance(serve.resolve_mask_temperature({"temperature": 1}), float)
+        self.assertEqual(serve.resolve_mask_temperature({"temperature": 2.5}), 2.5)
+        self.assertEqual(serve.resolve_mask_temperature({"temperature": 0.5}), 0.5)
+
+    def test_resolve_mask_temperature_rejects_invalid_values(self):
+        for bad in (
+            0,
+            0.0,
+            -0.0,
+            -1.0,
+            True,
+            False,
+            "abc",
+            "1.5",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            [],
+            {},
+            10**400,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    serve.resolve_mask_temperature({"temperature": bad})
+
+    def test_temperature_scales_logits_consistently_on_torch_and_onnx_paths(self):
+        import math
+
+        try:
+            import numpy as np
+            import torch
+        except ImportError as exc:
+            self.skipTest(f"numpy or torch unavailable: {exc}")
+        import pii_mask_head
+
+        saved = _save_serve_globals()
+        try:
+            text = "電話91234567"
+            raw_logit = 1.0
+            threshold = 0.7
+            # sigmoid(1.0) ~= 0.731 >= 0.7 (masked), sigmoid(1.0 / 2.0) ~= 0.622 < 0.7 (unmasked).
+            expected_t1 = 1.0 / (1.0 + math.exp(-raw_logit))
+            expected_t2 = 1.0 / (1.0 + math.exp(-(raw_logit / 2.0)))
+            self.assertGreaterEqual(expected_t1, threshold)
+            self.assertLess(expected_t2, threshold)
+
+            # PyTorch path
+            torch_runtime = tiny_mask_runtime(torch)
+            torch_runtime["_MASK_THRESHOLD"] = threshold
+            torch_seen_probs = []
+            orig_torch_sigmoid = torch.sigmoid
+
+            def capture_torch_sigmoid(values):
+                out = orig_torch_sigmoid(values)
+                torch_seen_probs.append(out.detach().cpu().numpy().copy())
+                return out
+
+            def const_torch_logits(_head, context_hidden, _option_hidden):
+                return torch.full(
+                    (context_hidden.shape[0], context_hidden.shape[1]),
+                    raw_logit,
+                    dtype=torch.float32,
+                )
+
+            with (
+                patch.multiple(serve, **torch_runtime),
+                patch.object(pii_mask_head, "mask_option_logits", side_effect=const_torch_logits),
+                patch.object(torch, "sigmoid", side_effect=capture_torch_sigmoid),
+            ):
+                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask"})
+                torch_spans_t1 = serve.model_mask_spans_batch([text])
+                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask", "temperature": 2.0})
+                torch_spans_t2 = serve.model_mask_spans_batch([text])
+
+            # ONNX path
+            class FakeSession:
+                def run(self, _outputs, inputs):
+                    ids = inputs["input_ids"]
+                    hidden = np.zeros((*ids.shape, 8), dtype=np.float32)
+                    return [hidden]
+
+            arrays = {
+                "context_norm_weight": np.ones(8, dtype=np.float32),
+                "context_norm_bias": np.zeros(8, dtype=np.float32),
+                "option_norm_weight": np.ones(8, dtype=np.float32),
+                "option_norm_bias": np.zeros(8, dtype=np.float32),
+                "query_weight": np.ones((4, 8), dtype=np.float32) * 0.1,
+                "key_weight": np.ones((4, 8), dtype=np.float32) * 0.1,
+            }
+            onnx_head = serve._OnnxMaskHeadAdapter(arrays, 4)
+            onnx_seen_probs = []
+            orig_onnx_sigmoid = onnx_head.sigmoid
+
+            def capture_onnx_sigmoid(values):
+                out = orig_onnx_sigmoid(values)
+                onnx_seen_probs.append(np.asarray(out, dtype=np.float32).copy())
+                return out
+
+            def const_onnx_logits(context_hidden, _option_hidden):
+                return np.full(
+                    (context_hidden.shape[0], context_hidden.shape[1]),
+                    raw_logit,
+                    dtype=np.float32,
+                )
+
+            onnx_runtime = {
+                "_ENCODER": serve._OnnxEncoderAdapter(FakeSession()),
+                "_TOKENIZER": _MockFastTokenizer(),
+                "_DEVICE": "cpu",
+                "_MASK_HEAD": onnx_head,
+                "_MASK_CFG": {"context_tokens": 96},
+                "_MASK_THRESHOLD": threshold,
+                "_MASK_OPTION_CACHE": None,
+            }
+            with (
+                patch.multiple(serve, **onnx_runtime),
+                patch.object(onnx_head, "mask_option_logits_np", side_effect=const_onnx_logits),
+                patch.object(onnx_head, "sigmoid", side_effect=capture_onnx_sigmoid),
+            ):
+                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask"})
+                onnx_spans_t1 = serve.model_mask_spans_batch([text])
+                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask", "temperature": 2.0})
+                onnx_spans_t2 = serve.model_mask_spans_batch([text])
+
+            self.assertTrue(torch_spans_t1[0])
+            self.assertEqual(torch_spans_t2, [[]])
+            self.assertEqual(onnx_spans_t1, torch_spans_t1)
+            self.assertEqual(onnx_spans_t2, torch_spans_t2)
+
+            np.testing.assert_allclose(torch_seen_probs[0], expected_t1, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(onnx_seen_probs[0], expected_t1, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(torch_seen_probs[1], expected_t2, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(onnx_seen_probs[1], expected_t2, rtol=1e-6, atol=1e-6)
+            np.testing.assert_array_equal(torch_seen_probs[0], onnx_seen_probs[0])
+            np.testing.assert_array_equal(torch_seen_probs[1], onnx_seen_probs[1])
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_load_runtime_validates_temperature_logs_and_exposes_health(self):
+        import io
+        import threading
+        import types
+        from urllib.request import urlopen
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+        _install_jevlike_stub()
+
+        saved = _save_serve_globals()
+        saved_transformers = sys.modules.get("transformers")
+        saved_attention_head = sys.modules["jevlike.model"].AttentionHead
+
+        class Head:
+            def __init__(self, hidden, rank):
+                self.hidden = hidden
+                self.rank = rank
+
+            def load_state_dict(self, state, strict=True):
+                self.state = state
+
+            def to(self, _device):
+                return self
+
+            def eval(self):
+                return self
+
+        calls = []
+
+        class StubEncoder:
+            config = type("Cfg", (), {"hidden_size": 8})()
+
+            def to(self, _device):
+                return self
+
+            def eval(self):
+                return self
+
+        class StubAutoModel:
+            @staticmethod
+            def from_pretrained(name):
+                calls.append(("model", name))
+                return StubEncoder()
+
+        class StubAutoTokenizer:
+            @staticmethod
+            def from_pretrained(name, use_fast=True):
+                calls.append(("tokenizer", name))
+                return object()
+
+        transformers_stub = types.ModuleType("transformers")
+        transformers_stub.AutoModel = StubAutoModel
+        transformers_stub.AutoTokenizer = StubAutoTokenizer
+        sys.modules["jevlike.model"].AttentionHead = Head
+        sys.modules["transformers"] = transformers_stub
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # 1. Invalid temperature fails fast before touching the encoder.
+                bad = Path(tmp) / "bad-temp.pt"
+                torch.save(
+                    {
+                        "config": {"task": "pii_mask", "rank": 4, "temperature": -2.0},
+                        "state_dict": {"head.query.weight": 1},
+                    },
+                    bad,
+                )
+                with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(bad), "JEVLIKE_BACKEND": "torch"}):
+                    with self.assertRaises(ValueError):
+                        serve.load_runtime()
+                self.assertEqual(calls, [])
+
+                # 2. Legacy hn1/hn2-style config without temperature defaults to 1.0.
+                legacy = Path(tmp) / "legacy.pt"
+                torch.save(
+                    {
+                        "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "context_tokens": 12},
+                        "state_dict": {"head.query.weight": 1},
+                    },
+                    legacy,
+                )
+                buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(legacy), "JEVLIKE_BACKEND": "torch"}),
+                    patch.object(sys, "stdout", buf),
+                ):
+                    serve.load_runtime()
+                self.assertEqual(serve._MASK_TEMPERATURE, 1.0)
+                self.assertIn("temperature=1.0", buf.getvalue())
+
+                # 3. Valid custom temperature is loaded, logged, and exposed on /health.
+                cal = Path(tmp) / "cal.pt"
+                torch.save(
+                    {
+                        "config": {
+                            "task": "pii_mask",
+                            "rank": 4,
+                            "mask_threshold": 0.45,
+                            "temperature": 1.75,
+                            "context_tokens": 12,
+                        },
+                        "state_dict": {"head.query.weight": 1},
+                    },
+                    cal,
+                )
+                buf2 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(cal), "JEVLIKE_BACKEND": "torch"}),
+                    patch.object(sys, "stdout", buf2),
+                ):
+                    serve.load_runtime()
+                self.assertEqual(serve._MASK_TEMPERATURE, 1.75)
+                self.assertIn("temperature=1.75", buf2.getvalue())
+
+                server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urlopen(f"http://127.0.0.1:{port}/health") as res:
+                        body = json.loads(res.read().decode())
+                    self.assertEqual(res.status, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["pii_mask_threshold"], 0.45)
+                    self.assertEqual(body["mask_temperature"], 1.75)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+        finally:
+            sys.modules["jevlike.model"].AttentionHead = saved_attention_head
+            if saved_transformers is None:
+                sys.modules.pop("transformers", None)
+            else:
+                sys.modules["transformers"] = saved_transformers
+            _restore_serve_globals(saved)
+
+    def test_onnx_runtime_loads_temperature_and_rejects_invalid_cached_temperature(self):
+        import io
+
+        try:
+            import numpy  # noqa: F401
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import torch
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(
+                    root / "model",
+                    hidden_size=16,
+                    rank=4,
+                    context_tokens=12,
+                    mask_threshold=0.5,
+                    seed=41,
+                )
+                payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+                payload["config"]["temperature"] = 2.0
+                torch.save(payload, ckpt)
+                cache = root / "onnx-cache"
+                rows = ["電話91234567", "普通訊息" * 5 + "電話91234567"]
+
+                env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                buf_torch = io.StringIO()
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="torch")), patch.object(sys, "stdout", buf_torch):
+                    serve.load_runtime()
+                    self.assertEqual(serve._MASK_TEMPERATURE, 2.0)
+                    torch_spans = serve.model_mask_spans_batch(rows)
+                self.assertIn("temperature=2.0", buf_torch.getvalue())
+
+                buf_onnx = io.StringIO()
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")), patch.object(sys, "stdout", buf_onnx):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "onnx")
+                    self.assertEqual(serve._MASK_TEMPERATURE, 2.0)
+                    onnx_spans = serve.model_mask_spans_batch(rows)
+                self.assertIn("temperature=2.0", buf_onnx.getvalue())
+                self.assertEqual(onnx_spans, torch_spans)
+
+                # Invalid temperature in cached ONNX head metadata fails closed.
+                _head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                meta = json.loads(head_json.read_text(encoding="utf-8"))
+                meta["config"]["temperature"] = 0
+                head_json.write_text(json.dumps(meta), encoding="utf-8")
+                with patch.dict(os.environ, dict(env, JEVLIKE_BACKEND="onnx")):
+                    with self.assertRaises(ValueError):
+                        serve.load_runtime()
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_load_onnx_runtime_reads_and_validates_temperature_with_mock_ort(self):
+        import types
+
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 8,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+
+                def write_meta(cfg):
+                    head_json.write_text(
+                        json.dumps(
+                            {
+                                "format_version": 1,
+                                "rank": 4,
+                                "hidden_size": 8,
+                                "config": cfg,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+                with (
+                    patch.dict(os.environ, {"JEVLIKE_ONNX_CACHE_DIR": str(cache), "JEVLIKE_ENCODER": encoder_id}),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5})
+                    self.assertEqual(serve._load_onnx_runtime(ckpt, 1)["temperature"], 1.0)
+
+                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "temperature": 2.25})
+                    self.assertEqual(serve._load_onnx_runtime(ckpt, 1)["temperature"], 2.25)
+
+                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "temperature": -1.0})
+                    with self.assertRaises(ValueError):
+                        serve._load_onnx_runtime(ckpt, 1)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
 
 
 if __name__ == "__main__":

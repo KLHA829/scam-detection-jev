@@ -2,12 +2,13 @@
 
 Local-first WhatsApp Web scam-filter bot with fail-closed PII redaction, structural link heuristics, and AI-confirmed operator controls.
 
-Protects WhatsApp users—especially elderly users for whom false blocks carry extreme cost—from phishing and social-engineering scams without exposing personal data to external APIs. Every 1:1 inbound message is redacted locally via a fine-tuned RoBERTa PII AttentionHead (`POST /v1/mask`) before any text reaches an OpenAI-compatible LLM, and the pipeline **fails closed** (no LLM call, no archive, no block) if local masking fails or the checkpoint is missing. Curated URL and email-domain matches also go through mask → LLM before any action is taken.
+Protects WhatsApp users—especially elderly users for whom false blocks carry extreme cost—from phishing and social-engineering scams with **fail-closed local PII masking** before text reaches an external LLM. Every 1:1 inbound message runs through the local RoBERTa PII AttentionHead (`POST /v1/mask`) before any call to an OpenAI-compatible LLM, and the pipeline **fails closed** (no LLM call, no archive, no block) if local masking fails or the checkpoint is missing. Curated URL and email-domain matches also go through mask → LLM before any action is taken. Local masking reduces exposure but is **not** a zero-PII guarantee for arbitrary real-world messages.
 
 ### Key Highlights
 
 - **Multi-Service Local Architecture:** Chromium-free pure-Go `whatsmeow` + SQLite sidecar (`wa-bridge/`), Node.js 20+ policy/orchestration engine (`whatsapp-bot.js`), and Python 3.11+ local PII mask worker (`jevlike_serve.py`).
-- **Fail-Closed Zero-PII Guarantee:** Replaces names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action.
+- **Fail-Closed Local Masking (Not Zero-PII):** Replaces detected names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally before outbound LLM calls; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action. Because neural masking can miss unlabelled details or over-mask ambiguous names/brands (e.g. `我係周大福`), treat masking as risk reduction rather than a zero-PII guarantee.
+- **Ask-First Safe Default & Status Screen:** Before the owner answers setup, the bot stays ask-first (warning-only, no auto-archive or auto-block). Owners can tap **睇檢查狀態** (or send `狀態` / `status`) to see whether WhatsApp is connected, when a real message was last checked successfully, and whether messages may have been missed — no alert does not mean safe.
 - **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
 - **Low-RAM & ARM64 Optimized:** Multi-stage Docker image caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the Python worker defaults to exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=auto`) for Raspberry Pi 4+ / ARM64.
 
@@ -23,17 +24,52 @@ flowchart LR
     Mask -->|"Mask Error / Missing Head"| FailClosed["Fail Closed (No Action)"]
     Mask -->|"Typed Placeholders (<PHONE_1>, <NAME_1>)"| LLM["OpenAI-Compatible LLM (Context Review)"]
     LLM -->|"Scam Confirmed + Unsaved + Malicious Host"| Block["Auto-Block + Mute + Receipt"]
-    LLM -->|"Scam Confirmed (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
-    LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Self-Chat Review Card (Poll)"]
+    LLM -->|"First-contact archive held despite confident verdict"| Warn["Local safety advice in self-chat"]
+    LLM -->|"Archive eligible (Unsaved, No Blocklist URL)"| Archive["Auto-Archive + Receipt"]
+    LLM -->|"Saved Contact / Unknown Status / Guided Mode"| Card["Local Safety Advice + Review Poll"]
 ```
 
 - **Filters & Structural Link Rules ([`lib/filters.js`](lib/filters.js), [`lib/link-rules.js`](lib/link-rules.js)):** Drops `fromMe`, groups, channels, and official WhatsApp chats. Checks current-message URLs/emails against [`data/malicious-hosts.json`](data/malicious-hosts.json) and brand lookalikes without natural-language intent regexes.
 - **Local PII Masking ([`jevlike_serve.py`](jevlike_serve.py), [`lib/jevlike-client.js`](lib/jevlike-client.js)):** Runs `hfl/chinese-roberta-wwm-ext` + `models/jevlike_hf_pii_mask.pt` (`AttentionHead`) locally; only allowlisted `officialHosts` remain readable in prompts.
 - **Context LLM & Decision Engine ([`lib/context-llm.js`](lib/context-llm.js), [`lib/block-policy.js`](lib/block-policy.js)):** Reviews masked recent 1:1 transcripts (`CONTEXT_LLM_ENABLED` defaults on). On user-restored chats (`USER_RESTORED_CHATS_PATH`), ordinary model verdicts defer to the review card, while for unsaved senders a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation (guided mode still asks first).
+- **Owner warnings** start with local Cantonese advice to pause and check through a previously saved number. The original DM stays in its chat. The bot sends the review poll or automatic receipt and any unblock poll before requesting an optional explanation. The model sees a masked transcript and selects a reason from a fixed list. Only the corresponding locally written Cantonese sentence can appear in self-chat.
 
 <!-- TODO: Add redacted WhatsApp Review Card screenshot & live LLM latency -->
 
 ---
+
+## 點樣搵返防騙助手？
+
+喺 WhatsApp 打開同自己嘅對話。第一次見到問卷，撳「開選單求助（唔改設定）」。撳「點用」睇說明，下面就有選單。
+
+搵唔到問卷？喺自己嘅對話直接打「選單」，再撳傳送。打「幫助」或者「help」都會有說明同選單。平時記低覆診時間、電話號碼、買餸清單，助手唔會覆你。想揀設定，撳問卷入面嘅選項。
+
+## 喺香港懷疑受騙，點做？
+
+喺選單撳「求助（過咗數、畀咗驗證碼或唔肯定）」。每一步都可以撳「返選單」。唔使傳個人資料、密碼、驗證碼或者相畀助手。
+
+可以印低以下幾點，入唔到 WhatsApp 都睇到。
+
+- **先停一停。** 唔好再過數、撳連結或者畀人驗證碼。緊急情況請打 **999**。
+- **過咗數、畀咗銀行驗證碼，或者有筆錢唔係你畀嘅？** 即刻打提款卡或信用卡背面嘅電話搵銀行。冇卡就開返平時用嘅銀行程式搵客戶服務。唔好打訊息入面嘅號碼。
+- **畀咗 WhatsApp 驗證碼？** 即刻打電話提親友，有人可能扮你借錢。仲用到 WhatsApp 就去「已連結裝置」，撳唔認得嗰部，再撳「登出」。喺「帳戶」開「雙重認證」。
+- **入唔到 WhatsApp？** 自己開返手機嘅 WhatsApp，撳「重新登入」，再撳「繼續」。用返自己嘅電話號碼。驗證碼只喺自己部手機嘅登入畫面輸入，唔好話畀任何人知。
+- **唔肯定？** 打「防騙易」**18222**，24 小時都可以查詢。懷疑受騙，保留訊息同過數紀錄，盡快去就近警署報案。
+
+參考資料（2026 年 12 月 21 日核對） [香港警方防騙易](https://www.adcc.gov.hk/zh-hk/contact-us.html) · [金管局銀行熱線指引](https://www.hkma.gov.hk/chi/news-and-media/press-releases/2017/01/20170124-5/) · [HKMA card guidance](https://www.hkma.gov.hk/eng/smart-consumers/beware-of-fraudsters/) · [WhatsApp 帳戶復原](https://faq.whatsapp.com/1131652977717250/?locale=zh_HK) · [已連結裝置](https://faq.whatsapp.com/834124628020911/?locale=zh_HK) · [雙重認證](https://faq.whatsapp.com/1920866721452534/?locale=zh_HK)
+
+### 第一次用，想試吓？
+
+喺選單撳「防騙練習（假例子）」。有人自稱係阿女，話換咗電話，催你過數。撳一下揀你會用邊個號碼問清楚。揀完可以撳「再練一次」或者「返選單」。練習只會喺自己嘅對話出問卷，唔會聯絡其他人或者改設定。[香港警方防騙指引](https://www.police.gov.hk/offbeat120/scam/09_hk-whatsapp-scam-prevention.html)
+
+## Optional image fingerprints / 圖片指紋（預設關閉）
+
+Use [scam-image-hashdb](https://github.com/KLHA829/scam-image-hashdb) to
+collect individual image fingerprints **locally, from an empty database**.
+See the [setup, reporting and privacy guide](IMAGE_HASHES.md) before enabling.
+The bot does not submit reports, send image evidence to an LLM or use image
+matches to trigger an action. Signed snapshot matching is separately opt-in,
+shadow only. The existing caption review and host-only auto-block policy remain unchanged.
 
 ## Evaluation, Benchmarks & CI Rigor
 
@@ -75,11 +111,24 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 
 ## Run the worker and the bot
 
+Before starting the bot, set `LLM_REVIEW_API_URL` to your chosen OpenAI-compatible HTTP(S) endpoint, select `LLM_REVIEW_MODEL` and supply a key if your provider requires one. The example leaves the endpoint blank. The owner can still save a handling preference when screening is off or unavailable.
+
+In WhatsApp self-chat, tap **睇檢查狀態** or type **狀態** or **status**. The reply shows the handling preference and the last successful check in Hong Kong time. A check counts only after an incoming message passes local masking and gets a usable verdict at the configured minimum confidence. Skipped, uncertain and failed reviews cannot establish readiness.
+
+When masking or review fails, the bot sends one notice and reports the affected interval on the next successful check. It retries failed notices while connected. These observations stay in memory for the linked session. During quiet periods the last check can be old, and a stopped bot cannot send self-chat updates.
+
+The bridge sends a heartbeat every 20 seconds. After three missed heartbeats with no events, the bot reconnects using its last committed cursor. When events or heartbeats return and WhatsApp is ready, the same owner gets one self-chat message with the times to check for missed messages. This reports a possible gap even if replay succeeded.
+
+If the bridge cannot account for all messages, self-chat asks the owner to reread the affected messages. When the start time is unknown it says 「有啲訊息可能漏咗檢查。請睇返最近收到嘅訊息。」 The latest gap stays in **狀態** after new checks succeed and across restarts with the same owner and store.
+
+The bridge holds chat events until it knows the linked account. It uses a 256-event memory buffer and a bounded SQLite journal to resume that owner's stream. A missing cursor after possible delivery, a change of store or an interrupted write can leave a gap. The bot skips actions that might already have run. Keep the cursor file with the bridge database when restarting.
+
 <details>
 <summary>Local Setup (Windows / macOS / Linux)</summary>
 
 ```bash
 cp .env.example .env
+# Edit .env to set the review endpoint and model before starting the bot.
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
@@ -113,6 +162,7 @@ The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-
 docker build -t scam-detection-jev .
 mkdir -p wa-data
 docker run --rm -it \
+  --env-file .env \
   -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
   -v "$(pwd)/wa-data:/data" \
   scam-detection-jev
@@ -132,6 +182,7 @@ Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev
 cp .env.example .env
+# 先喺 .env 填好 LLM_REVIEW_API_URL 同 LLM_REVIEW_MODEL，按需要設定金鑰。
 python3.11 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -147,6 +198,8 @@ curl -s localhost:8766/health
 curl -s -X POST localhost:8766/v1/mask -H 'content-type: application/json' -d '{"messages":["我叫陳大文，電話 91234567"]}'
 npm start
 ```
+
+揀好處理方式之後，喺 WhatsApp 同自己嘅對話撳「睇檢查狀態」，就會見到上次幾時成功檢查訊息。檢查中斷同恢復嗰陣，機械人會喺呢度提你。冇提醒唔代表安全。
 
 掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-hn2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-hn2)（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
 
@@ -191,12 +244,16 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
-| `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice or ask on first run. |
+| `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
+| `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
+| `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
+| `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
+| `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
 | `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. Without a URL, review fails closed. |
@@ -212,10 +269,17 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
 | `WA_BRIDGE_TOKEN` | Empty | Required bearer token when connecting to an external `wa-bridge`; auto-generated when `WA_BRIDGE_AUTO_START=1` leaves it unset. |
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
-| `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | Persisted SSE replay cursor and handled self-message IDs for the `whatsmeow` adapter. |
+| `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | SSE cursor, pending event IDs, owner fingerprint, latest recovery notice and handled self-message IDs. Keep the adjacent `.inbound.json` file across restarts and relinks. It holds the last 40,000 completed revision keys (including verified phone/LID aliases) and separate bounded records of pending actions and review offers. Pending actions include local contact details for recovery. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
+| `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
+| `IMAGE_HASH_BIN` | Unset | Absolute path to the reviewed companion `hashdb-cli` executable. |
+| `IMAGE_HASH_COLLECT` | Off | Only `1` permits private collection by explicitly replying to a self-chat image. |
+| `IMAGE_HASH_INBOX` | Unset | Absolute path to the local private candidate directory, required for collection. |
+| `IMAGE_HASH_MODE` | Off | Only `shadow` permits opt-in inbound downloads and local match metrics. |
+| `IMAGE_HASH_PUBKEY` | Unset | Absolute path to the independently pinned minisign public key file. |
+| `IMAGE_HASH_STORE` | Unset | Absolute path to a separately synchronized signed snapshot store. |
 
 #### PII mask checkpoint download helper settings (`scripts/download_pii_mask_ckpt.sh`)
 
@@ -235,3 +299,11 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 ## Disclaimer
 
 Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.
+
+### Known Limits & Unverified Areas
+
+- **Local PII masking:** Tested on synthetic sets only — not zero-PII on real-world Hong Kong Cantonese chats. With the published `jevlike-pii-mask-hn2` head (`torch==2.12.1+cpu`), `main` leaked `1949` in `"Born in 1949, please call back."` and left partial fragments on a few birth-date/address examples (see PR #356 for explicit-field post-masking coverage). Ambiguous brand/person names such as `我係周大福` are over-masked as `<NAME_1>` by the neural head and cannot be separated structurally without a brand list.
+- **Status & missed messages:** Tapping **睇檢查狀態** shows the last successfully masked check and any recorded replay/check gap (stalled-stream gaps currently send a one-time reconnect notice rather than persisting on the status screen). Absence of a warning never guarantees a message is safe.
+- **Real-phone behaviour:** Whether older Hong Kong Cantonese adults notice a self-chat warning in time while a payment request is on screen has **not** been tested with real people yet (see the usability protocol in PR #357).
+- **Native OS startup:** Automated CI covers Linux containers and offline stubs only. Native Windows, macOS, and Raspberry Pi startup must be verified manually before handing a device to an older adult (see PR #359).
+

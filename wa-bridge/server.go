@@ -15,6 +15,8 @@ import (
 
 const maxJSONBodyBytes = 1 << 20
 
+type writeSessionKey struct{}
+
 type HealthStatus struct {
 	OK             bool   `json:"ok"`
 	State          string `json:"state"`
@@ -23,6 +25,7 @@ type HealthStatus struct {
 	ContactsSynced bool   `json:"contactsSynced"`
 	SelfWid        string `json:"selfWid,omitempty"`
 	SelfLid        string `json:"selfLid,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
 	// StoreID identifies the bridge database (and its event journal) across restarts.
 	StoreID string `json:"storeId,omitempty"`
 }
@@ -87,6 +90,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		if !hasValidAuth(r) {
 			status.SelfWid = ""
 			status.SelfLid = ""
+			status.SessionID = ""
 			status.StoreID = ""
 		}
 		writeJSON(w, http.StatusOK, status)
@@ -102,6 +106,10 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}
+			// Preserve even an absent precondition so an outdated adapter cannot write.
+			if r.Method != http.MethodGet {
+				r = r.WithContext(context.WithValue(r.Context(), writeSessionKey{}, r.Header.Get("X-WA-Session")))
+			}
 			h(w, r)
 		}
 	}
@@ -114,14 +122,25 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		}
 		lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 
+		storeID := backend.Health().StoreID
+		if expected := r.Header.Get("X-WA-Bridge-Store-Id"); expected != "" && expected != storeID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
+			return
+		}
+		ch, cancel := backend.Events().SubscribeWithCursor(maxReplayEvents+64, lastEventID)
+		defer cancel()
+		if storeID != backend.Health().StoreID {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
+			return
+		}
+		if storeID != "" {
+			w.Header().Set("X-WA-Bridge-Store-Id", storeID)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
-
-		ch, cancel := backend.Events().SubscribeWithCursor(maxReplayEvents+64, lastEventID)
-		defer cancel()
 
 		keepalive := time.NewTicker(20 * time.Second)
 		defer keepalive.Stop()
@@ -136,12 +155,15 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 				}
 				flusher.Flush()
 			case evt, open := <-ch:
-				if !open {
+				if !open || storeID != backend.Health().StoreID {
 					return
 				}
 				payload, err := json.Marshal(evt)
 				if err != nil {
-					continue
+					gap := replayGap("invalid_event", false)
+					gap.ID = evt.ID
+					evt = gap
+					payload, _ = json.Marshal(evt)
 				}
 				var writeErr error
 				if evt.ID != "" {
@@ -155,6 +177,27 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 				flusher.Flush()
 			}
 		}
+	}))
+
+	mux.HandleFunc("POST /v1/media/hash", authed(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req imageRequest
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+		service, ok := backend.(interface {
+			hashImage(context.Context, imageRequest) (imageFingerprint, error)
+		})
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "image unavailable"})
+			return
+		}
+		img, err := service.hashImage(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "image unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, img)
 	}))
 
 	mux.HandleFunc("GET /v1/contact", authed(func(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +410,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 
 var (
 	errNotReady       = errors.New("whatsapp client not ready")
+	errSessionChanged = errors.New("whatsapp session changed")
 	errBadRequest     = errors.New("bad request")
 	errNotFound       = errors.New("not found")
 	errNotForwardable = errors.New("message cannot be forwarded")
@@ -374,6 +418,8 @@ var (
 
 func statusForError(err error) int {
 	switch {
+	case errors.Is(err, errSessionChanged):
+		return http.StatusConflict
 	case errors.Is(err, errBadRequest):
 		return http.StatusBadRequest
 	case errors.Is(err, errNotFound):

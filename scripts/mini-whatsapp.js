@@ -78,7 +78,7 @@ function startMockLlmServer() {
     let content;
     if (/Cantonese|廣東話/i.test(sys)) {
       content = JSON.stringify({
-        guide: '【Stub AI 提示】模擬檢視到可疑誘導／轉帳風險，請先查證對方身分。',
+        guide: 'verification_code',
       });
     } else if (/"label"\s*:/.test(sys)) {
       if ((curatedMalicious && !isWarning) || (/驗證碼|login|<URL_\d+>/i.test(usr) && !/payme\.hsbc/i.test(usr))) {
@@ -144,6 +144,7 @@ function buildBotEnv({
     LLM_REVIEW_COOLDOWN_PATH: path.join(stateDir, 'llm-review-cooldown.json'),
     BOT_CONTACT_NAMES_PATH: path.join(stateDir, 'bot-contact-names.json'),
     USER_RESTORED_CHATS_PATH: path.join(stateDir, 'user-restored-chats.json'),
+    RECENT_CONTEXT_PATH: path.join(stateDir, 'recent-context.json'),
     BLOCK_LOG_PATH: path.join(stateDir, 'blocks.jsonl'),
     WA_ACTION_GAP_MS: baseEnv.WA_ACTION_GAP_MS || '150',
   };

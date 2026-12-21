@@ -7,6 +7,8 @@ description: "Drive the local WhatsApp scam-DM bot (scam-detection-jev) the way 
 
 This skill proves operator-facing behavior of the local WhatsApp scam-DM bot. **Live inbound DMs:** every DM — including curated URL or email-domain matches in `data/malicious-hosts.json`, lookalike hits, and short links — goes through **mask (`POST /v1/mask`) → OpenAI-compatible LLM** and gets an archive recommendation only when AI confirms scam. Curated malicious-host hits bypass per-chat cooldown and add a device-checked prompt note (without leaking the raw hostname) so the model distinguishes lures from anti-scam warnings. Saved contacts get a self-chat review card for any recommendation instead of an automatic archive or block. **Auto-block** applies only to unsaved contacts with a curated URL match confirmed by AI, never to email-domain matches or model verdicts alone.
 
+`drive-agents-invariants` also checks local safety advice for confident context verdicts held by the first-contact archive guard, warning and control delivery ahead of optional explanations, and safe handling of invalid or stale explanations.
+
 Smoke verification does not open WhatsApp. It starts `stub-jevlike.js` (same as `npm run stub`) on `127.0.0.1:18766` and runs `node --test` cases that call `processIncomingMessage`. Live WhatsApp (`npm start`) needs a human QR scan and `wa-bridge.db`. Do not start it for smoke proof.
 
 **Full Autopilot** (goal → split → self-prove → PR): [full-autopilot](../full-autopilot/SKILL.md). Use this skill for `doctor` / `drive-*` / gardener encoding inside that loop.
@@ -57,7 +59,7 @@ Read `features/README.md`, then the feature file.
 .cursor/skills/verify-scam-bot/bin/drive-mask-before-llm
 ```
 
-Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive and mask fail-closed behavior. See `features/mask-before-llm.md`.
+Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for masked LLM archive, mask fail-closed behavior and owner-visible screening status through setup, outage and recovery. See `features/mask-before-llm.md`.
 
 **Offline invariant drives (no stub required):**
 
@@ -67,7 +69,7 @@ Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for m
 .cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown
 ```
 
-Other features use the `node --test` / `curl` commands in their feature files.
+The cooldown drive also checks SSE cursor recovery, including stalled streams and the owner notice after reconnect. See `features/wa-transport.md` for the adapter tests. Other features use the `node --test` / `curl` commands in their feature files.
 
 `node bin/drive-<name> --list` prints the test files and exact test names a drive proves; a drive fails if any listed test is missing or failing.
 

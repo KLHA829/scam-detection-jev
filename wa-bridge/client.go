@@ -156,6 +156,7 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 }
 
 type WhatsmeowBridge struct {
+	images                *imageService
 	db                    *sql.DB
 	container             *sqlstore.Container
 	store                 *BridgeStore
@@ -167,7 +168,7 @@ type WhatsmeowBridge struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	fetchContactsFn       func(ctx context.Context, fullSync bool) error
-	sendMessageFn         func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error)
+	sendMessageFn         func(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error)
 	startPairingAttemptFn func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	resetClientFn         func(ctx context.Context, resetAccountState bool) error
 	contactFetchMu        sync.Mutex
@@ -177,13 +178,14 @@ type WhatsmeowBridge struct {
 	pairingRetryDelay     time.Duration
 	onSyncAttemptDone     func(gen uint64, fullSync bool, err error)
 	syncRetryWake         chan struct{}
-	pairingOpMu           sync.Mutex
+	pairingOpMu           sync.RWMutex
 	pairingWG             sync.WaitGroup
 
 	mu                  sync.RWMutex
 	connected           bool
 	loggedIn            bool
 	readyEmitted        bool
+	sessionID           string
 	contactsSynced      bool
 	connGen             uint64
 	syncEpoch           uint64
@@ -295,16 +297,20 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		putArchiveQueue:    make(map[string][]putArchiveTransition),
 		archiveSyncPending: make(map[string]bool),
 	}
+	bridge.images = newImageService()
 	bridge.client = bridge.newWhatsmeowClient(deviceStore)
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
 	bridge.fetchContactsFn = bridge.fetchContactAppState
-	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+	bridge.sendMessageFn = func(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (string, error) {
+		if err := bridge.ensureLoggedIn(ctx); err != nil {
+			return "", err
+		}
 		cli := bridge.currentClient()
 		if cli == nil {
 			return "", errNotReady
 		}
-		resp, err := cli.SendMessage(ctx, to, msg)
+		resp, err := cli.SendMessage(ctx, to, msg, extra...)
 		return string(resp.ID), err
 	}
 	bridge.startPairingAttemptFn = bridge.startPairingAttempt
@@ -502,19 +508,23 @@ func (b *WhatsmeowBridge) resetClientForPairing(ctx context.Context, resetAccoun
 		oldCli.Disconnect()
 	}
 	if resetAccountState {
+		var newStoreID string
 		if b.store != nil {
-			newStoreID, err := b.store.ResetAccountState(ctx)
+			var err error
+			newStoreID, err = b.store.ResetAccountState(ctx)
 			if err != nil {
 				return fmt.Errorf("reset bridge account state: %w", err)
 			}
-			b.mu.Lock()
-			b.storeID = newStoreID
-			b.mu.Unlock()
 		}
 		if b.hub != nil {
 			if err := b.hub.ResetForNewSession(ctx); err != nil {
 				return fmt.Errorf("reset event hub for new session: %w", err)
 			}
+		}
+		if newStoreID != "" {
+			b.mu.Lock()
+			b.storeID = newStoreID
+			b.mu.Unlock()
 		}
 	}
 	if b.container == nil {
@@ -771,13 +781,21 @@ func (b *WhatsmeowBridge) Close() error {
 		b.cancel()
 	}
 	if cli := b.currentClient(); cli != nil {
+		// Drain callbacks before certifying the final journal sequence.
+		cli.RemoveEventHandlers()
 		cli.Disconnect()
 	}
 	b.pairingWG.Wait()
-	if b.db != nil {
-		return b.db.Close()
+	var journalErr error
+	if b.hub != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
+		journalErr = b.hub.CloseJournal(ctx)
+		cancel()
 	}
-	return nil
+	if b.db != nil {
+		return errors.Join(journalErr, b.db.Close())
+	}
+	return journalErr
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -895,7 +913,10 @@ func (b *WhatsmeowBridge) Events() *EventHub {
 }
 
 func (b *WhatsmeowBridge) selfJIDs() (string, string) {
-	cli := b.currentClient()
+	return clientJIDs(b.currentClient())
+}
+
+func clientJIDs(cli *whatsmeow.Client) (string, string) {
 	if cli == nil || cli.Store == nil {
 		return "", ""
 	}
@@ -908,9 +929,10 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 	loggedIn := b.loggedIn
 	contactsSynced := b.contactsSynced
 	storeID := b.storeID
+	cli, sessionID := b.client, b.sessionID
 	b.mu.RUnlock()
 
-	selfWid, selfLid := b.selfJIDs()
+	selfWid, selfLid := clientJIDs(cli)
 	state := "connecting"
 	if connected && loggedIn {
 		state = "ready"
@@ -925,6 +947,7 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 		ContactsSynced: contactsSynced,
 		SelfWid:        selfWid,
 		SelfLid:        selfLid,
+		SessionID:      sessionID,
 		StoreID:        storeID,
 	}
 }
@@ -946,8 +969,11 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		shouldEmitReady := b.loggedIn && !b.readyEmitted
 		if shouldEmitReady {
 			b.readyEmitted = true
+			b.sessionID = newHubEpoch()
 		}
+		cli, sessionID := b.client, b.sessionID
 		isLoggedIn := b.loggedIn
+		storeID := b.storeID
 		b.mu.Unlock()
 
 		if isLoggedIn {
@@ -955,12 +981,14 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		}
 
 		if shouldEmitReady {
-			selfWid, selfLid := b.selfJIDs()
+			selfWid, selfLid := clientJIDs(cli)
 			b.hub.Publish(BridgeEvent{
 				Type: "ready",
 				Data: map[string]any{
-					"selfWid": selfWid,
-					"selfLid": selfLid,
+					"selfWid":   selfWid,
+					"selfLid":   selfLid,
+					"sessionId": sessionID,
+					"storeId":   storeID,
 				},
 			})
 		}
@@ -1385,31 +1413,31 @@ type extractedMessage struct {
 // unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
 // message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
 func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	content, _ := unwrapE2EEnvelopes(msg)
+	content, _, _ := unwrapE2EEnvelopes(msg)
 	return content
 }
 
-// unwrapE2EEnvelopes returns the content inside every envelope and whether one
-// of them marked it view-once. UnwrapRaw makes one pass in a fixed order over the
+// unwrapE2EEnvelopes preserves view-once and forwarded markers across layers.
+// UnwrapRaw makes one pass in a fixed order over the
 // envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
 // finds nothing is any other FutureProofMessage envelope (album children,
 // spoilers, polls V4, …) stripped by type, so every envelope UnwrapRaw exposes,
 // view-once included, still goes through UnwrapRaw.
-func unwrapE2EEnvelopes(msg *waE2E.Message) (*waE2E.Message, bool) {
-	viewOnce := false
+func unwrapE2EEnvelopes(msg *waE2E.Message) (content *waE2E.Message, viewOnce, forwarded bool) {
 	for msg != nil {
+		forwarded = forwarded || msg.GetBotForwardedMessage() != nil
 		evt := (&events.Message{RawMessage: msg}).UnwrapRaw()
 		viewOnce = viewOnce || evt.IsViewOnce
 		inner := evt.Message
 		if inner == msg {
 			inner = futureProofContent(msg)
 			if inner == nil {
-				return msg, viewOnce
+				return msg, viewOnce, forwarded
 			}
 		}
 		msg = inner
 	}
-	return nil, viewOnce
+	return nil, viewOnce, forwarded
 }
 
 var futureProofMessageName = (&waE2E.FutureProofMessage{}).ProtoReflect().Descriptor().FullName()
@@ -1491,16 +1519,25 @@ func extractContextMeta(ci *waE2E.ContextInfo) (quotedID string, isForwarded boo
 }
 
 func extractMessageContent(raw *waE2E.Message) extractedMessage {
-	msg, viewOnce := unwrapE2EEnvelopes(raw)
+	msg, viewOnce, forwarded := unwrapE2EEnvelopes(raw)
 	if msg == nil {
 		return extractedMessage{msgType: "unknown"}
 	}
 	out := extractContent(msg)
+	out.isForwarded = out.isForwarded || forwarded
 	switch {
 	case out.isEdit:
 	case viewOnce:
-		out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: msg}}
-	default:
+		inner := out.content
+		if inner == nil {
+			inner = msg
+		}
+		if inner.GetViewOnceMessageV2() == nil {
+			out.content = &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: inner}}
+		} else {
+			out.content = inner
+		}
+	case out.content == nil:
 		out.content = msg
 	}
 	return out
@@ -1540,11 +1577,13 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	if media, ok := mediaContent(msg); ok {
 		return media
 	}
-	if msg.GetAudioMessage() != nil {
-		return extractedMessage{msgType: "audio"}
+	if audio := msg.GetAudioMessage(); audio != nil {
+		quotedID, isForwarded := extractContextMeta(audio.GetContextInfo())
+		return extractedMessage{msgType: "audio", quotedID: quotedID, isForwarded: isForwarded}
 	}
-	if msg.GetStickerMessage() != nil {
-		return extractedMessage{msgType: "sticker"}
+	if sticker := msg.GetStickerMessage(); sticker != nil {
+		quotedID, isForwarded := extractContextMeta(sticker.GetContextInfo())
+		return extractedMessage{msgType: "sticker", quotedID: quotedID, isForwarded: isForwarded}
 	}
 	if structured, ok := extractStructuredMessage(msg); ok {
 		return structured
@@ -1559,15 +1598,25 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
+	var imageGen uint64
+	if b.images != nil {
+		_, imageGen, _ = b.sampleSyncState()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
+		b.images.invalidate(string(evt.Info.ID))
+	}
 	if extracted.isPollVote {
 		b.handlePollVote(ctx, evt)
 		return
 	}
 	if extracted.msgType == "protocol" {
+		if pm := evt.Message.GetProtocolMessage(); b.images != nil && pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			b.images.invalidate(pm.GetKey().GetID())
+		}
 		return
 	}
 
@@ -1587,6 +1636,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		if targetID == "" {
 			targetID = string(evt.Info.ID)
 		}
+		if b.images != nil {
+			b.images.invalidate(targetID)
+		}
 		var prevBody any
 		var prevContent []byte
 		if prev, found, err := b.store.GetMessage(ctx, targetID); err == nil && found {
@@ -1602,6 +1654,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Body:      extracted.body,
 			Timestamp: evt.Info.Timestamp,
 			Content:   marshalContent(editedContent(prevContent, extracted.content)),
+			Edited:    true,
 		})
 		b.hub.Publish(BridgeEvent{
 			Type: "message_edit",
@@ -1627,7 +1680,37 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	}
 
 	msgID := string(evt.Info.ID)
-	_ = b.store.SaveMessage(ctx, StoredMessage{
+	// Once an edit has arrived (in either order), a redelivered original never overwrites or republishes it,
+	// even when the edit restored the original text. Only an unedited cached copy (e.g. a body an older
+	// bridge could not read) is replaced.
+	prev, found, lookupErr := b.store.GetMessage(ctx, msgID)
+	if lookupErr == nil && found && prev.Edited {
+		content := prev.Content
+		if len(prev.Content) == 0 {
+			// A legacy row cached only its text. Keep this original's payload so it stays forwardable,
+			// but only when its text matches: an edited caption must never be replaced by the old one.
+			if prev.Body == extracted.body {
+				content = marshalContent(storableContent(extracted.content))
+			}
+		} else if edit := (&waE2E.Message{}); proto.Unmarshal(prev.Content, edit) == nil {
+			// A caption edit that arrived first carries no media key; merge it over this original.
+			content = marshalContent(editedContent(marshalContent(storableContent(extracted.content)), edit))
+		}
+		_ = b.store.SaveMessage(ctx, StoredMessage{
+			ID:        msgID,
+			ChatJID:   prev.ChatJID,
+			SenderJID: prev.SenderJID,
+			FromMe:    prev.FromMe,
+			MsgType:   prev.MsgType,
+			Body:      prev.Body,
+			Timestamp: evt.Info.Timestamp,
+			Content:   content,
+			Edited:    true,
+		})
+		return
+	}
+	content := marshalContent(storableContent(extracted.content))
+	saveErr := b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,
 		SenderJID: senderID,
@@ -1635,7 +1718,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		MsgType:   extracted.msgType,
 		Body:      extracted.body,
 		Timestamp: evt.Info.Timestamp,
-		Content:   marshalContent(storableContent(extracted.content)),
+		Content:   content,
 	})
 
 	payload := map[string]any{
@@ -1652,6 +1735,20 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
+	}
+	if b.images != nil && lookupErr == nil && !found && saveErr == nil && b.isGenActive(imageGen) {
+		wid, lid := b.selfJIDs()
+		now := time.Now()
+		switch extracted.msgType {
+		case "chat":
+			if b.images.collect && directSelfText(evt, wid, lid, now) {
+				payload["canCollectImage"] = true
+			}
+		case "image", "document", "interactive", "buttons", "template":
+			if b.images.remember(evt, content, wid, lid, imageGen, now) {
+				payload["hasImage"] = true
+			}
+		}
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})
@@ -1866,20 +1963,36 @@ func (b *WhatsmeowBridge) ResolveLidMappings(ctx context.Context, ids []string) 
 	return out, nil
 }
 
-func (b *WhatsmeowBridge) ensureLoggedIn() error {
+func (b *WhatsmeowBridge) ensureLoggedIn(ctx context.Context) error {
 	b.mu.RLock()
 	ready := b.connected && b.loggedIn
+	sessionID := b.sessionID
 	b.mu.RUnlock()
 	if !ready {
 		return errNotReady
+	}
+	if expected, fromHTTP := ctx.Value(writeSessionKey{}).(string); fromHTTP && (expected == "" || expected != sessionID) {
+		return errSessionChanged
+	}
+	return nil
+}
+
+// A re-pair replaces both the client and its local state. Keep them together
+// until the write finishes, including any poll-option or contact bookkeeping.
+func (b *WhatsmeowBridge) beginWrite(ctx context.Context) error {
+	b.pairingOpMu.RLock()
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		b.pairingOpMu.RUnlock()
+		return err
 	}
 	return nil
 }
 
 func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1893,10 +2006,18 @@ func (b *WhatsmeowBridge) SendText(ctx context.Context, chatID, text string) (st
 	return id, nil
 }
 
+// sendMayHaveBeenDelivered reports a send error after which WhatsApp may still have the message.
+func sendMayHaveBeenDelivered(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMessageTimedOut) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
 func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, options []string, allowMultiple bool) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1910,20 +2031,33 @@ func (b *WhatsmeowBridge) SendPoll(ctx context.Context, chatID, name string, opt
 		return "", errNotReady
 	}
 	msg := cli.BuildPollCreation(name, options, selectable)
-	pollID, err := b.sendMessageFn(ctx, target, msg)
+	// Save the options under the poll's ID before sending, so no delivered poll lacks the options its votes need.
+	pollID := cli.GenerateMessageID()
+	if err := b.store.SavePollOptions(ctx, string(pollID), canonicalJID(target), options); err != nil {
+		return "", fmt.Errorf("save poll options: %w", err)
+	}
+	sentID, err := b.sendMessageFn(ctx, target, msg, whatsmeow.SendRequestExtra{ID: pollID})
+	if err == nil && sentID != string(pollID) {
+		err = fmt.Errorf("sent as %s, options saved for %s", sentID, pollID)
+	}
 	if err != nil {
+		// A poll that may have been delivered keeps its options so its votes still decode.
+		// One that surely was not is forgotten, so it never pushes a delivered poll out of retention.
+		if !sendMayHaveBeenDelivered(err) {
+			if delErr := b.store.DeletePollOptions(context.WithoutCancel(ctx), string(pollID)); delErr != nil {
+				b.log.Warnf("failed to forget options of unsent poll %s: %v", pollID, delErr)
+			}
+		}
 		return "", fmt.Errorf("send poll: %w", err)
 	}
-	if err := b.store.SavePollOptions(ctx, pollID, canonicalJID(target), options); err != nil {
-		b.log.Warnf("failed to persist poll options for %s: %v", pollID, err)
-	}
-	return pollID, nil
+	return sentID, nil
 }
 
 func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetChatID string) (string, error) {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return "", err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(targetChatID)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1947,9 +2081,10 @@ func (b *WhatsmeowBridge) ForwardMessage(ctx context.Context, messageID, targetC
 }
 
 func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archived bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1968,13 +2103,17 @@ func (b *WhatsmeowBridge) ArchiveChat(ctx context.Context, chatID string, archiv
 	if cli == nil {
 		return errNotReady
 	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
+	}
 	return cli.SendAppState(ctx, appstate.BuildArchive(target, archived, lastTS, lastKey))
 }
 
 func (b *WhatsmeowBridge) MuteChat(ctx context.Context, chatID string, muted bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(chatID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -1983,13 +2122,17 @@ func (b *WhatsmeowBridge) MuteChat(ctx context.Context, chatID string, muted boo
 	if cli == nil {
 		return errNotReady
 	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
+	}
 	return cli.SendAppState(ctx, appstate.BuildMute(target, muted, 0))
 }
 
 func (b *WhatsmeowBridge) BlockContact(ctx context.Context, id string, blocked bool) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	target, err := parseInputJID(id)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errBadRequest, err)
@@ -2001,6 +2144,9 @@ func (b *WhatsmeowBridge) BlockContact(ctx context.Context, id string, blocked b
 	cli := b.currentClient()
 	if cli == nil {
 		return errNotReady
+	}
+	if err := b.ensureLoggedIn(ctx); err != nil {
+		return err
 	}
 	_, err = cli.UpdateBlocklist(ctx, target, action, "")
 	return err
@@ -2025,9 +2171,10 @@ func buildContactLabelPatch(target types.JID, name string) appstate.PatchInfo {
 }
 
 func (b *WhatsmeowBridge) SetContactLabel(ctx context.Context, phone, name string) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.beginWrite(ctx); err != nil {
 		return err
 	}
+	defer b.pairingOpMu.RUnlock()
 	cli := b.currentClient()
 	if cli == nil {
 		return errNotReady
@@ -2036,7 +2183,7 @@ func (b *WhatsmeowBridge) SetContactLabel(ctx context.Context, phone, name strin
 }
 
 func (b *WhatsmeowBridge) setContactLabelWithInternals(ctx context.Context, phone, name string, internals appStateInternals) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.ensureLoggedIn(ctx); err != nil {
 		return err
 	}
 	digits := digitsOnly(phone)
@@ -2117,11 +2264,15 @@ func savedNameFromContactInfo(info types.ContactInfo) string {
 }
 
 func (b *WhatsmeowBridge) DeleteContactLabel(ctx context.Context, phone, expectedName string) error {
+	if err := b.beginWrite(ctx); err != nil {
+		return err
+	}
+	defer b.pairingOpMu.RUnlock()
 	return b.deleteContactLabelWithSender(ctx, phone, expectedName, b.sendAppStateWithOperation)
 }
 
 func (b *WhatsmeowBridge) deleteContactLabelWithSender(ctx context.Context, phone, expectedName string, send appStateOperationSender) error {
-	if err := b.ensureLoggedIn(); err != nil {
+	if err := b.ensureLoggedIn(ctx); err != nil {
 		return err
 	}
 	digits := digitsOnly(phone)

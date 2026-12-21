@@ -1,6 +1,6 @@
 # Guided poll
 
-In guided mode the bot forwards a suspicious DM to the operator's own chat, explains it only after `POST /v1/mask`, and waits. Nothing is archived or blocked until the operator picks 封鎖並封存, 只封存, or 留低. The explanation model cannot press a choice.
+In guided mode the bot sends a local warning and decision poll to the operator's own chat. The original DM stays in its chat. Nothing is archived or blocked until the operator picks 唔處理, 收埋對話（唔封鎖）, or 封鎖同收埋對話. The explanation model cannot press a choice.
 
 ## Guided explanation queue isolation
 
@@ -8,30 +8,32 @@ In guided mode the bot forwards a suspicious DM to the operator's own chat, expl
 chats' archives, same-chat delivery order, exclusive writes with no added pauses,
 concurrent duplicate claims, and retry after delivery produces no poll.
 
+`node --test --test-name-pattern='sends safety advice|keeps a complete warning' lib/wa-handlers.test.js` holds the optional model response. The production handlers send advice and register a decision or recovery poll first. An edit, vote, account change or newer warning suppresses a late explanation. Invalid, long, link-bearing or code-bearing output leaves the original advice and controls in place.
+
 ## Sub-features
 
 - `rename-pacing-wiring` runs the real `vote_update` handler and checks no rename, successful block, and saved-contact metadata on the unblock poll when the contact is saved during rename pacing. `preserves a contact saved during guided vote rename pacing` in `lib/wa-handlers.test.js` runs in `bin/drive-agents-invariants` (already in TEST_FILES).
 - `rename-pacing` rechecks the live contact after the wait before rename; newly saved contacts still block but keep their names and saved-contact unblock metadata. `guided block preserves a contact saved during rename pacing` in `lib/guided-block-name.test.js` runs in `bin/drive-agents-invariants` (already in TEST_FILES).
 - `self-chat-only` accepts operator commands and quoted poll replies only in the operator's own phone/LID chat, never another chat just because the sender is me. `handles operator text commands only in self chat` and `checks self-chat identity:` in `lib/wa-handlers.test.js` cover cross-chat unblock rejection, own-LID mapping, unrelated/empty mappings, and lookup failure; both run in `bin/drive-agents-invariants`.
-- `setup-poll` asks `呢個 bot 點處理可疑訊息？` with 自動封鎖同封存 and 逐條問我. Until that poll is answered, only unsaved contacts can be auto-archived, and nobody is auto-blocked. `OPERATOR_MODE=auto` or `OPERATOR_MODE=guided` skips the question. Sending `設定` in the operator's own chat asks again.
-- `review-poll` asks `你想點處理？` with 封鎖並封存, 只封存, and 留低. Numeric replies `1`, `2`, and `3` map to those three choices.
+- `setup-poll` asks `見到可疑訊息，你想我點做？` with `每次問我先`, `幫我自動處理` and `開選單求助（唔改設定）` (earlier labels `自動封鎖同封存` / `逐條問我` are still accepted on old polls). Opening the menu leaves consent pending and the original mode choices usable. Until that poll is answered, the bot stays ask-first (`guided`): no automatic archive, block, label, or label-clear writes run. `OPERATOR_MODE=auto` or `OPERATOR_MODE=guided` skips the question. Sending `設定` in the operator's own chat asks again.
+- Review polls and fallbacks identify the chat and offer 唔處理, 收埋對話（唔封鎖）, and 封鎖同收埋對話. Numeric replies follow the order of the quoted poll or fallback, including older messages. With no name or phone, send only safety advice and leave the chat open.
 - `review-poll-save` does not register a poll when its queue write fails. If delivery is retried after storage recovers, the new poll is saved and recognised after restart. `retries guided delivery after a failed queue save and keeps the retry after restart` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `unblock-poll-save` keeps an already-sent unblock poll in memory if its registration fails, so a vote still works in the same process once storage recovers. `accepts an unblock poll vote after a failed registration save and storage recovery` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `current-setup-poll` accepts mode changes only from the most recently sent setup poll, including after a choice or restart. Superseded setup polls are void.
 - `guided-defer` computes the decision and does not call archive or block until the choice arrives.
-- `mask-fail-poll` still shows the poll when the mask or the model fails. The card says `解釋暫時出唔到`.
-- `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `解釋暫時出唔到` and still offers the poll.
-- `first-choice` runs the first answer and ignores a second one. 封鎖並封存 is the choice that blocks a saved contact.
+- `mask-fail-poll` delivers the local warning and poll before the explanation mask or model request can fail.
+- `malformed-guide` accepts a single supported reason key and renders a locally written Cantonese sentence. Run `node --test --test-name-pattern='keeps the local warning and poll for malformed guided explanations' lib/operator-review.test.js` to check that invalid replies produce no follow-up.
+- `first-choice` runs the first answer and ignores a second one. 封鎖同收埋對話 is the choice that blocks a saved contact.
 - `live-contact-name` preserves a contact saved or named after the poll was sent while still blocking on explicit confirmation. Unsaved contacts keep the bot label; a second pending poll recognises that temporary label and retains unblock cleanup metadata.
-- `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed unblock reopens every poll closed by that attempt, allowing a sibling vote to retry; previously closed polls stay closed.
-- `edit-voids-poll` voids the open review poll when the sender edits the message. A vote or quoted reply on the old poll does nothing and gets `呢個投票已作廢`. The edited text is reviewed again and gets a new poll only if it is still suspicious.
+- `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed lookup before dispatch allows a sibling vote to retry. Once an unblock is attempted, siblings stay closed even if its reply is lost.
+- `edit-voids-poll` voids the open review poll when the sender edits the message. A vote or quoted reply on the old poll does nothing and gets `呢張問卷已經作廢`. The edited text is reviewed again and gets a new poll only if it is still suspicious.
 - `edit-during-review` discards the original model verdict and replaces the transcript entry by message ID, even after two rapid edits. `never publishes a saved-contact poll from a model verdict superseded by an edit` in `lib/wa-handlers.test.js` runs in `bin/drive-agents-invariants`.
 - `empty-edit-context` drops the original even when the new body is empty. `lib/context-llm.test.js` locks `drops the original when an edit is empty` and `does not resend the original after an empty edit with 0 earlier messages` / `1 earlier messages`; `bin/drive-mask-before-llm` includes all three. An empty remaining window skips the model; otherwise only remaining messages are reviewed. `wa-bridge` sends `prevBody: null` when the prior body was never cached, so clearing an uncached caption still voids the poll; `voids the guided poll when an uncached caption edit becomes empty` in `lib/wa-handlers.test.js` and `TestEditEventDistinguishesUncachedPreviousBody` in `wa-bridge/bridge_test.go` lock the boundary.
 
 ## How to get to it (user POV)
 
-- On the first ready session the bot posts the setup poll to your own chat. Pick 逐條問我, or set `OPERATOR_MODE=guided` before `npm start`.
-- When a suspicious 1:1 DM arrives, your own chat receives the forwarded message, a local facts card (score, lure label, what would have happened), and the poll `你想點處理？`.
+- On the first ready session the bot posts the setup poll to your own chat. Pick 每次問我先, or set `OPERATOR_MODE=guided` before `npm start`.
+- When a suspicious 1:1 DM arrives, your own chat receives a warning beginning with `先停一停`, how to check using an old saved number, `邊個`, one `點解`, then a named poll recommending `唔處理` when unsure. A later `AI 點睇` message can give one reason within `REVIEW_GUIDE_MAX_CHARS` (default 80).
 - Pick one option, or reply `1` / `2` / `3` while quoting the poll. The first answer is the one that runs.
 - Smoke path: `node --test` on `lib/operator-review.test.js`. The tests call `deliverGuidedReview`, `parseReviewChoice`, and `processIncomingMessage` with `operatorMode: 'guided'`. They do not open WhatsApp.
 
@@ -47,11 +49,17 @@ Preconditions:
 
 ```bash
 node --test --test-reporter tap \
-  --test-name-pattern 'maps poll labels and numeric replies|lets OPERATOR_MODE pin the choice and skip setup|keeps automatic handling until a choice is stored' \
+  --test-name-pattern 'maps poll labels and numeric replies|lets OPERATOR_MODE pin the choice and skip setup|asks first until a choice is stored' \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. `封鎖並封存` is `block`, `2` is `archive`, `3 留低` is `leave`, `逐條問我` is `guided`.
+Exit code `0`. `封鎖佢` and `封鎖並封存` (earlier label) are `block`, `2` is `archive`, `3 留低` is `leave`, `逐條問我` (earlier label for 每次問我先) is `guided`.
+
+- **First-run replies.** Run `node --test --test-name-pattern='first-run setup replies' lib/wa-handlers.test.js`. New setup and reconfiguration polls include `開選單求助（唔改設定）`. A reply quoting the current question can receive a hint. Standalone digits stay quiet. Reminders follow `SETUP_REMINDER_MS` and `SETUP_REMINDER_MAX`.
+- **Personal notes.** Run `npm test -- lib/operator-input-invariants.test.js lib/operator-help.test.js lib/mini-whatsapp.test.js`. Check short and long notes, pasted numbers, lists, media captions and unrelated quotes including `設定`. Expect zero actions before and after setup, including while changing mode. Send `選單`, `menu`, `求助` or `點用` on its own to open the menu. Send `幫助` or `help` for instructions and the menu. Verify that setup and open decisions stay pending.
+- **Menu poll.** Run `node --test --test-name-pattern='menu poll' lib/wa-handlers.test.js`. The menu offers help, practice, mode, block history, unblock and `點用`. It follows mode confirmation, keep/unblock and help. Test `幫人解除封鎖` with a named confirmation and `保持封鎖` first.
+- **Hong Kong help.** Run `npm test -- lib/operator-help.test.js lib/mini-whatsapp.test.js`. Before setup, tap `開選單求助（唔改設定）`, then `求助（過咗數、畀咗驗證碼或唔肯定）`. Check the three bank cases, account recovery, 18222 advice, reporting and emergency guidance. Each page offers `返選單`. Check that review and unblock records stay open, setup remains pending and mask/model request counts stay zero. If a requested poll fails, the same advice is available by text.
+- **Practice.** In the same tests choose `防騙練習（假例子）`, try the new number, tap `再練一次` and choose the known number. Check the option for someone without an old number too. Each step is fictional and offers `返選單`. Only self-chat polls are sent on success. Mode, live reviews and undo records stay intact.
 
 - **Current setup poll only.** Run `node --test --test-name-pattern='ignores superseded setup polls' lib/wa-handlers.test.js`. The actual client vote handler ignores old polls and accepts the current poll across restarts.
 
@@ -73,7 +81,7 @@ node --test --test-reporter tap \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. The card text matches `解釋暫時出唔到`. `sendPoll` may throw; the text card is still sent and the queue item stays unresolved.
+Exit code `0`. The card starts with `先停一停` and tells the owner to call a previously saved number. When `sendPoll` throws, the text fallback is queued and the item stays unresolved.
 
 - **First choice wins.** Run:
 
@@ -83,7 +91,7 @@ node --test --test-reporter tap \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. The first 封鎖並封存 confirmation matches `已封鎖並封存`. A later choice does not run.
+Exit code `0`. The first 封鎖同收埋對話 confirmation matches `已封鎖同收埋對話`. A later choice does not run.
 
 - **Live contact names and repeated guided blocks.** Run:
 
@@ -153,23 +161,29 @@ node --test --test-reporter tap \
   lib/wa-handlers.test.js lib/unblock-poll.test.js
 ```
 
-Exit code `0`. After an edit to `Hello`, 只封存 on the old poll archives nothing and the reply matches `作廢`. Editing back to the lookalike link opens a new poll.
+Exit code `0`. After an edit to `Hello`, 收埋先，唔封鎖 on the old poll archives nothing and the reply matches `作廢`. Editing back to the lookalike link opens a new poll.
 A failed queue write leaves the old poll unresolved in the queue but rejects stale votes in the running bot. Retrying the edit after storage recovers saves the void and re-reviews the edited text despite the LLM cooldown.
 
 - **Proof.** Save TAP to `evidence/<UTC-stamp>-operator-guided-poll/node-test.txt`. It includes `ok` for `does not archive or block, and returns the bodies to desensitise` and for `still offers the poll when the explanation is unavailable`.
 
 ## Gotchas
 
-- **Block failure still archives.** `node .cursor/skills/verify-scam-bot/bin/drive-guided-block-failure`
-  drives the real vote handler with a throwing block and both successful and failed archives.
-  Receipts distinguish the archive outcome and neither case offers an unblock poll.
+- **Interrupted guided actions.** `node .cursor/skills/verify-scam-bot/bin/drive-guided-block-failure`
+  drives a failed lookup, an unavailable block, and lost archive and block replies.
+  A block unavailable before dispatch can still archive. A lost block reply stops
+  follow-up writes, reports uncertainty and offers a named undo. A lost archive
+  reply keeps the choice closed and reports uncertainty.
   Pass another checkout path to drive that version (`EXPECT_BEFORE=1` disables fixed-outcome assertions).
-  Regression: `node --test --test-name-pattern='archives after block throws' lib/operator-review.test.js`.
+  Regression: `npm test -- lib/guided-action.test.js lib/restart-replay-invariants.test.js lib/operator-review.test.js`.
 
 - The explanation is requested only after `/v1/mask`. A failed mask skips the explanation and still shows the poll. The model cannot archive, block, or hide the card.
 - Suspicious DMs from saved contacts open a card in every mode. Run `node --test --test-name-pattern='alerts on suspicious saved contacts' lib/wa-handlers.test.js` to check that only an explicit vote archives; the test also runs in `bin/drive-malicious-host-block`.
 - The first choice on a review poll is the one that runs. A second vote is ignored.
 - An edit voids the open poll for that message. Unblock polls are not touched.
-- Until the setup poll is answered, only unsaved chats may auto-archive, and none auto-block. Guided mode waits for a choice for every suspicious chat.
-- `自動封鎖同封存` is today's automatic path: malicious-host list may block unsaved contacts after masked AI confirmation; lookalike hits and short links go through masked AI review (archive only), and scores do not drive live actions. The receipt feature then messages your own chat.
+- Until the setup poll is answered, the bot stays ask-first (`guided`), so no chat is auto-archived, auto-blocked, or auto-labeled. Guided mode waits for a choice for every suspicious chat.
+- `幫我自動處理` is today's automatic path: malicious-host list may block unsaved contacts after masked AI confirmation; lookalike hits and short links go through masked AI review (archive only), and scores do not drive live actions. The receipt feature then messages your own chat.
 - Replying `今日食飯` does not select a choice.
+
+## Unanswered review cards
+
+`resendReviewPolls` replaces dead polls (`repoll: true`) for cards reopened after a same-account re-link regardless of reminder settings, without consuming reminder counts. `sendReviewRemindersIfDue` (hourly check in `whatsapp-bot.js`) nudges the owner in self-chat when a review card has sat unanswered for `REVIEW_REMINDER_MS` (default 24h; `0` disables), at most `REVIEW_REMINDER_MAX` (default 3) times per card, and re-sends the poll. A reminder never archives or blocks. Answering any of a card's polls closes the others; an edited source message voids them all. On logout or account switch the open cards are held (`heldFor`) and not reminded about; when the same account links again they reopen, otherwise they are closed (`voidReason: account_changed`) so another account never sees the previous account's contacts. Covered by `lib/audit-review-queue.test.js` and the re-pair test in `whatsapp-bot.test.js`.

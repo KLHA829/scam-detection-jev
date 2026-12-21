@@ -357,13 +357,15 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
   function reviewAndGuideFetch(prompts) {
     return async (_url, options) => {
       prompts.push(JSON.parse(options.body));
+      if (prompts.at(-1).messages[0].content.includes('Cantonese')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"guide":"verification_code"}' } }] }));
+      }
       return llmChatResponse({
         action: 'archive',
         pitch: false,
         strong: true,
         confidence: 0.95,
         reason: 'otp request',
-        guide: '呢句催你交驗證碼。用官方渠道核實。',
       })();
     };
   }
@@ -460,9 +462,11 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     assert.equal(out.decision.action, 'archive');
     assert.equal(out.archived, true);
     assert.deepEqual(events, ['archive']);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 2);
     assert.match(String(sent[0]), /已封存，未封鎖/);
+    assert.match(sent[1], /AI 點睇.*可能.*驗證碼/);
   });
 
   it('masks each body once across context review and the guided review card', async (t) => {
@@ -483,10 +487,13 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     });
     assert.equal(out.deferred, true);
     assert.equal(out.decision.action, 'archive');
-    assert.deepEqual(events, ['forward']);
+    assert.deepEqual(events, []);
+    await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
-    assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /模型講解/);
+    assert.equal(sent.length, 3);
+    assert.match(sent[0], /^先停一停/);
+    assert.match(sent[1].name, /點處理/);
+    assert.match(sent[2], /AI 點睇.*可能.*驗證碼/);
   });
 });
 
@@ -528,6 +535,115 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(recentContext.firstContact('85260009999@c.us'), true);
   });
 
+  it('closes the previous account\'s review cards on re-pair so reminders never show them to the new account', async (t) => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-review-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const old = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const card = (pollId) => ({ pollId, messageId: `dm-${pollId}`, chatId: 'x@c.us', listName: '陳生', digits: '+852 9123 4567', createdAt: old });
+    const deps = (name) => ({
+      maskClient: createStubJevlikeClient(),
+      llmReview: { enabled: true, apiUrl: 'http://llm.test/v1', fetchImpl: llmChatResponse({ action: 'no_action', confidence: 0.99 }) },
+      operator: createOperatorState({ env: { OPERATOR_MODE: 'guided' }, filePath: path.join(dir, `${name}-mode.json`) }),
+      reviewQueue: createReviewQueue({ filePath: path.join(dir, `${name}-queue.json`) }),
+      pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
+      recentContext: createRecentContext({ limit: 6 }),
+    });
+    const withSends = (transport) => {
+      const sent = [];
+      transport.sendText = async (_wid, body) => { sent.push(body); };
+      transport.sendPoll = async () => { sent.push('poll'); return `p-${sent.length}`; };
+      return sent;
+    };
+
+    // Same account: the overdue card is reminded.
+    const same = deps('same');
+    same.reviewQueue.add(card('a'));
+    const t1 = makeEmitterTransport('85211111111@c.us');
+    const sent1 = withSends(t1);
+    attachHandlers(t1, same);
+    t1.emit('ready');
+    await settle();
+    assert.equal(sent1.some((body) => /陳生/.test(String(body))), true);
+
+    // Another account linked without a QR in between: closed, nothing sent.
+    const switched = deps('switched');
+    const t2 = makeEmitterTransport('85211111111@c.us');
+    const sent2 = withSends(t2);
+    attachHandlers(t2, switched);
+    t2.emit('ready');
+    await settle();
+    switched.reviewQueue.add(card('b'));
+    t2.setSelfWid('85222222222@c.us');
+    t2.emit('ready');
+    await settle();
+    assert.equal(switched.reviewQueue.get('b').voidReason, 'account_changed');
+    assert.equal(switched.reviewQueue.consume('b'), null);
+    assert.deepEqual(sent2, []);
+
+    // Logged out to QR, then re-paired.
+    const relinked = deps('relinked');
+    const t3 = makeEmitterTransport('85211111111@c.us');
+    const sent3 = withSends(t3);
+    attachHandlers(t3, relinked);
+    t3.emit('ready');
+    await settle();
+    relinked.reviewQueue.add(card('c'));
+    t3.emit('qr', 'new-qr-code');
+    t3.setSelfWid('85222222222@c.us');
+    t3.emit('ready');
+    await settle();
+    assert.equal(relinked.reviewQueue.get('c').voidReason, 'account_changed');
+    assert.deepEqual(sent3, []);
+
+    // Logged out to QR and the same account linked again: the card is open and reminded again.
+    const back = deps('back');
+    const t4 = makeEmitterTransport('85211111111@c.us');
+    const sent4 = withSends(t4);
+    attachHandlers(t4, back);
+    t4.emit('ready');
+    await settle();
+    back.reviewQueue.add({ ...card('d'), reminders: 99, remindedAt: new Date().toISOString() });
+    t4.emit('qr', 'new-qr-code');
+    t4.emit('qr', 'refreshed-qr-code');
+    assert.equal(back.reviewQueue.get('d').heldFor, '85211111111@c.us');
+    assert.deepEqual(back.reviewQueue.findOpenReview(), []);
+    t4.emit('ready');
+    await settle();
+    assert.equal(back.reviewQueue.get('d').heldFor, undefined);
+    assert.equal(back.reviewQueue.get('d').resolved, undefined);
+    // The poll sent before the logout is dead in the bridge, so it is re-sent despite the cap and interval.
+    assert.equal(back.reviewQueue.get('d').repoll, undefined);
+    assert.equal(back.reviewQueue.get('d').reminders, 99);
+    assert.deepEqual(sent4.slice(-2).map((body) => (body === 'poll' ? body : /陳生/.test(String(body)))), [true, 'poll']);
+
+    // A reminder already queued when another account links is dropped.
+    back.reviewQueue.holdOpenReviews('85299999999@c.us');
+    assert.equal(back.reviewQueue.noteReviewReminder('d'), null);
+
+    // The hold survives a restart while logged out, so another account still never sees the card.
+    const restarted = deps('back');
+    const t5 = makeEmitterTransport('85222222222@c.us');
+    const sent5 = withSends(t5);
+    restarted.reviewQueue.add(card('e'));
+    restarted.reviewQueue.holdOpenReviews('85211111111@c.us');
+    attachHandlers(t5, restarted);
+    t5.emit('ready');
+    await settle();
+    assert.equal(restarted.reviewQueue.get('e').voidReason, 'account_changed');
+    assert.deepEqual(sent5, []);
+
+    // A hold that could not be saved is retried with its cut-off: cards created later stay open.
+    const late = createReviewQueue({ filePath: path.join(dir, 'late-queue.json') });
+    late.add(card('old'));
+    late.add({ ...card('new'), createdAt: new Date().toISOString() });
+    late.holdOpenReviews('85211111111@c.us', Date.now() - 60 * 1000);
+    assert.equal(late.releaseHeldReviews('85222222222@c.us'), 1);
+    assert.equal(late.get('old').voidReason, 'account_changed');
+    assert.equal(late.get('new').resolved, undefined);
+  });
+
   it('clears recentContext when ready fires for a different account without qr', () => {
     const { attachHandlers } = require('./whatsapp-bot');
     const transport = makeEmitterTransport('85211111111@c.us');
@@ -554,6 +670,7 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport.getSelfWid());
     operator.rememberSetupPoll('old-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -576,11 +693,14 @@ describe('attachHandlers cross-account re-pair isolation', () => {
       env: {},
       filePath: path.join(dir, 'mode.json'),
     });
+    operator.setAccount(transport1.getSelfWid());
     operator.rememberSetupPoll('chosen-poll-id');
     operator.choose('auto');
     attachHandlers(transport1, { operator });
     transport1.emit('ready');
     transport1.emit('qr', 'relink-qr');
+    assert.equal(operator.setupPollId(), null);
+    transport1.emit('ready');
     assert.equal(operator.setupPollId(), 'chosen-poll-id');
     assert.equal(operator.needsSetup(), false);
 
@@ -604,5 +724,106 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.doesNotThrow(() => transport2.emit('qr', 'new-qr-code'));
     recentContext.push('85260009999@c.us', 'fresh msg');
     assert.equal(recentContext.firstContact('85260009999@c.us'), true);
+  });
+
+  it('persists recentContext across same-account restart and clears it on cross-restart logout or account switch', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'persist-ctx-restart-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const filePath = path.join(dir, 'recent-context.json');
+    const { attachHandlers } = require('./whatsapp-bot');
+
+    // Run 1: account A receives two turns, then experiences an ordinary disconnect (must NOT clear).
+    const t1 = makeEmitterTransport('85211111111@c.us');
+    const ctx1 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t1, { recentContext: ctx1 });
+    t1.emit('ready');
+    ctx1.push('85260009999@c.us', 'turn 1', { messageId: 'm1' });
+    ctx1.push('85260009999@c.us', 'turn 2', { messageId: 'm2' });
+    t1.emit('disconnected', 'disconnected');
+    t1.emit('disconnected', 'bridge_error');
+    assert.equal(ctx1.firstContact('85260009999@c.us'), false);
+
+    // Run 2: restart with SAME account A -> context survives.
+    const t2 = makeEmitterTransport('85211111111@c.us');
+    const ctx2 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t2, { recentContext: ctx2 });
+    t2.emit('ready');
+    assert.equal(ctx2.firstContact('85260009999@c.us'), false);
+    assert.deepEqual(ctx2.recent('85260009999@c.us').map((x) => x.body), ['turn 1', 'turn 2']);
+
+    // Run 3: restart and account B connects -> persisted context is cleared on memory and disk.
+    const t3 = makeEmitterTransport('85222222222@c.us');
+    const ctx3 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t3, { recentContext: ctx3 });
+    t3.emit('ready');
+    assert.equal(ctx3.recent('85260009999@c.us').length, 0);
+    assert.equal(ctx3.accountId(), '85222222222@c.us');
+    ctx3.push('85260007777@c.us', 'account B turn 1', { messageId: 'b1' });
+    ctx3.push('85260007777@c.us', 'account B turn 2', { messageId: 'b2' });
+
+    // Run 4: restart and QR fires (logged out while stopped) -> persisted context is cleared.
+    const t4 = makeEmitterTransport('85222222222@c.us');
+    const ctx4 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t4, { recentContext: ctx4 });
+    t4.emit('qr', 're-pair-qr');
+    assert.equal(ctx4.hasChats(), false);
+    assert.equal(ctx4.accountId(), null);
+    assert.equal(createRecentContext({ limit: 6, filePath }).hasChats(), false);
+
+    // Run 5: logged_out disconnect while running clears persisted context immediately.
+    const t5 = makeEmitterTransport('85233333333@c.us');
+    const ctx5 = createRecentContext({ limit: 6, filePath });
+    attachHandlers(t5, { recentContext: ctx5 });
+    t5.emit('ready');
+    ctx5.push('85260005555@c.us', 'account C turn 1');
+    t5.emit('disconnected', 'logged_out');
+    assert.equal(ctx5.hasChats(), false);
+    assert.equal(createRecentContext({ limit: 6, filePath }).hasChats(), false);
+  });
+
+  it('does not send a duplicate setup poll or wipe guided mode on ready after a transient startup read failure', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'transient-operator-ready-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const filePath = path.join(dir, 'operator-mode.json');
+    const owner = '85211111111@c.us';
+    fs.writeFileSync(filePath, JSON.stringify({
+      version: 2, byAccount: { [owner]: { mode: 'guided', setupPollId: 'saved-poll-1' } },
+    }));
+
+    let failCount = 1;
+    const origReadFileSync = fs.readFileSync;
+    t.after(() => {
+      fs.readFileSync = origReadFileSync;
+    });
+    fs.readFileSync = function patchedRead(target, ...rest) {
+      if (failCount > 0 && target === filePath) {
+        failCount -= 1;
+        const err = new Error('EBUSY: resource busy or locked');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return origReadFileSync.call(this, target, ...rest);
+    };
+
+    const pollsSent = [];
+    const transport = makeEmitterTransport('85211111111@c.us');
+    transport.sendText = async () => ({ id: 'txt-1' });
+    transport.sendPoll = async (_wid, poll) => {
+      pollsSent.push(poll);
+      return { id: 'dup-poll-999' };
+    };
+
+    const operator = createOperatorState({ env: {}, filePath });
+    attachHandlers(transport, { operator });
+    transport.emit('ready');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(pollsSent.length, 0);
+    assert.equal(operator.mode(), 'guided');
+    assert.equal(operator.setupPollId(), 'saved-poll-1');
+    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
+    assert.equal(onDisk.mode, 'guided');
+    assert.equal(onDisk.setupPollId, 'saved-poll-1');
   });
 });

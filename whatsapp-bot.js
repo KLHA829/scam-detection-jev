@@ -11,11 +11,12 @@ const {
   processIncomingMessage,
   recordOutgoingMessage,
 } = require('./lib/handle-incoming');
-const { resolveRealNumber, phoneLookupId } = require('./lib/lid');
+const { resolveRealNumber, phoneLookupId, verifiedChatAlias, isLidId } = require('./lib/lid');
 const { createLlmReviewConfig } = require('./lib/llm-review');
 const {
   contextLlmEnabled,
   contextLlmMessageLimit,
+  defaultRecentContextPath,
   createRecentContext,
 } = require('./lib/context-llm');
 const { blockAndRename, clearUnsavedContactLabel, labelUnsavedContact } = require('./lib/wa-actions');
@@ -23,23 +24,29 @@ const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
 const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
 const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { createInboundDecisions, EFFECTS } = require('./lib/inbound-decisions');
+const { deliverInboundRecovery } = require('./lib/inbound-recovery');
+const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
+const { createScreeningStatus } = require('./lib/screening-status');
 const { createReviewQueue } = require('./lib/review-queue');
-const { deliverGuidedReview, invalidatePendingGuidedReview } = require('./lib/deliver-review');
+const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId, routeVote } = require('./lib/self-chat');
+const { serializedId, messageIdOf } = require('./lib/self-chat');
 const { shouldIgnoreMessage } = require('./lib/filters');
+const { createImageShadow } = require('./lib/image-shadow');
 const {
-  VOIDED_POLL_TEXT,
   selfWid,
   sendActionNotice,
+  recoverGuidedActions,
   sendSetupPoll,
-  confirmOperatorMode,
-  confirmReviewChoice,
-  confirmUnblockChoice,
+  sendSetupReminderIfDue,
+  resendReviewPolls,
+  sendReviewRemindersIfDue,
   handleSelfMessage,
+  handleVoteUpdate,
   isSelfChatId,
 } = require('./lib/operator-handlers');
 const {
@@ -55,10 +62,12 @@ const {
 /**
  * @typedef {import('./lib/types').WhatsAppTransport & {
  *   name?: string,
+ *   inboundDecisionPath?: string|null,
  *   getSelfWid: () => string|null,
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
  *   sendPoll: (to: string, poll: any) => Promise<any>,
+ *   forwardMessage?: (messageId: string|null, targetChatId: string) => Promise<any>,
  *   getChat: (id: string) => Promise<any>,
  *   getChatContact: (chat: any) => Promise<any>,
  *   archiveChat: (chat: any) => Promise<any>,
@@ -70,6 +79,9 @@ const {
 /**
  * @typedef {import('./lib/operator-handlers').ReviewQueue & {
  *   voidByMessageId: (messageId: string|null, reason: string) => any[],
+ *   holdOpenReviews?: (accountId: string|null, before?: number) => number,
+ *   releaseHeldReviews?: (accountId: string) => number,
+ *   hasEditVoid?: (messageId: string|null) => boolean,
  * }} BotReviewQueue
  */
 
@@ -82,28 +94,34 @@ const {
  * @property {import('./lib/operator-handlers').ActionPacer} pacer
  * @property {any} [recentContext]
  * @property {ReturnType<typeof createOperatorState>} operator
+ * @property {ReturnType<typeof createScreeningStatus>} [screening]
  * @property {BotReviewQueue} reviewQueue
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
  * @property {any} [userRestoredChats]
+ * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
+ * @property {() => boolean} [isEdited]
+ * @property {() => Promise<unknown>} [waitTurn]
+ * @property {() => void} [releaseTurn]
  */
 
 /**
  * @typedef {Object} WhatsAppMessage
+ * @property {boolean} [hasImage]
  * @property {any} [id]
  * @property {boolean} [fromMe]
  * @property {string} [type]
  * @property {string} [from]
+ * @property {string} [chatId]
  * @property {string} [author]
  * @property {string} [body]
  * @property {string} [notifyName]
  * @property {boolean} [isForwarded]
  * @property {() => Promise<any>} getChat
  * @property {() => Promise<any>} getContact
- * @property {(wid: string) => Promise<any>} forward
  */
 
 /**
@@ -118,10 +136,10 @@ function incomingMessageId(msg) {
 
 /**
  * @param {WhatsAppMessage} msg
- * @param {{transport: BotTransport, recentContext?: any, editedFrom?: string|null}} deps
+ * @param {{transport: BotTransport, recentContext?: any, editedFrom?: string|null, isCurrent?: () => boolean}} deps
  * @returns {Promise<void>}
  */
-async function recordOwnMessage(msg, { transport, recentContext, editedFrom = null }) {
+async function recordOwnMessage(msg, { transport, recentContext, editedFrom = null, isCurrent }) {
   if (!recentContext) return;
   let chat;
   try {
@@ -137,6 +155,7 @@ async function recordOwnMessage(msg, { transport, recentContext, editedFrom = nu
       if (await isSelfChatId(transport, chatId)) return;
     } catch {}
   }
+  if (isCurrent && !isCurrent()) return;
   recordOutgoingMessage(
     {
       type: msg.type,
@@ -168,11 +187,12 @@ async function loadMessageContact(msg) {
 
 /**
  * @param {WhatsAppMessage} msg
- * @param {BotDeps & {transport: BotTransport}} options
+ * @param {BotDeps & {transport: BotTransport, heldFor?: (pollId: string) => string | undefined}} options
  * @returns {Promise<any>}
  */
 async function handleWaMessage(msg, {
   transport,
+  screening,
   pacer,
   recentContext,
   maskClient,
@@ -184,9 +204,14 @@ async function handleWaMessage(msg, {
   llmCooldownStore,
   botContactNames,
   userRestoredChats,
+  inbound,
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
+  isEdited = () => false,
+  heldFor,
+  waitTurn = async () => {},
+  releaseTurn = () => {},
 }) {
   const preIgnore = shouldIgnoreMessage({
     fromMe: Boolean(msg.fromMe),
@@ -217,9 +242,36 @@ async function handleWaMessage(msg, {
   const readSender = async (senderContact) =>
     senderContact ? loadSenderContact(transport, { senderId, contact: senderContact, botContactNames }) : null;
   const sender = await readSender(contact);
-  const listName = chatListName(sender || contact, msg);
-  const refreshSender = async () => readSender(await loadMessageContact(msg));
+  const checkAlias = userRestoredChats && isCurrent() && selfWid(transport);
+  const { alias, conflict } = checkAlias
+    ? await verifiedChatAlias(transport, chatId)
+    : { alias: null, conflict: false };
+  if (!isCurrent()) return null;
+  const matchesChat = (id) => !id || id === chatId || id === alias;
+  const uncertain = conflict || (checkAlias && isLidId(chatId) && !alias) ||
+    (alias && ![senderId, contactId, serializedId(sender?.id)].every(matchesChat));
+  if (alias && !uncertain) {
+    // Discover a counterpart that was missing at restore time or in a legacy file.
+    if (userRestoredChats.has?.(chatId)) userRestoredChats.record(alias);
+    else if (userRestoredChats.has?.(alias)) userRestoredChats.record(chatId);
+    inbound?.bindAlias(alias);
+    if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
+  }
+  const restored = () => Boolean(userRestoredChats &&
+    (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const listName = chatListName(uncertain ? contact : sender || contact, msg);
+  if (inbound) {
+    inbound.listName = listName;
+    if (chatId !== (msg.chatId || msg.from)) inbound.writable = false;
+  }
+  const refreshSender = async () => {
+    const live = await readSender(await loadMessageContact(msg));
+    return alias && !matchesChat(serializedId(live?.id)) ? null : live;
+  };
 
+  // Contact lookups finish in any order; the chat still sees messages in arrival order.
+  await waitTurn();
+  const finishCheck = screening?.beginCheck();
   const result = await processIncomingMessage(
     {
       fromMe: Boolean(msg.fromMe),
@@ -232,18 +284,26 @@ async function handleWaMessage(msg, {
       body: msg.body || '',
       isForwarded: msg.isForwarded === true,
       chatId,
-      savedContact: savedContactStatus(sender, botContactNames),
-      userRestored: Boolean(userRestoredChats && userRestoredChats.has(chatId)),
+      savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
+      userRestored: restored(),
       messageId: incomingMessageId(msg),
     },
     {
       env,
+      accountId: selfWid(transport),
       maskClient,
       llmReview,
       contextLlm,
       recentContext,
-      resolveNumber: () =>
-        resolveRealNumber(transport, phoneLookupId(chatId, contactId), contact),
+      resolveNumber: async () => {
+        if (uncertain && isLidId(chatId)) return { digits: null, unresolvedLid: true };
+        const phone = isLidId(chatId) && alias ? alias : phoneLookupId(chatId, contactId);
+        const resolved = await resolveRealNumber(transport, phone, contact);
+        if (inbound) inbound.digits = resolved.digits;
+        return resolved;
+      },
+      canAutoWrite: () => !inbound || inbound.canWrite(),
+      inboundKey: inbound?.key,
       archiveChat: async () => {
         if (!transport || typeof transport.archiveChat !== 'function') {
           throw new Error('transport archiveChat unavailable');
@@ -254,6 +314,11 @@ async function handleWaMessage(msg, {
       exclusive: (fn) => pacer.exclusive(fn),
       operatorMode: operator ? operator.mode() : 'auto',
       holdBlock: operator ? operator.awaitingChoice() : false,
+      liveState: () => ({
+        operatorMode: operator ? operator.mode() : 'auto',
+        holdBlock: operator ? operator.awaitingChoice() : false,
+        userRestored: restored(),
+      }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
       botContactNames,
@@ -272,7 +337,7 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
       hasContactLabel: (info) =>
         Boolean(
@@ -293,7 +358,7 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
       labelContact: (info) =>
         labelUnsavedContact({
@@ -304,12 +369,21 @@ async function handleWaMessage(msg, {
           refreshUnsavedContact: refreshSender,
           botContactNames,
           extraIds,
-          isCurrent,
+          isCurrent: () => isCurrent() && (info?.canWrite?.() ?? true),
         }),
     },
-  );
+  ).finally(releaseTurn);
+  if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
+  if (isCurrent()) finishCheck?.(result);
+  // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
+  if (inbound?.attempt?.attempting) return result;
+  if (inbound && !inbound.writable && !inbound.attempt && ['archive', 'block'].includes(result?.decision?.action)) {
+    result.deferred = true;
+  }
   if (result && !result.deferred && !result.stale && (isCurrent() || result.blocked || result.archived)) {
-    await sendActionNotice(transport, result, {
+    const notice = await sendActionNotice(transport, result, {
+      isCurrent,
+      env,
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
@@ -317,6 +391,8 @@ async function handleWaMessage(msg, {
       pacer,
       reviewQueue,
     });
+    if (inbound && notice?.pollId) inbound.undoQueued = true;
+    if (notice?.explanation) result.explanation = notice.explanation;
   }
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
@@ -326,25 +402,36 @@ async function handleWaMessage(msg, {
   }
   try {
     const delivered = await deliverGuidedReview({
+      isCurrent,
+      isEdited,
+      heldFor,
       result: { ...result, listName },
       maskClient,
       maskCache: recentContext ? recentContext.maskCache(chatId) : null,
       llmReview,
-      env: process.env,
+      env,
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
-      forward: () => msg.forward(wid),
-      sendText: (text) => transport.sendText(wid, text),
-      sendPoll: (name, options) =>
-        transport.sendPoll(wid, { name, options, allowMultipleAnswers: false }),
+      sendText: async (text) => {
+        const sent = await transport.sendText(wid, text);
+        if (text.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
+        return sent;
+      },
+      sendPoll: async (name, options) => {
+        const sent = await transport.sendPoll(wid, { name, options, allowMultipleAnswers: false });
+        inbound?.noteReview(messageIdOf(sent));
+        return sent;
+      },
     });
-    if (delivered && delivered.pollId && result.cooldownEligible && isCurrent()) {
-      recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
+    if ((delivered?.warningOnly || delivered?.pollId) && isCurrent()) {
+      if (inbound) inbound.receiptSent = true;
+      if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
-    if (delivered && delivered.forwardError) {
-      log.warn('guided forward or poll failed', {
+    if (delivered?.explanation) result.explanation = delivered.explanation;
+    if (delivered && delivered.deliveryError) {
+      log.warn('guided card or poll failed', {
         chatId,
-        error: delivered.forwardError,
+        error: delivered.deliveryError,
       });
     }
   } catch (err) {
@@ -353,33 +440,251 @@ async function handleWaMessage(msg, {
   return result;
 }
 
+const SETUP_REMINDER_CHECK_MS = 60 * 60 * 1000;
+/** Messages that arrive after a QR scan but before `ready` are held up to this count. */
+const PRE_READY_HOLD_MAX = 200;
+
 /**
  * @param {BotTransport} transport
  * @param {BotDeps} deps
  * @returns {void}
  */
 function attachHandlers(transport, deps) {
+  const screening = createScreeningStatus(transport, deps);
+  deps = { ...deps, screening };
+  const observeImage = createImageShadow(deps.env || process.env);
+  const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
+  const recovering = new Set();
+  // Edits replace inFlight by source while the older revision can still be finishing a write.
+  const activeRevisions = new Map();
+  const observations = new Map();
   const inFlight = new Map();
-  let setupInFlight = false;
+  let generation = 0;
+  const initialOwner = selfWid(transport);
+  let loggedOut = !initialOwner;
+
+  /** @type {Array<{ owner: string|null, replay: () => Promise<unknown>, done: () => void }>} */
+  const heldBeforeReady = [];
+  /** @type {string|null|undefined} */
+  let missedBeforeReady;
+
+  /**
+   * Holds an event until `ready` names the account this new session belongs to.
+   * Settles only once handled, so the bridge replays it after a restart before then.
+   * @param {() => Promise<unknown>} replay
+   */
+  function holdUntilReady(replay) {
+    if (heldBeforeReady.length >= PRE_READY_HOLD_MAX) {
+      if (missedBeforeReady === undefined) log.warn('messages exceeded the pre-ready hold; coverage uncertain');
+      missedBeforeReady = selfWid(transport);
+      return Promise.resolve({ skipped: 'replay_gap' });
+    }
+    return new Promise((done) => {
+      heldBeforeReady.push({ owner: selfWid(transport), replay, done: () => done({ skipped: 'not_ready' }) });
+    });
+  }
+
+  // Work started in one linked session must not reach the next one, even for the same number.
+  /** @param {{ operatorWork?: boolean, inbound?: import('./lib/inbound-decisions').InboundDecision }} [options] */
+  function session({ operatorWork = false, inbound } = {}) {
+    const owner = selfWid(transport);
+    const sessionId = transport.getSessionId?.();
+    const started = generation;
+    const current = () => Boolean(owner) && !loggedOut && generation === started &&
+      owner === activeAccountId && selfWid(transport) === owner && transport.getSessionId?.() === sessionId;
+    const check = () => {
+      if (!current()) throw new Error('WhatsApp account changed');
+    };
+    /** Review polls that reached the account after this session ended. */
+    const latePolls = new Set();
+    const client = new Proxy(transport, {
+      get(target, key) {
+        const value = target[key];
+        if (typeof value !== 'function') return value;
+        if (key === 'getSelfWid') return () => current() ? owner : null;
+        return (...args) => {
+          check();
+          if (inbound && typeof key === 'string' && EFFECTS.has(key)) {
+            return inbound.write(key, () => value.apply(target, args));
+          }
+          const result = value.apply(target, args);
+          if (inbound?.attempt && key === 'sendText') {
+            return Promise.resolve(result).then((sent) => {
+              inbound.receiptSent = true;
+              decisions.notified(inbound.attempt);
+              return sent;
+            });
+          }
+          if (key !== 'sendPoll') return result;
+          return Promise.resolve(result).then((sent) => {
+            if (!current()) {
+              if (operatorWork) check();
+              const pollId = messageIdOf(sent);
+              if (!pollId) check();
+              latePolls.add(pollId);
+            }
+            return sent;
+          });
+        };
+      },
+    });
+    // A name write may finish after the backing store has changed accounts.
+    const names = deps.botContactNames;
+    return {
+      ...deps,
+      botContactNames: names && {
+        wrote: (contact) => current() && names.wrote(contact),
+        wroteForNumber: (...args) => current() && names.wroteForNumber(...args),
+        record: (...args) => current() && names.record(...args),
+        forget: (...args) => current() && names.forget(...args),
+      },
+      inbound,
+      transport: client,
+      isCurrent: current,
+      /** @param {string} pollId */
+      heldFor: (pollId) => {
+        // A poll this session sent counts as late once the session ends before it is recorded.
+        if (pollId && !current()) latePolls.add(pollId);
+        return latePolls.has(pollId) ? owner || '' : undefined;
+      },
+      sentLate: () => latePolls.size > 0,
+    };
+  }
+
+  /** @param {string} [onlyKey] */
+  async function recoverInterrupted(onlyKey) {
+    const owner = selfWid(transport);
+    if (!owner || loggedOut) return;
+    const event = session({ operatorWork: true });
+    for (const row of decisions.interrupted(owner)) {
+      if (onlyKey && row.key !== onlyKey && row.aliasKey !== onlyKey) continue;
+      if (!event.isCurrent() || !decisions.isPending(row) || recovering.has(row.key) || activeRevisions.get(row.key)?.()) continue;
+      recovering.add(row.key);
+      try {
+        if (await deliverInboundRecovery(row, event, () => decisions.notified(row))) decisions.complete(row.key);
+      } catch (err) {
+        log.error('interrupted inbound decision needs recovery', { error: err.message });
+      } finally {
+        recovering.delete(row.key);
+      }
+    }
+  }
+  /** @type {Map<string, Promise<unknown>>} */
+  const arrivals = new Map();
+  /** @type {number|null} */
+  let setupInFlight = null;
   /**
    * @param {WhatsAppMessage} msg
    * @param {{bypassLlmCooldown?: boolean, editedFrom?: string|null}} [options]
    * @returns {Promise<any>}
    */
   async function handleCurrent(msg, options) {
+    if (loggedOut) return holdUntilReady(() => handleCurrent(msg, options));
     const id = incomingMessageId(msg);
-    const revision = {};
-    if (id) inFlight.set(id, revision);
-    const isCurrent = () => !id || inFlight.get(id) === revision;
+    const accountId = selfWid(transport);
+    const key = msg.chatId || msg.from || '';
+    const inbound = decisions.start({
+      accountId, chatId: key, messageId: id,
+      editedBody: options ? msg.body || '' : null,
+      reviewQueue: deps.reviewQueue,
+      onAlias(peerSource, peerKey) {
+        if (!options || !peerSource) return;
+        const peer = inFlight.get(peerSource);
+        if (peer && peer !== revision && peer.key !== peerKey) {
+          peer.edited = true;
+          if (peer.current() && !peer.inbound.attempt) decisions.complete(peer.key);
+        }
+      },
+    });
+    const source = id && inbound.source;
+    // An optional explanation can still be running after the review is complete.
+    const previous = source && inFlight.get(source);
+    const prior = previous?.pending ? previous : null;
+    if (prior?.current() && prior.key === inbound.key) return prior.pending;
+    if (inbound.replay) return recoverInterrupted(inbound.key);
+    if (options) {
+      // Retire a stale poll before any asynchronous lookup. If this exact edit
+      // was already handled for the open card, keep that card while verifying
+      // the alternate ID. Only the verified mapping can deduplicate the event.
+      if (!inbound.reviewedEdit()) options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
+    }
+    const event = session({ inbound });
+    const revision = {
+      inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      edited: false,
+      pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
+    };
+    if (source) {
+      inFlight.set(source, revision);
+      activeRevisions.set(inbound.key, event.isCurrent);
+    }
+    const isEdited = () => revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
+    const isCurrent = () => event.isCurrent() && !isEdited();
+    const chatKey = JSON.stringify([accountId, key]);
+    const before = arrivals.get(chatKey) || Promise.resolve();
+    /** @type {() => void} */
+    let releaseTurn = () => {};
+    const mine = new Promise((resolve) => { releaseTurn = () => resolve(undefined); });
+    const queued = before.then(() => mine);
+    arrivals.set(chatKey, queued);
+    let explanation;
     try {
-      return await handleWaMessage(msg, { transport, ...deps, ...options, isCurrent });
+      revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      const result = await revision.pending;
+      explanation = result?.explanation;
+      inbound.finish(result, isCurrent());
+      if (!inbound.writable && accountId && event.isCurrent() && result && !result.ignored) {
+        const status = session();
+        await deps.pacer.exclusive(() => status.transport.sendText(accountId,
+          '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
+      }
+      if (isCurrent()) await screening.flush();
+      if (observeImage && revision.hasImage && id && key &&
+          result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
+        const hashImage = event.transport.hashImage;
+        observations.set(id, revision);
+        void observeImage(
+          () => hashImage(id, key, 'shadow'),
+          () => event.isCurrent() && observations.get(id) === revision,
+          () => deps.llmCooldownStore?.get(key),
+        ).finally(() => {
+          if (observations.get(id) === revision) observations.delete(id);
+        });
+      }
+      return result;
     } finally {
-      if (id && isCurrent()) inFlight.delete(id);
+      releaseTurn();
+      if (arrivals.get(chatKey) === queued) arrivals.delete(chatKey);
+      // A card held for a relink that already happened is released (or closed) now.
+      if (event.sentLate() && connected && releaseReviewCards()) runOperatorSetup();
+      // Keep edit checks live for the optional note. It is no longer a
+      // pending inbound review, so it cannot bypass the edit cooldown.
+      revision.pending = null;
+      const releaseRevision = () => {
+        if (source && inFlight.get(source) === revision) inFlight.delete(source);
+      };
+      if (explanation) void explanation.then(releaseRevision, releaseRevision);
+      else releaseRevision();
+      if (activeRevisions.get(inbound.key) === event.isCurrent) activeRevisions.delete(inbound.key);
+      if (inbound.attempt && event.isCurrent()) await recoverInterrupted(inbound.key);
     }
   }
 
+  const accountScopedStores = [
+    deps.operator,
+    deps.recentContext,
+    deps.reviewQueue,
+    deps.llmCooldownStore,
+    deps.botContactNames,
+    deps.userRestoredChats,
+  ];
+
   /** @type {string|null} */
-  let activeAccountId = null;
+  let activeAccountId = deps.recentContext?.accountId?.() || initialOwner;
+  if (activeAccountId) {
+    setAccountOnStores(accountScopedStores, activeAccountId);
+  }
+  if (!initialOwner) deps.operator?.setAccount?.(null);
 
   function clearPendingSetupPoll() {
     try {
@@ -391,12 +696,109 @@ function attachHandlers(transport, deps) {
     }
   }
 
-  transport.on('qr', (qr) => {
+  /** @type {{accountId: string|null, at: number}|null} a hold on the review cards that is not saved yet */
+  let pendingReviewHold = null;
+
+  /** @param {string} step @param {unknown} err */
+  function warnReviewCards(step, err) {
+    log.warn(`failed to ${step} review cards on re-pair`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  function settleReviewHold() {
+    if (!pendingReviewHold) return true;
+    try {
+      deps.reviewQueue?.holdOpenReviews?.(pendingReviewHold.accountId, pendingReviewHold.at);
+      pendingReviewHold = null;
+    } catch (err) {
+      warnReviewCards('hold', err);
+    }
+    return !pendingReviewHold;
+  }
+
+  /** Logout or account switch: set the open review cards aside until `ready` names the account. */
+  function holdReviewCards(accountId) {
+    if (!pendingReviewHold) pendingReviewHold = { accountId, at: Date.now() };
+    settleReviewHold();
+  }
+
+  /** @returns {boolean} false while cards of another account may still be open */
+  function releaseReviewCards() {
+    const accountId = typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    if (!settleReviewHold() || !accountId) return false;
+    try {
+      deps.reviewQueue?.releaseHeldReviews?.(accountId);
+      return true;
+    } catch (err) {
+      warnReviewCards('release', err);
+      return false;
+    }
+  }
+
+  function clearSessionContextOnLogout() {
+    screening.disconnect(true);
+    generation++;
+    loggedOut = true;
+    missedBeforeReady = undefined;
+    for (const held of heldBeforeReady.splice(0)) held.done();
+    holdReviewCards(activeAccountId);
     if (activeAccountId !== null) {
       activeAccountId = null;
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
+    } else if (deps.recentContext?.hasChats?.()) {
+      deps.recentContext.clear();
     }
+    setAccountOnStores(accountScopedStores, null);
+  }
+
+  let connected = false;
+  let activeSessionId = transport.getSessionId?.();
+
+  /** @param {{ reviewCardsReleased?: boolean }} [options] */
+  function runOperatorSetup({ reviewCardsReleased } = {}) {
+    if (!deps.operator) return;
+    const { transport: client, isCurrent } = session({ operatorWork: true });
+    if (!isCurrent()) return;
+    // An interrupted block needs recovery even when a setup poll is still pending.
+    if (deps.reviewQueue && deps.pacer) {
+      void recoverGuidedActions(client, deps.reviewQueue, deps.pacer, deps.env)
+        .catch((err) => log.error('guided recovery failed', { error: err.message }));
+    }
+    if (setupInFlight === generation) return;
+    const started = generation;
+    setupInFlight = started;
+    (async () => {
+      if (deps.operator.needsSetup()) await sendSetupPoll(client, deps.operator, { screening });
+      else await sendSetupReminderIfDue(client, deps.operator);
+      if (!isCurrent()) return;
+      const released = reviewCardsReleased !== undefined ? reviewCardsReleased : releaseReviewCards();
+      if (deps.reviewQueue && deps.pacer && released) {
+        await resendReviewPolls(client, deps.reviewQueue, deps.pacer);
+        if (isCurrent()) await sendReviewRemindersIfDue(client, deps.reviewQueue, deps.pacer);
+      }
+    })()
+      .catch((err) => {
+        log.error('operator setup failed', { error: err.message });
+      })
+      .finally(() => {
+        if (setupInFlight === started) setupInFlight = null;
+      });
+  }
+
+  // A long-running bot gets no second `ready`, so unanswered first-run and review polls are re-checked hourly.
+  const setupReminderTimer = setInterval(() => {
+    if (connected) {
+      runOperatorSetup();
+      void recoverInterrupted();
+    }
+  }, SETUP_REMINDER_CHECK_MS);
+  if (typeof setupReminderTimer.unref === 'function') setupReminderTimer.unref();
+
+  transport.on('qr', (qr) => {
+    connected = false;
+    clearSessionContextOnLogout();
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
   });
@@ -406,29 +808,62 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('auth_failure', (m) => {
+    screening.disconnect();
     log.error('auth failure', m);
   });
+
+  transport.on('replay_gap', screening.replayGap);
 
   transport.on('ready', () => {
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
-    if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
-      deps.recentContext?.clear?.();
-      clearPendingSetupPoll();
+    const relinked = loggedOut && generation > 0;
+    const sessionId = transport.getSessionId?.();
+    if (activeSessionId !== sessionId) generation++;
+    activeSessionId = sessionId;
+    if (!currentAccountId) {
+      connected = false;
+      loggedOut = true;
+      if (activeAccountId) clearSessionContextOnLogout();
+      else screening.disconnect();
+      return;
     }
-    if (currentAccountId) activeAccountId = currentAccountId;
+    loggedOut = false;
+    const switchedAccount = Boolean(activeAccountId && currentAccountId !== activeAccountId);
+    if (switchedAccount) {
+      generation++;
+      deps.recentContext?.clear?.();
+      holdReviewCards(activeAccountId);
+    }
+    activeAccountId = currentAccountId;
+    setAccountOnStores(accountScopedStores, currentAccountId);
+    // A cold QR screen has no owner to clear until now, and a direct account
+    // switch must clear the incoming owner's expired poll rather than the old one.
+    if (relinked || switchedAccount) clearPendingSetupPoll();
+    const reviewCardsReleased = releaseReviewCards();
     log.ok('WhatsApp client ready');
-    if (setupInFlight || !deps.operator) return;
-    setupInFlight = true;
-    (async () => {
-      if (deps.operator.needsSetup()) await sendSetupPoll(transport, deps.operator);
-    })()
-      .catch((err) => {
-        log.error('operator setup failed', { error: err.message });
-      })
-      .finally(() => {
-        setupInFlight = false;
-      });
+    connected = Boolean(currentAccountId);
+    screening.ready(currentAccountId);
+    runOperatorSetup({ reviewCardsReleased });
+    void recoverInterrupted();
+    const held = heldBeforeReady.splice(0);
+    // A direct callback outside the journaled adapter carries no store ID.
+    // Only a matching known account can safely claim it.
+    if (missedBeforeReady === currentAccountId || missedBeforeReady === null || held.some(({ owner }) => !owner)) {
+      screening.replayGap({});
+    }
+    missedBeforeReady = undefined;
+    for (const { owner, replay, done } of held) {
+      if (owner !== currentAccountId) {
+        done();
+        continue;
+      }
+      replay()
+        .catch((err) => {
+          log.error('held message handler failed', { error: err.message });
+        })
+        .finally(done);
+    }
   });
 
   transport.on('message', async (msg) => {
@@ -439,31 +874,53 @@ function attachHandlers(transport, deps) {
     }
   });
 
-  transport.on('message_edit', async (msg, newBody, prevBody) => {
-    try {
-      if (typeof newBody === 'string') {
-        if (newBody === prevBody) return;
-        if (msg) msg.body = newBody;
-      }
-      if (msg && msg.fromMe) {
-        await recordOwnMessage(msg, {
-          ...deps,
-          transport,
-          editedFrom: typeof prevBody === 'string' ? prevBody : null,
-        });
-        return;
-      }
-      const id = incomingMessageId(msg);
-      const invalidated = deps.reviewQueue
-        ? invalidatePendingGuidedReview(deps.reviewQueue, id)
-        : 0;
-      const voided = deps.reviewQueue
-        ? deps.reviewQueue.voidByMessageId(id, 'edited')
-        : [];
-      await handleCurrent(msg, {
-        bypassLlmCooldown: voided.length + invalidated > 0 || inFlight.has(id),
+  /**
+   * @param {WhatsAppMessage} msg
+   * @param {unknown} newBody
+   * @param {unknown} prevBody
+   * @returns {Promise<unknown>}
+   */
+  async function handleEdit(msg, newBody, prevBody) {
+    observations.delete(incomingMessageId(msg));
+    if (typeof newBody === 'string') {
+      if (newBody === prevBody) return;
+      if (msg) msg.body = newBody;
+    }
+    // Nothing is recorded or voided until `ready` names the account the edit belongs to.
+    if (loggedOut) return holdUntilReady(() => handleEdit(msg, newBody, prevBody));
+    if (msg && msg.fromMe) {
+      await recordOwnMessage(msg, {
+        ...session({ operatorWork: true }),
         editedFrom: typeof prevBody === 'string' ? prevBody : null,
       });
+      return;
+    }
+    return handleCurrent(msg, { editedFrom: typeof prevBody === 'string' ? prevBody : null });
+  }
+
+  function voidEditedReview(id, inProgress) {
+    const invalidated = deps.reviewQueue
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      : 0;
+    let hadVoid = false;
+    if (deps.reviewQueue) {
+      try {
+        hadVoid = deps.reviewQueue.voidByMessageId(id, 'edited').length > 0;
+      } catch (err) {
+        hadVoid = true;
+        log.warn('review queue void save failed; continuing edit scan', {
+          messageId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    // An edit of a message whose card was voided by an edit is reviewed again even after recovery.
+    return hadVoid || invalidated > 0 || inProgress || Boolean(deps.reviewQueue?.hasEditVoid?.(id));
+  }
+
+  transport.on('message_edit', async (msg, newBody, prevBody) => {
+    try {
+      return await handleEdit(msg, newBody, prevBody);
     } catch (err) {
       log.error('message edit handler failed', { error: err.message });
     }
@@ -472,62 +929,57 @@ function attachHandlers(transport, deps) {
   transport.on('message_create', async (msg) => {
     try {
       if (!msg.fromMe) return;
-      await recordOwnMessage(msg, { ...deps, transport });
-      if (deps.operator) await handleSelfMessage(msg, { transport, ...deps });
+      const event = session({ operatorWork: true });
+      if (!event.isCurrent()) return;
+      await recordOwnMessage(msg, event);
+      if (deps.operator && event.isCurrent()) await handleSelfMessage(msg, event);
     } catch (err) {
       log.error('self chat handler failed', { error: err.message });
     }
   });
 
-  transport.on('chat_archived', (chat, archived, wasArchived) => {
+  transport.on('chat_archived', async (chat, archived, wasArchived) => {
     // The bot only ever archives, so a chat leaving the archive is the user overruling it.
+    if (loggedOut || selfWid(transport) !== activeAccountId) return;
     if (archived !== false || wasArchived !== true || !chat || chat.isGroup) return;
     const chatId = serializedId(chat.id);
-    if (!chatId || !deps.userRestoredChats) return;
-    deps.userRestoredChats.record(chatId);
+    if (!chatId) return;
+    const record = (id) => {
+      for (const revision of inFlight.values()) {
+        const { inbound } = revision;
+        if (!revision.current() || (inbound.chatId !== id && inbound.aliasId !== id)) continue;
+        if (inbound.attempt) inbound.restored = true;
+        // A restore can race the next write while a fresh alias lookup is pending.
+        if (inbound.aliasId) deps.userRestoredChats?.record(inbound.chatId === id ? inbound.aliasId : inbound.chatId);
+      }
+      deps.userRestoredChats?.record(id);
+    };
+    record(chatId);
+    if (!deps.userRestoredChats) return;
+    const event = session();
+    const { alias } = await verifiedChatAlias(event.transport, chatId);
+    if (alias && event.isCurrent()) record(alias);
     log.info('chat restored by user; model verdicts only alert from now on', { chatId });
   });
 
   transport.on('vote_update', async (vote) => {
     try {
       if (!deps.operator || !deps.reviewQueue) return;
-      const route = routeVote(vote, {
-        operator: deps.operator,
-        queue: deps.reviewQueue,
-      });
-      if (route.kind === 'setup') {
-        await confirmOperatorMode(transport, deps.operator, route.mode);
-      } else if (route.kind === 'already') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, '已經處理咗。');
-      } else if (route.kind === 'voided') {
-        const wid = selfWid(transport);
-        if (wid) await transport.sendText(wid, VOIDED_POLL_TEXT);
-      } else if (route.kind === 'review') {
-        await confirmReviewChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      } else if (route.kind === 'unblock') {
-        await confirmUnblockChoice(
-          transport,
-          deps.reviewQueue,
-          deps.pacer,
-          route.choice,
-          route.pollId,
-          { botContactNames: deps.botContactNames },
-        );
-      }
+      const event = session({ operatorWork: true });
+      if (event.isCurrent()) await handleVoteUpdate(vote, event);
     } catch (err) {
       log.error('vote handler failed', { error: err.message });
     }
   });
 
-  transport.on('disconnected', (reason) => {
+  transport.on('disconnected', (reason, lastActivityAt) => {
+    if (isLogoutDisconnectReason(reason)) {
+      clearSessionContextOnLogout();
+    } else {
+      generation++;
+      screening.disconnect(false, lastActivityAt);
+    }
+    connected = false;
     log.warn('disconnected', { reason });
   });
 }
@@ -544,6 +996,7 @@ async function main() {
   const recentContext = createRecentContext({
     limit: contextMessages,
     receiptLimit: receiptContextTurnsFromEnv(),
+    filePath: defaultRecentContextPath(process.env),
   });
   const operator = createOperatorState();
   const reviewQueue = createReviewQueue();
