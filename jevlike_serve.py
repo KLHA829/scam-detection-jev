@@ -24,10 +24,12 @@ import ipaddress
 import json
 import math
 import os
+import pickle
 import subprocess
 import sys
 import threading
 import traceback
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -336,6 +338,7 @@ def resolve_mask_checkpoint() -> Path:
         path = Path(spec).expanduser()
         if not path.is_file():
             raise FileNotFoundError(
+                f"搵唔到遮罩模型檔案：{path}。請先執行 scripts/download_pii_mask_ckpt.sh，或檢查 JEVLIKE_MASK_CKPT 設定。\n"
                 f"JEVLIKE_MASK_CKPT not found: {path}. "
                 "Run scripts/download_pii_mask_ckpt.sh (see models/README.md)."
             )
@@ -343,6 +346,7 @@ def resolve_mask_checkpoint() -> Path:
     if DEFAULT_MASK_CKPT.is_file():
         return DEFAULT_MASK_CKPT
     raise FileNotFoundError(
+        f"搵唔到預設遮罩模型檔案：{DEFAULT_MASK_CKPT}。請先執行 scripts/download_pii_mask_ckpt.sh，或設定 JEVLIKE_MASK_CKPT。\n"
         f"PII mask checkpoint not found: {DEFAULT_MASK_CKPT}. "
         "Run scripts/download_pii_mask_ckpt.sh or set JEVLIKE_MASK_CKPT (see models/README.md)."
     )
@@ -1154,7 +1158,38 @@ def main() -> None:
             file=sys.stderr,
             flush=True,
         )
-    load_runtime()
+    try:
+        load_runtime()
+    except FileNotFoundError as exc:
+        print(
+            "[ERROR] 搵唔到本機遮罩模型，所以助手唔會啟動，亦唔會將訊息原文送出去。\n"
+            f"        請執行 scripts/download_pii_mask_ckpt.sh（或檢查 JEVLIKE_MASK_CKPT）：{exc}\n"
+            "        Local PII mask model is missing; refusing to start so raw text is never sent upstream. "
+            "Run scripts/download_pii_mask_ckpt.sh or verify JEVLIKE_MASK_CKPT (see models/README.md).",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    except (
+        ValueError,
+        RuntimeError,
+        ImportError,
+        pickle.UnpicklingError,
+        EOFError,
+        zipfile.BadZipFile,
+    ) as exc:
+        print(
+            "[ERROR] 本機遮罩模型或 Python 環境唔相容（或模型檔已損壞），所以助手唔會啟動，亦唔會將訊息原文送出去。\n"
+            f"        請重新下載模型（macOS/Linux/Git Bash: JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh；"
+            f"Windows PowerShell: $env:JEVLIKE_CKPT_FORCE=\"1\"; bash scripts/download_pii_mask_ckpt.sh）並檢查依賴版本：{exc}\n"
+            "        Local PII mask model is corrupt/incompatible or Python runtime is incompatible; refusing to start. "
+            "Re-download the checkpoint with JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh "
+            "(Windows PowerShell: $env:JEVLIKE_CKPT_FORCE=\"1\"; bash scripts/download_pii_mask_ckpt.sh) and check "
+            "torch/transformers or onnxruntime versions (see models/README.md).",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(
         f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",
