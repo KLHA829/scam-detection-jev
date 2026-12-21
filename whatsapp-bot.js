@@ -7,6 +7,7 @@ const qrcode = require('qrcode-terminal');
 const log = require('./lib/log');
 const { createWhatsAppTransport } = require('./lib/wa-transport');
 const { createMaskClient } = require('./lib/jevlike-client');
+const { createCantoTtsClient } = require('./lib/canto-tts-client');
 const {
   processIncomingMessage,
   recordOutgoingMessage,
@@ -61,7 +62,7 @@ const {
  *   getSelfWid: () => string|null,
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
- *   sendVoiceNote?: (to: string, wav: Buffer) => Promise<any>,
+ *   sendVoiceNote?: (to: string, wav: Buffer, signal?: AbortSignal) => Promise<any>,
  *   sendPoll: (to: string, poll: any) => Promise<any>,
  *   forwardMessage?: (messageId: string|null, targetChatId: string) => Promise<any>,
  *   getChat: (id: string) => Promise<any>,
@@ -84,6 +85,9 @@ const {
 /**
  * @typedef {Object} BotDeps
  * @property {import('./lib/types').MaskClient} [maskClient]
+ * @property {ReturnType<typeof createCantoTtsClient>} [ttsClient]
+ * @property {AbortSignal} [voiceSessionSignal]
+ * @property {() => boolean} [isVoiceSessionCurrent]
  * @property {Record<string, any>} [llmReview]
  * @property {Record<string, any>} [contextLlm]
  * @property {NodeJS.ProcessEnv} [env]
@@ -188,6 +192,8 @@ async function handleWaMessage(msg, {
   pacer,
   recentContext,
   maskClient,
+  ttsClient,
+  voiceSessionSignal,
   llmReview,
   contextLlm,
   env,
@@ -199,6 +205,7 @@ async function handleWaMessage(msg, {
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
+  isVoiceSessionCurrent = isCurrent,
   isEdited = () => false,
   heldFor,
   waitTurn = async () => {},
@@ -349,6 +356,7 @@ async function handleWaMessage(msg, {
     return result;
   }
   try {
+    const sendVoiceNote = transport.sendVoiceNote?.bind(transport);
     const delivered = await deliverGuidedReview({
       isCurrent,
       isEdited,
@@ -369,6 +377,15 @@ async function handleWaMessage(msg, {
         return msg.forward(wid);
       },
       sendText: (text) => transport.sendText(wid, text),
+      voice: ttsClient && sendVoiceNote ? {
+        ttsClient,
+        send: (wav, signal) => pacer.exclusive(async () => {
+          if (signal.aborted || !isVoiceSessionCurrent()) return;
+          return sendVoiceNote(wid, wav, signal);
+        }),
+        isSessionCurrent: isVoiceSessionCurrent,
+        sessionSignal: voiceSessionSignal,
+      } : undefined,
       sendPoll: (name, options) =>
         transport.sendPoll(wid, { name, options, allowMultipleAnswers: false }),
     });
@@ -401,7 +418,14 @@ function attachHandlers(transport, deps) {
   const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
+  let voiceSession = new AbortController();
   let loggedOut = false;
+
+  function advanceSession() {
+    generation++;
+    voiceSession.abort();
+    voiceSession = new AbortController();
+  }
 
   /** @type {Array<{ replay: () => Promise<unknown>, done: () => void }>} */
   const heldBeforeReady = [];
@@ -454,6 +478,8 @@ function attachHandlers(transport, deps) {
       ...deps,
       transport: client,
       isCurrent: current,
+      isVoiceSessionCurrent: current,
+      voiceSessionSignal: voiceSession.signal,
       /** @param {string} pollId */
       heldFor: (pollId) => {
         // A poll this session sent counts as late once the session ends before it is recorded.
@@ -590,7 +616,7 @@ function attachHandlers(transport, deps) {
   }
 
   function clearSessionContextOnLogout() {
-    generation++;
+    advanceSession();
     loggedOut = true;
     for (const held of heldBeforeReady.splice(0)) held.done();
     holdReviewCards(activeAccountId);
@@ -653,7 +679,7 @@ function attachHandlers(transport, deps) {
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
-      generation++;
+      advanceSession();
       deps.recentContext?.clear?.();
       clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
@@ -786,6 +812,13 @@ function attachHandlers(transport, deps) {
  */
 async function main() {
   const maskClient = createMaskClient();
+  /** @type {ReturnType<typeof createCantoTtsClient>} */
+  let ttsClient = null;
+  try {
+    ttsClient = createCantoTtsClient();
+  } catch {
+    log.warn('guided voice notes disabled: invalid TTS configuration');
+  }
   const llmReview = createLlmReviewConfig();
   const contextOn = contextLlmEnabled();
   const pacer = createActionPacer();
@@ -841,6 +874,7 @@ async function main() {
 
   attachHandlers(transport, {
     maskClient,
+    ttsClient,
     llmReview,
     pacer,
     recentContext,
