@@ -367,6 +367,9 @@ func (b *WhatsmeowBridge) sendAppStatePatchWithKeyLoop(
 			}
 		}
 
+		if err := b.ensureLoggedIn(ctx); err != nil {
+			return appStateCommittedMutation{}, err
+		}
 		resp, err := internals.SendIQ(ctx, whatsmeow.DangerousInfoQuery{
 			Namespace: "w:sync:app:state",
 			Type:      "set",

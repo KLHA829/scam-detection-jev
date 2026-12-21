@@ -78,7 +78,7 @@ function startMockLlmServer() {
     let content;
     if (/Cantonese|廣東話/i.test(sys)) {
       content = JSON.stringify({
-        guide: '【Stub AI 提示】模擬檢視到可疑誘導／轉帳風險，請先查證對方身分。',
+        guide: 'verification_code',
       });
     } else if (/"label"\s*:/.test(sys)) {
       if ((curatedMalicious && !isWarning) || (/驗證碼|login|<URL_\d+>/i.test(usr) && !/payme\.hsbc/i.test(usr))) {
