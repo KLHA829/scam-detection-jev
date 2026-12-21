@@ -155,3 +155,15 @@ func TestVoiceNoteFFmpegCreatesMonoOpusAndRejectsOverlongAudio(t *testing.T) {
 		t.Fatalf("overlong audio: %v", err)
 	}
 }
+
+func TestIsFFmpegConfigError(t *testing.T) {
+	if !isFFmpegConfigError("Unknown encoder 'libopus'") {
+		t.Fatal("expected unknown encoder to be treated as config error")
+	}
+	if !isFFmpegConfigError("Unrecognized option 'protocol_whitelist'.") {
+		t.Fatal("expected unrecognized option to be treated as config error")
+	}
+	if isFFmpegConfigError("pipe:0: Invalid data found when processing input") {
+		t.Fatal("expected invalid input data to stay an audio error")
+	}
+}
