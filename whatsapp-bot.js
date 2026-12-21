@@ -605,7 +605,6 @@ function attachHandlers(transport, deps) {
       // was already handled for the open card, keep that card while verifying
       // the alternate ID. Only the verified mapping can deduplicate the event.
       if (!inbound.reviewedEdit()) options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
-      if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
     const event = session({ inbound });
     const revision = {
@@ -795,19 +794,23 @@ function attachHandlers(transport, deps) {
   transport.on('ready', () => {
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    const relinked = loggedOut && generation > 0;
     const sessionId = transport.getSessionId?.();
     if (activeSessionId !== sessionId) generation++;
     activeSessionId = sessionId;
     loggedOut = !currentAccountId;
-    if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+    const switchedAccount = Boolean(currentAccountId && activeAccountId && currentAccountId !== activeAccountId);
+    if (switchedAccount) {
       generation++;
       deps.recentContext?.clear?.();
-      clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
       setAccountOnStores(accountScopedStores, currentAccountId);
+      // A cold QR screen has no owner to clear until now, and a direct account
+      // switch must clear the incoming owner's expired poll rather than the old one.
+      if (relinked || switchedAccount) clearPendingSetupPoll();
     } else {
       clearSessionContextOnLogout();
     }
