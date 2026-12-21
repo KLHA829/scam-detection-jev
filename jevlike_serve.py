@@ -8,8 +8,8 @@ The encoder is NOT shipped in git.
 POST /v1/mask   {"messages":["..."]} -> {messages:[{spans:[{start,end,label}]}]}
 GET  /health
 
-Spans come only from the PII AttentionHead. Without that checkpoint startup
-refuses so unmasked text is never sent upstream. find_mask_spans remains the
+Spans from the required PII AttentionHead are extended for explicit personal
+fields after successful inference. find_mask_spans remains the
 training label helper; it is not applied to this response. The caller replaces
 the spans; this response never echoes the source text.
 """
@@ -36,6 +36,7 @@ from pathlib import Path
 from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     _NAME_TOKEN,
     _drop_order_reference_spans,
+    _finalize_mask_spans,
     _sanitize_surrogates,
     _to_utf16_spans,
     _url_spans,
@@ -837,7 +838,7 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
             window_probs,
             _MASK_THRESHOLD,
         )
-        results.append(_to_utf16_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
+        results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
     return results
 
 
@@ -994,7 +995,7 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
             window_probs,
             _MASK_THRESHOLD,
         )
-        results.append(_to_utf16_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
+        results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
     return results
 
 
