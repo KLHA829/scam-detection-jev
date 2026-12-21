@@ -418,8 +418,7 @@ async function handleWaMessage(msg, {
         return sent;
       },
     });
-    if (inbound && delivered?.warningOnly && isCurrent()) inbound.receiptSent = true;
-    if (delivered && delivered.pollId && isCurrent()) {
+    if ((delivered?.warningOnly || delivered?.pollId) && isCurrent()) {
       if (inbound) inbound.receiptSent = true;
       if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
     }
@@ -578,25 +577,38 @@ function attachHandlers(transport, deps) {
       accountId, chatId: key, messageId: id,
       editedBody: options ? msg.body || '' : null,
       reviewQueue: deps.reviewQueue,
+      onAlias(peerSource, peerKey) {
+        if (!options || !peerSource) return;
+        const peer = inFlight.get(peerSource);
+        if (peer && peer !== revision && peer.key !== peerKey) {
+          peer.edited = true;
+          if (peer.current() && !peer.inbound.attempt) decisions.complete(peer.key);
+        }
+      },
     });
     const source = id && inbound.source;
-    const prior = source && inFlight.get(source);
+    // An optional explanation can still be running after the review is complete.
+    const previous = source && inFlight.get(source);
+    const prior = previous?.pending ? previous : null;
     if (prior?.current() && prior.key === inbound.key) return prior.pending;
     if (inbound.replay) return recoverInterrupted(inbound.key);
     if (options) {
-      options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior?.pending));
-      if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
+      // Retire a stale poll before any asynchronous lookup. If this exact edit
+      // was already handled for the open card, keep that card while verifying
+      // the alternate ID. Only the verified mapping can deduplicate the event.
+      if (!inbound.reviewedEdit()) options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
     }
     const event = session({ inbound });
     const revision = {
       inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      edited: false,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
     };
     if (source) {
       inFlight.set(source, revision);
       activeRevisions.set(inbound.key, event.isCurrent);
     }
-    const isEdited = () => Boolean(source) && inFlight.get(source) !== revision;
+    const isEdited = () => revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
     const isCurrent = () => event.isCurrent() && !isEdited();
     const chatKey = JSON.stringify([accountId, key]);
     const before = arrivals.get(chatKey) || Promise.resolve();
@@ -789,19 +801,23 @@ function attachHandlers(transport, deps) {
   transport.on('ready', () => {
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
+    const relinked = loggedOut && generation > 0;
     const sessionId = transport.getSessionId?.();
     if (activeSessionId !== sessionId) generation++;
     activeSessionId = sessionId;
     loggedOut = !currentAccountId;
-    if (currentAccountId && activeAccountId && currentAccountId !== activeAccountId) {
+    const switchedAccount = Boolean(currentAccountId && activeAccountId && currentAccountId !== activeAccountId);
+    if (switchedAccount) {
       generation++;
       deps.recentContext?.clear?.();
-      clearPendingSetupPoll();
       holdReviewCards(activeAccountId);
     }
     if (currentAccountId) {
       activeAccountId = currentAccountId;
       setAccountOnStores(accountScopedStores, currentAccountId);
+      // A cold QR screen has no owner to clear until now, and a direct account
+      // switch must clear the incoming owner's expired poll rather than the old one.
+      if (relinked || switchedAccount) clearPendingSetupPoll();
     } else {
       clearSessionContextOnLogout();
     }
