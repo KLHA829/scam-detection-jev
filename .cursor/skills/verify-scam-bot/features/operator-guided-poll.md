@@ -173,8 +173,8 @@ A failed queue write leaves the old poll unresolved in the queue but rejects sta
 - Suspicious DMs from saved contacts open a card in every mode. Run `node --test --test-name-pattern='alerts on suspicious saved contacts' lib/wa-handlers.test.js` to check that only an explicit vote archives; the test also runs in `bin/drive-malicious-host-block`.
 - The first choice on a review poll is the one that runs. A second vote is ignored.
 - An edit voids the open poll for that message. Unblock polls are not touched.
-- Until the setup poll is answered, only unsaved chats may auto-archive, and none auto-block. Guided mode waits for a choice for every suspicious chat.
-- `幫我自動處理（建議）` is today's automatic path: malicious-host list may block unsaved contacts after masked AI confirmation; lookalike hits and short links go through masked AI review (archive only), and scores do not drive live actions. The receipt feature then messages your own chat.
+- Until the setup poll is answered, the bot stays ask-first (`guided`), so no chat is auto-archived, auto-blocked, or auto-labeled. Guided mode waits for a choice for every suspicious chat.
+- `幫我自動處理` is today's automatic path: malicious-host list may block unsaved contacts after masked AI confirmation; lookalike hits and short links go through masked AI review (archive only), and scores do not drive live actions. The receipt feature then messages your own chat.
 - Replying `今日食飯` does not select a choice.
 
 ## Unanswered review cards
