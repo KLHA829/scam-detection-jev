@@ -379,7 +379,10 @@ async function handleWaMessage(msg, {
       sendText: (text) => transport.sendText(wid, text),
       voice: ttsClient && sendVoiceNote ? {
         ttsClient,
-        send: (wav, signal) => sendVoiceNote(wid, wav, signal),
+        send: (wav, signal) => pacer.exclusive(async () => {
+          if (signal.aborted || !isVoiceSessionCurrent()) return;
+          return sendVoiceNote(wid, wav, signal);
+        }),
         isSessionCurrent: isVoiceSessionCurrent,
         sessionSignal: voiceSessionSignal,
       } : undefined,
