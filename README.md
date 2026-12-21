@@ -303,7 +303,7 @@ Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can
 ### Known Limits & Unverified Areas
 
 - **Local PII masking:** Tested on synthetic sets only — not zero-PII on real-world Hong Kong Cantonese chats. With the published `jevlike-pii-mask-hn2` head (`torch==2.12.1+cpu`), `main` leaked `1949` in `"Born in 1949, please call back."` and left partial fragments on a few birth-date/address examples (see PR #356 for explicit-field post-masking coverage). Ambiguous brand/person names such as `我係周大福` are over-masked as `<NAME_1>` by the neural head and cannot be separated structurally without a brand list.
-- **Status & missed messages:** Tapping **睇檢查狀態** shows the last successfully masked check and any known stream/replay gap. Absence of a warning never guarantees a message is safe.
+- **Status & missed messages:** Tapping **睇檢查狀態** shows the last successfully masked check and any recorded replay/check gap (stalled-stream gaps currently send a one-time reconnect notice rather than persisting on the status screen). Absence of a warning never guarantees a message is safe.
 - **Real-phone behaviour:** Whether older Hong Kong Cantonese adults notice a self-chat warning in time while a payment request is on screen has **not** been tested with real people yet (see the usability protocol in PR #357).
-- **Native OS startup:** Automated CI covers Linux containers and offline stubs only. Native Windows, macOS, and Raspberry Pi startup must be verified manually before handing a device to an older adult (see `models/README.md` / PR #359).
+- **Native OS startup:** Automated CI covers Linux containers and offline stubs only. Native Windows, macOS, and Raspberry Pi startup must be verified manually before handing a device to an older adult (see PR #359).
 
