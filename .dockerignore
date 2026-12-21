@@ -25,6 +25,7 @@ wa-bridge.db
 wa-bridge.db-shm
 wa-bridge.db-wal
 wa-bridge-cursor.json
+**/*.inbound.json*
 **/wa-bridge.db
 **/wa-bridge.db-shm
 **/wa-bridge.db-wal

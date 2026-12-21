@@ -85,6 +85,7 @@ func TestEventHubDisconnectsSubscriberInsteadOfDroppingEvents(t *testing.T) {
 		t.Fatalf("expected only the buffered event before disconnect, got %+v", got)
 	}
 
+	hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "owner@c.us"}})
 	resumed, cancelResumed := hub.SubscribeWithCursor(1, first.ID)
 	defer cancelResumed()
 	replayed, _ := drainEvents(t, resumed)
