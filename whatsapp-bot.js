@@ -571,7 +571,6 @@ function attachHandlers(transport, deps) {
     if (inbound.replay) return recoverInterrupted(inbound.key);
     if (options) {
       options.bypassLlmCooldown = voidEditedReview(id, Boolean(prior));
-      if (prior?.current() && !prior.inbound.attempt) decisions.complete(prior.key);
     }
     const event = session({ inbound });
     const revision = {
