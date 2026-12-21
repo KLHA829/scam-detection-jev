@@ -191,7 +191,7 @@ def main():
         return
     try:
         model_dir = ROOT / Path(os.environ.get("OPERATOR_TTS_MODEL_DIR", "models/jyutvoice")).expanduser()
-        port = positive_env("OPERATOR_TTS_PORT", 8767)
+        port = positive_env("OPERATOR_TTS_PORT", 8768)
         if port > 65535:
             raise ValueError("OPERATOR_TTS_PORT must be at most 65535")
         max_chars = positive_env("OPERATOR_TTS_MAX_CHARS", 160)
