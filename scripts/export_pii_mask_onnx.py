@@ -153,6 +153,7 @@ def _export_bio_head(
     config: dict,
     head_state: dict,
     force: bool = False,
+    hidden_dim: int | None = None,
 ) -> tuple[Path, Path, bool]:
     npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
     if not force and head_cache_valid(cache_dir, checkpoint):
@@ -163,7 +164,7 @@ def _export_bio_head(
     from pii_mask_head import TypedBioLinearHead, typed_bio_state_from_checkpoint
 
     state = typed_bio_state_from_checkpoint(head_state)
-    head = TypedBioLinearHead.from_state_dict(state, config)
+    head = TypedBioLinearHead.from_state_dict(state, config, hidden_dim=hidden_dim)
     arrays = {
         "weight": np.asarray(head.weight, dtype=np.float32),
         "bias": np.asarray(head.bias, dtype=np.float32),
@@ -199,9 +200,18 @@ def _export_bio_head(
     return npz_path, json_path, True
 
 
-def export_head(cache_dir: Path, checkpoint: Path, config: dict, head_state: dict, force: bool = False) -> tuple[Path, Path, bool]:
+def export_head(
+    cache_dir: Path,
+    checkpoint: Path,
+    config: dict,
+    head_state: dict,
+    force: bool = False,
+    hidden_dim: int | None = None,
+) -> tuple[Path, Path, bool]:
     if _is_typed_bio_config(config):
-        return _export_bio_head(cache_dir, checkpoint, config, head_state, force)
+        return _export_bio_head(
+            cache_dir, checkpoint, config, head_state, force, hidden_dim=hidden_dim
+        )
     npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
     if not force and head_cache_valid(cache_dir, checkpoint):
         return npz_path, json_path, False
@@ -303,18 +313,20 @@ def export_encoder(
     except TypeError:
         model = AutoModel.from_pretrained(encoder_id, low_cpu_mem_usage=True)
     model.eval().requires_grad_(False)
+    from pii_mask_head import resolve_bio_feature_mode
+
     hidden_size = int(model.config.hidden_size)
-    if resolved_mode is None:
-        if (
-            input_dim is not None
-            and int(input_dim) == layers * hidden_size
-            and int(input_dim) != hidden_size
-        ):
-            resolved_mode = "concat"
-        else:
-            resolved_mode = "last"
-        if not force and encoder_cache_valid(target, encoder_id, resolved_mode, layers):
-            return target, False
+    resolved_mode, layers, _resolved_hidden = resolve_bio_feature_mode(
+        {
+            "feature_mode": requested_mode,
+            "feature_layers": layers,
+            "input_dim": input_dim,
+        },
+        input_dim=input_dim,
+        hidden_dim=hidden_size,
+    )
+    if not force and encoder_cache_valid(target, encoder_id, resolved_mode, layers):
+        return target, False
 
     class EncoderModule(torch.nn.Module):
         def __init__(self, encoder):
@@ -412,16 +424,51 @@ def export_encoder(
 def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None = None, force: bool = False) -> dict:
     _payload, config, head_state = validate_checkpoint(checkpoint)
     encoder_id = resolve_encoder_id(config, encoder_override)
-    npz_path, head_json, head_exported = export_head(cache_dir, checkpoint, config, head_state, force)
     if _is_typed_bio_config(config):
-        feature_layers = int(config.get("feature_layers") or config.get("layers") or 4)
-        raw_mode = config.get("feature_mode")
-        feature_mode = str(raw_mode) if raw_mode in {"last", "concat"} else "auto"
-        input_dim = config.get("input_dim")
-    else:
-        feature_layers = 4
-        feature_mode = "last"
-        input_dim = None
+        from pii_mask_head import resolve_bio_feature_mode, typed_bio_state_from_checkpoint
+
+        bio_state = typed_bio_state_from_checkpoint(head_state)
+        weight_width = int(bio_state["linear.weight"].shape[1])
+        _feature_mode, feature_layers, _ = resolve_bio_feature_mode(
+            config, input_dim=weight_width
+        )
+        # Export/load encoder first so head resolution receives the real encoder hidden_size.
+        enc_dir, encoder_exported = export_encoder(
+            cache_dir,
+            encoder_id,
+            force,
+            feature_mode=config.get("feature_mode") or "auto",
+            feature_layers=feature_layers,
+            input_dim=weight_width,
+        )
+        meta = json.loads((enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
+        encoder_hidden = meta.get("hidden_size")
+        npz_path, head_json, head_exported = export_head(
+            cache_dir,
+            checkpoint,
+            config,
+            head_state,
+            force,
+            hidden_dim=int(encoder_hidden) if isinstance(encoder_hidden, int) else None,
+        )
+        return {
+            "ok": True,
+            "checkpoint": str(checkpoint),
+            "encoder_id": encoder_id,
+            "cache_dir": str(cache_dir),
+            "encoder_dir": str(enc_dir),
+            "encoder_onnx": str(enc_dir / "encoder.onnx"),
+            "tokenizer_json": str(enc_dir / "tokenizer.json"),
+            "tokenizer_meta": meta,
+            "head_npz": str(npz_path),
+            "head_json": str(head_json),
+            "head_exported": head_exported,
+            "encoder_exported": encoder_exported,
+        }
+    npz_path, head_json, head_exported = export_head(cache_dir, checkpoint, config, head_state, force)
+    feature_layers = 4
+    feature_mode = "last"
+    input_dim = None
     enc_dir, encoder_exported = export_encoder(
         cache_dir,
         encoder_id,

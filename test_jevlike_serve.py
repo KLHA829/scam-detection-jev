@@ -3235,6 +3235,114 @@ class TypedBioOnnxExportAndServeTests(unittest.TestCase):
         finally:
             _restore_serve_globals(saved)
 
+    def test_pullfrog_review_regressions(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            BIO_LABELS,
+            TypedBioLinearHead,
+            decode_bio_row_per_window,
+            resolve_bio_feature_mode,
+        )
+        from pii_mask_norm import normalize_text_with_map
+
+        classes = len(BIO_LABELS)
+        hidden = 4
+        layers = 2
+        width = hidden * layers
+        weight = np.zeros((classes, width), dtype=np.float32)
+        bias = np.zeros((classes,), dtype=np.float32)
+        state = {"linear.weight": weight, "linear.bias": bias}
+
+        # 1. Shared feature-mode resolution across input_dim-only, hidden_dim-only, and "auto".
+        for cfg in (
+            {"layers": layers, "input_dim": width},
+            {"layers": layers, "hidden_dim": hidden},
+            {"layers": layers, "feature_mode": "auto"},
+        ):
+            self.assertEqual(
+                resolve_bio_feature_mode(cfg, input_dim=width, hidden_dim=hidden),
+                ("concat", layers, hidden),
+            )
+            head = TypedBioLinearHead.from_state_dict(state, cfg, hidden_dim=hidden)
+            self.assertEqual(head.feature_mode, "concat")
+            self.assertEqual(head.hidden_dim, hidden)
+            self.assertEqual(head.feature_layers, layers)
+        head_auto = TypedBioLinearHead(
+            weight,
+            bias,
+            feature_mode="auto",
+            feature_layers=layers,
+            hidden_dim=hidden,
+        )
+        self.assertEqual(head_auto.feature_mode, "concat")
+        with self.assertRaises(ValueError):
+            resolve_bio_feature_mode({"feature_mode": "bogus"}, input_dim=width, hidden_dim=hidden)
+
+        # 2. temperature: null defaults to 1.0 (matching AttentionHead).
+        head_null_temp = TypedBioLinearHead.from_state_dict(
+            state, {"layers": layers, "input_dim": width, "temperature": None}, hidden_dim=hidden
+        )
+        self.assertEqual(head_null_temp.temperature, 1.0)
+
+        # 3. Lure clearing runs on normalized text so fullwidth / zero-width lures stay unmasked.
+        for raw, norm_word in (("ＦＰＳ轉賬", "FPS"), ("驗\u200b證碼通知", "驗證碼")):
+            norm_text, norm_map = normalize_text_with_map(raw, "nfkc_zw_ws")
+            idx = norm_text.index(norm_word)
+            offsets = [(idx, idx + len(norm_word))]
+            logits = np.full((1, classes), -10.0, dtype=np.float32)
+            logits[0, BIO_LABELS.index("B-OTP")] = 10.0
+            spans = decode_bio_row_per_window(
+                raw,
+                offsets,
+                logits,
+                0.05,
+                labels=BIO_LABELS,
+                norm_map=norm_map,
+                norm_len=len(norm_map),
+                norm_text=norm_text,
+            )
+            self.assertEqual(spans, [], f"expected lure {raw!r} to be cleared")
+
+        # 4. per_window_decode: false passes window_starts=None in _decode_bio_prepared.
+        head_flat = TypedBioLinearHead(
+            weight,
+            bias,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=width,
+            per_window_decode=False,
+        )
+        captured = {}
+
+        def fake_decode(*args, **kwargs):
+            captured["window_starts"] = kwargs.get("window_starts")
+            captured["norm_text"] = kwargs.get("norm_text")
+            return []
+
+        saved = _save_serve_globals()
+        try:
+            serve._MASK_THRESHOLD = 0.05
+            with patch("pii_mask_head.decode_bio_row_per_window", side_effect=fake_decode):
+                serve._decode_bio_prepared(
+                    [
+                        {
+                            "safe_text": "hello",
+                            "normalized_text": "hello",
+                            "norm_map": [(i, i + 1) for i in range(5)],
+                            "first_window": 0,
+                            "window_count": 2,
+                        }
+                    ],
+                    [{"offsets": [(0, 2)]}, {"offsets": [(2, 5)]}],
+                    [np.zeros((1, classes), dtype=np.float32), np.zeros((1, classes), dtype=np.float32)],
+                    head_flat,
+                )
+        finally:
+            _restore_serve_globals(saved)
+        self.assertIsNone(captured["window_starts"])
+        self.assertEqual(captured["norm_text"], "hello")
+
 
 if __name__ == "__main__":
     unittest.main()

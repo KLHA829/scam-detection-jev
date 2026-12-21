@@ -409,27 +409,16 @@ def _is_typed_bio_config(config) -> bool:
 def _bio_encoder_feature_settings(config: dict, enc_dir: Path | None = None) -> tuple[str, int]:
     if not _is_typed_bio_config(config):
         return "last", 0
-    layers = int(config.get("feature_layers") or config.get("layers") or 4)
-    mode = config.get("feature_mode")
-    if not mode:
-        input_dim = config.get("input_dim")
-        hidden_size = None
-        if enc_dir is not None:
-            tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
-            candidate = tokenizer_meta.get("hidden_size")
-            if isinstance(candidate, int) and not isinstance(candidate, bool):
-                hidden_size = candidate
-        if (
-            isinstance(input_dim, int)
-            and not isinstance(input_dim, bool)
-            and hidden_size is not None
-            and input_dim == layers * hidden_size
-            and input_dim != hidden_size
-        ):
-            mode = "concat"
-        else:
-            mode = "last"
-    return str(mode), layers
+    from pii_mask_head import resolve_bio_feature_mode
+
+    hidden_size = None
+    if enc_dir is not None:
+        tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
+        candidate = tokenizer_meta.get("hidden_size")
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            hidden_size = candidate
+    mode, layers, _resolved_hidden = resolve_bio_feature_mode(config, hidden_dim=hidden_size)
+    return mode, layers
 
 
 def _resolve_bio_onnx_output_names(session, feature_mode: str, feature_layers: int) -> list[str]:
@@ -545,7 +534,11 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     if is_bio:
         from pii_mask_head import TypedBioLinearHead
 
-        head = TypedBioLinearHead.from_state_dict(arrays, config)
+        head = TypedBioLinearHead.from_state_dict(
+            arrays,
+            config,
+            hidden_dim=meta_hidden if isinstance(meta_hidden, int) else None,
+        )
         temperature = head.temperature
     else:
         temperature = resolve_mask_temperature(config)
@@ -658,12 +651,12 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
         config["head_type"] = head_type
     is_bio = _is_typed_bio_config(config)
     head_state = None
-    bio_head = None
+    bio_head_state = None
     if is_bio:
-        from pii_mask_head import TypedBioLinearHead
+        from pii_mask_head import typed_bio_state_from_checkpoint
 
-        bio_head = TypedBioLinearHead.from_state_dict(payload["state_dict"], config)
-        temperature = bio_head.temperature
+        bio_head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
+        temperature = 1.0
         rank = int(config.get("rank") or 0)
     else:
         temperature = resolve_mask_temperature(config)
@@ -708,11 +701,17 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     encoder_model.to(device).eval()
 
     hidden = int(encoder_model.config.hidden_size)
-    if bio_head is not None:
+    if is_bio:
+        from pii_mask_head import TypedBioLinearHead
+
+        bio_head = TypedBioLinearHead.from_state_dict(
+            bio_head_state, config, hidden_dim=hidden
+        )
         if bio_head.hidden_dim != hidden:
             raise IncompatibleMaskRuntimeError(
                 f"BIO head hidden_dim {bio_head.hidden_dim} does not match encoder hidden_size {hidden}"
             )
+        temperature = bio_head.temperature
         head = bio_head
     else:
         head = AttentionHead(hidden, rank)
@@ -912,10 +911,11 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
             scaled_logits,
             _MASK_THRESHOLD,
             labels=head.labels,
-            window_starts=boundaries,
+            window_starts=boundaries if head.per_window_decode else None,
             special=special,
             norm_map=item["norm_map"],
             norm_len=len(item["norm_map"]),
+            norm_text=item.get("normalized_text"),
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans))
     return results
@@ -977,6 +977,7 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
         prepared.append(
             {
                 "safe_text": safe_text,
+                "normalized_text": normalized_text,
                 "norm_map": norm_map,
                 "first_window": first_window,
                 "window_count": n_windows,
@@ -1078,6 +1079,7 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
         prepared.append(
             {
                 "safe_text": safe_text,
+                "normalized_text": normalized_text,
                 "norm_map": norm_map,
                 "first_window": first_window,
                 "window_count": n_windows,

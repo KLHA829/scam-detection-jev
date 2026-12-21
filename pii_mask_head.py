@@ -515,6 +515,73 @@ def viterbi_decode_row(
     return path
 
 
+def resolve_bio_feature_mode(
+    config: dict | None,
+    *,
+    input_dim: int | None = None,
+    hidden_dim: int | None = None,
+) -> tuple[str, int, int | None]:
+    """Single source of truth for typed BIO (feature_mode, feature_layers, hidden_dim).
+
+    Normalizes missing/empty/"auto" consistently across head construction,
+    torch/ONNX loaders, and ONNX export.
+    """
+    cfg = dict(config or {})
+    raw_layers = cfg.get("feature_layers")
+    if raw_layers is None:
+        raw_layers = cfg.get("layers", 4)
+    if raw_layers is None:
+        raw_layers = 4
+    if isinstance(raw_layers, bool) or not isinstance(raw_layers, int) or raw_layers <= 0:
+        raise ValueError(f"feature_layers must be a positive integer, got {raw_layers!r}")
+    feature_layers = int(raw_layers)
+
+    def _positive_int(value, name: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"invalid {name}: {value!r}")
+        number = int(value)
+        if number != value or number <= 0:
+            raise ValueError(f"invalid {name}: {value!r}")
+        return number
+
+    cfg_input = _positive_int(cfg.get("input_dim"), "input_dim")
+    arg_input = _positive_int(input_dim, "input_dim")
+    if arg_input is not None and cfg_input is not None and arg_input != cfg_input:
+        raise ValueError(f"config input_dim {cfg_input} != weight width {arg_input}")
+    width = arg_input if arg_input is not None else cfg_input
+
+    cfg_hidden = _positive_int(cfg.get("hidden_dim"), "hidden_dim")
+    arg_hidden = _positive_int(hidden_dim, "hidden_dim")
+    if arg_hidden is not None and cfg_hidden is not None and arg_hidden != cfg_hidden:
+        raise ValueError(f"config hidden_dim {cfg_hidden} != encoder hidden_dim {arg_hidden}")
+    hidden = arg_hidden if arg_hidden is not None else cfg_hidden
+
+    raw_mode = cfg.get("feature_mode")
+    mode = "" if raw_mode is None else str(raw_mode).strip()
+    if mode not in {"", "auto", "last", "concat"}:
+        raise ValueError(f"unknown feature mode: {mode}")
+    if mode in {"", "auto"}:
+        if (
+            width is not None
+            and hidden is not None
+            and feature_layers > 1
+            and width == feature_layers * hidden
+            and width != hidden
+        ):
+            mode = "concat"
+        else:
+            mode = "last"
+
+    if hidden is None and width is not None:
+        if mode == "last":
+            hidden = width
+        elif mode == "concat" and width % feature_layers == 0:
+            hidden = width // feature_layers
+    return mode, feature_layers, hidden
+
+
 def decode_bio_row_per_window(
     text: str,
     offsets,
@@ -525,6 +592,7 @@ def decode_bio_row_per_window(
     special=None,
     norm_map: list[tuple[int, int]] | None = None,
     norm_len: int | None = None,
+    norm_text: str | None = None,
 ) -> list[dict]:
     """Decode each sliding window separately, then union spans onto original text."""
     from itertools import pairwise
@@ -588,6 +656,8 @@ def decode_bio_row_per_window(
             for position in range(clamped_start, clamped_end):
                 flags[position] = True
     if norm_map is not None:
+        if norm_text is not None:
+            clear_lure_chars(norm_text, flags)
         orig_flags = [False] * len(text)
         for normalized_index, flag in enumerate(flags):
             if not flag:
@@ -598,8 +668,12 @@ def decode_bio_row_per_window(
             ):
                 orig_flags[position] = True
         flags = orig_flags
-    bridge_zero_width_flags(text, flags)
-    clear_lure_chars(text, flags)
+        bridge_zero_width_flags(text, flags)
+        if norm_text is None:
+            clear_lure_chars(text, flags)
+    else:
+        bridge_zero_width_flags(text, flags)
+        clear_lure_chars(text, flags)
     return spans_from_flags(text, flags)
 
 
@@ -646,35 +720,33 @@ class TypedBioLinearHead:
             raise ValueError(
                 f"bias shape {bias_array.shape} != ({self.num_classes},)"
             )
-        feature_mode = str(feature_mode or "last")
-        if feature_mode not in {"last", "concat"}:
-            raise ValueError(f"unknown feature mode: {feature_mode}")
-        if isinstance(feature_layers, bool) or not isinstance(feature_layers, int):
-            raise ValueError(f"feature_layers must be a positive integer, got {feature_layers!r}")
-        if feature_layers <= 0:
-            raise ValueError("feature_layers and hidden_dim must be positive")
-        if hidden_dim is not None:
-            if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int):
-                raise ValueError(f"hidden_dim must be a positive integer, got {hidden_dim!r}")
-            if hidden_dim <= 0:
-                raise ValueError("feature_layers and hidden_dim must be positive")
         input_dim = int(weight_array.shape[1])
+        feature_mode, feature_layers, resolved_hidden = resolve_bio_feature_mode(
+            {
+                "feature_mode": feature_mode,
+                "feature_layers": feature_layers,
+                "input_dim": input_dim,
+                "hidden_dim": hidden_dim,
+            },
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+        )
         if feature_mode == "concat":
             if input_dim % feature_layers != 0:
                 raise ValueError(
                     f"input_dim {input_dim} is not divisible by feature_layers {feature_layers}"
                 )
             inferred_hidden = input_dim // feature_layers
-            if hidden_dim is not None and hidden_dim != inferred_hidden:
+            if resolved_hidden is not None and resolved_hidden != inferred_hidden:
                 raise ValueError(
                     f"input_dim {input_dim} != feature_layers*hidden_dim "
-                    f"({feature_layers}*{hidden_dim}={feature_layers * hidden_dim})"
+                    f"({feature_layers}*{resolved_hidden}={feature_layers * resolved_hidden})"
                 )
             hidden_dim = inferred_hidden
         else:
-            if hidden_dim is not None and input_dim != hidden_dim:
+            if resolved_hidden is not None and input_dim != resolved_hidden:
                 raise ValueError(
-                    f"input_dim {input_dim} != hidden_dim {hidden_dim} for feature_mode=last"
+                    f"input_dim {input_dim} != hidden_dim {resolved_hidden} for feature_mode=last"
                 )
             hidden_dim = input_dim
         normalization = str(normalization or "none")
@@ -721,54 +793,26 @@ class TypedBioLinearHead:
         labels = config.get("labels")
         if labels is None:
             labels = BIO_LABELS
-        layers = config.get("feature_layers")
-        if layers is None:
-            layers = config.get("layers", 4)
-        feature_layers = int(layers or 4)
-        input_dim_config = config.get("input_dim")
-        if input_dim_config is not None:
-            if isinstance(input_dim_config, bool) or not isinstance(input_dim_config, (int, float)):
-                raise ValueError(f"invalid input_dim: {input_dim_config!r}")
-            if int(input_dim_config) != int(weight.shape[1]):
-                raise ValueError(
-                    f"config input_dim {int(input_dim_config)} != weight width {int(weight.shape[1])}"
-                )
-        feature_mode = config.get("feature_mode")
-        if hidden_dim is None and config.get("hidden_dim") is not None:
-            hidden_dim = int(config["hidden_dim"])
-        if not feature_mode:
-            if (
-                hidden_dim is not None
-                and int(weight.shape[1]) == feature_layers * int(hidden_dim)
-                and int(weight.shape[1]) != int(hidden_dim)
-            ):
-                feature_mode = "concat"
-            elif (
-                input_dim_config is not None
-                and hidden_dim is not None
-                and int(input_dim_config) == feature_layers * int(hidden_dim)
-                and int(input_dim_config) != int(hidden_dim)
-            ):
-                feature_mode = "concat"
-            else:
-                feature_mode = "last"
-        feature_mode = str(feature_mode)
-        if feature_mode == "last" and hidden_dim is None:
-            hidden_dim = int(weight.shape[1])
-        elif feature_mode == "concat" and hidden_dim is None and int(weight.shape[1]) % feature_layers == 0:
-            hidden_dim = int(weight.shape[1]) // feature_layers
+        feature_mode, feature_layers, resolved_hidden = resolve_bio_feature_mode(
+            config,
+            input_dim=int(weight.shape[1]),
+            hidden_dim=hidden_dim,
+        )
         eps = config.get("eps", 1e-5)
         if eps is None:
             eps = 1e-5
+        temperature = config.get("temperature", 1.0)
+        if temperature is None:
+            temperature = 1.0
         return cls(
             weight,
             bias,
             labels,
             feature_mode=feature_mode,
             feature_layers=feature_layers,
-            hidden_dim=hidden_dim,
+            hidden_dim=resolved_hidden,
             normalization=config.get("normalization") or "none",
-            temperature=config.get("temperature", 1.0),
+            temperature=temperature,
             threshold=config.get("mask_threshold", 0.5),
             eps=eps,
             threshold_semantics=config.get("threshold_semantics") or "force_o_below",
