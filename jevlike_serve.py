@@ -24,10 +24,12 @@ import ipaddress
 import json
 import math
 import os
+import pickle
 import subprocess
 import sys
 import threading
 import traceback
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1141,12 +1143,21 @@ def main() -> None:
             flush=True,
         )
         raise
-    except (ValueError, RuntimeError, ImportError) as exc:
+    except (
+        ValueError,
+        RuntimeError,
+        ImportError,
+        pickle.UnpicklingError,
+        EOFError,
+        zipfile.BadZipFile,
+    ) as exc:
         print(
-            "[ERROR] 本機遮罩模型或 Python 環境唔相容，所以助手唔會啟動，亦唔會將訊息原文送出去。\n"
-            f"        請重新下載模型（JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh）並檢查依賴版本：{exc}\n"
-            "        Local PII mask model or Python runtime is incompatible; refusing to start. "
-            "Re-download the checkpoint with JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh and check "
+            "[ERROR] 本機遮罩模型或 Python 環境唔相容（或模型檔已損壞），所以助手唔會啟動，亦唔會將訊息原文送出去。\n"
+            f"        請重新下載模型（macOS/Linux/Git Bash: JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh；"
+            f"Windows PowerShell: $env:JEVLIKE_CKPT_FORCE=\"1\"; bash scripts/download_pii_mask_ckpt.sh）並檢查依賴版本：{exc}\n"
+            "        Local PII mask model is corrupt/incompatible or Python runtime is incompatible; refusing to start. "
+            "Re-download the checkpoint with JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh "
+            "(Windows PowerShell: $env:JEVLIKE_CKPT_FORCE=\"1\"; bash scripts/download_pii_mask_ckpt.sh) and check "
             "torch/transformers or onnxruntime versions (see models/README.md).",
             file=sys.stderr,
             flush=True,

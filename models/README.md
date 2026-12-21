@@ -78,5 +78,8 @@ python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_h
    - 瀏覽器或 curl 打開 `http://127.0.0.1:8766/health`，應見到 `"ok": true` 同 `"pii_mask": true`。
 4. 常見錯誤恢復 / Recovery:
    - **搵唔到模型 / Missing model**: 重新執行 `scripts/download_pii_mask_ckpt.sh` 或檢查 `JEVLIKE_MASK_CKPT` 路徑。
-   - **模型或環境唔相容 / Incompatible model or runtime**: 用 `JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh` 重新下載並核對 SHA-256；若仍然報錯，重建 `.venv` 並安裝 `requirements-onnx.txt`（或兼容嘅 CPU torch）。
+   - **模型或環境唔相容（或模型檔損壞） / Incompatible or corrupt model or runtime**:
+     - macOS / Raspberry Pi / Windows (Git Bash): `JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh`
+     - Windows (PowerShell): `$env:JEVLIKE_CKPT_FORCE="1"; bash scripts/download_pii_mask_ckpt.sh`（若無 Git Bash，手動重新下載 `jevlike_hf_pii_mask_hn2.pt` 覆蓋並核對上方 SHA-256）
+     - 若仍然報錯，重建 `.venv` 並安裝 `requirements-onnx.txt`（或兼容嘅 CPU torch）。
 
