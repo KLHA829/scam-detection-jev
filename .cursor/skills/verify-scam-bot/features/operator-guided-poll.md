@@ -19,8 +19,8 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 - `unblock-poll-save` keeps an already-sent unblock poll in memory if its registration fails, so a vote still works in the same process once storage recovers. `accepts an unblock poll vote after a failed registration save and storage recovery` in `lib/audit-review-queue.test.js` runs in `bin/drive-agents-invariants`.
 - `current-setup-poll` accepts mode changes only from the most recently sent setup poll, including after a choice or restart. Superseded setup polls are void.
 - `guided-defer` computes the decision and does not call archive or block until the choice arrives.
-- `mask-fail-poll` still shows the poll when the mask or the model fails. The card says `AI 暫時解釋唔到`.
-- `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `AI 暫時解釋唔到` and still offers the poll.
+- `mask-fail-poll` still shows the poll when the mask or the model fails. The card says `AI 點睇：暫時解釋唔到`.
+- `malformed-guide` rejects non-string or empty model explanations without coercing objects or arrays into card text. Run `node --test --test-name-pattern='uses fallback text for malformed guided explanations' lib/operator-review.test.js`; the card says `AI 點睇：暫時解釋唔到` and still offers the poll.
 - `first-choice` runs the first answer and ignores a second one. 封鎖同收埋對話 is the choice that blocks a saved contact.
 - `live-contact-name` preserves a contact saved or named after the poll was sent while still blocking on explicit confirmation. Unsaved contacts keep the bot label; a second pending poll recognises that temporary label and retains unblock cleanup metadata.
 - `sibling-unblock-polls` closes all pending unblock polls for the same chat after successful 解除封鎖 or explicit 保持封鎖. A failed unblock reopens every poll closed by that attempt, allowing a sibling vote to retry; previously closed polls stay closed.
@@ -31,7 +31,7 @@ concurrent duplicate claims, and retry after delivery produces no poll.
 ## How to get to it (user POV)
 
 - On the first ready session the bot posts the setup poll to your own chat. Pick 每次問我先, or set `OPERATOR_MODE=guided` before `npm start`.
-- When a suspicious 1:1 DM arrives, your own chat receives the forwarded message, a local facts card (lure and contact status), and the poll `呢個人點處理？`.
+- When a suspicious 1:1 DM arrives, your own chat receives the forwarded message, a three-line card (`邊個`, one `點解`, and `AI 點睇`), and the poll `呢個人點處理？`. The AI line shows at most two sentences, capped by `REVIEW_GUIDE_MAX_CHARS` (default 80).
 - Pick one option, or reply `1` / `2` / `3` while quoting the poll. The first answer is the one that runs.
 - Smoke path: `node --test` on `lib/operator-review.test.js`. The tests call `deliverGuidedReview`, `parseReviewChoice`, and `processIncomingMessage` with `operatorMode: 'guided'`. They do not open WhatsApp.
 
@@ -76,7 +76,7 @@ node --test --test-reporter tap \
   lib/operator-review.test.js
 ```
 
-Exit code `0`. The card text matches `AI 暫時解釋唔到`. `sendPoll` may throw; the text card is still sent and the queue item stays unresolved.
+Exit code `0`. The card text matches `AI 點睇：暫時解釋唔到`. `sendPoll` may throw; the text card is still sent and the queue item stays unresolved.
 
 - **First choice wins.** Run:
 
