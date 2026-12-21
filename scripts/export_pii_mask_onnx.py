@@ -53,6 +53,10 @@ def resolve_encoder_id(config: dict, override: str | None = None) -> str:
     )
 
 
+def _is_typed_bio_config(config: dict) -> bool:
+    return str((config or {}).get("head_type") or "") == "typed_bio_linear_viterbi"
+
+
 def validate_checkpoint(checkpoint: Path):
     import torch
 
@@ -62,6 +66,15 @@ def validate_checkpoint(checkpoint: Path):
     config = dict(payload.get("config") or {})
     if config.get("task") != "pii_mask":
         raise ValueError(f"{checkpoint} is not a pii_mask checkpoint")
+    head_type = str(payload.get("head_type") or config.get("head_type") or "")
+    if head_type == "typed_bio_linear_viterbi":
+        if not config.get("head_type"):
+            config["head_type"] = head_type
+        from pii_mask_head import TypedBioLinearHead, typed_bio_state_from_checkpoint
+
+        head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
+        TypedBioLinearHead.from_state_dict(head_state, config)
+        return payload, config, head_state
     from pii_mask_head import head_state_from_checkpoint
 
     head_state = head_state_from_checkpoint(payload["state_dict"])
@@ -79,10 +92,20 @@ def head_paths(cache_dir: Path, checkpoint: Path) -> tuple[Path, Path, str]:
     return cache_dir / "heads" / f"{digest}.npz", cache_dir / "heads" / f"{digest}.json", digest
 
 
-def encoder_cache_valid(directory: Path, encoder_id: str) -> bool:
+def encoder_cache_valid(
+    directory: Path,
+    encoder_id: str,
+    feature_mode: str = "last",
+    feature_layers: int = 0,
+) -> bool:
     from pii_mask_head import onnx_encoder_cache_valid
 
-    return onnx_encoder_cache_valid(directory, encoder_id)
+    return onnx_encoder_cache_valid(
+        directory,
+        encoder_id,
+        feature_mode=feature_mode,
+        feature_layers=feature_layers,
+    )
 
 
 def head_cache_valid(cache_dir: Path, checkpoint: Path) -> bool:
@@ -124,7 +147,61 @@ def _install_tree(stage: Path, target: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def _export_bio_head(
+    cache_dir: Path,
+    checkpoint: Path,
+    config: dict,
+    head_state: dict,
+    force: bool = False,
+) -> tuple[Path, Path, bool]:
+    npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
+    if not force and head_cache_valid(cache_dir, checkpoint):
+        return npz_path, json_path, False
+
+    import numpy as np
+
+    from pii_mask_head import TypedBioLinearHead, typed_bio_state_from_checkpoint
+
+    state = typed_bio_state_from_checkpoint(head_state)
+    head = TypedBioLinearHead.from_state_dict(state, config)
+    arrays = {
+        "weight": np.asarray(head.weight, dtype=np.float32),
+        "bias": np.asarray(head.bias, dtype=np.float32),
+    }
+    meta = {
+        "format_version": FORMAT_VERSION,
+        "head_type": "typed_bio_linear_viterbi",
+        "config": config,
+        "hidden_size": int(head.hidden_dim),
+        "input_dim": int(head.input_dim),
+        "feature_mode": head.feature_mode,
+        "feature_layers": int(head.feature_layers),
+        "normalization": head.normalization,
+        "labels": list(head.labels),
+        "temperature": head.temperature,
+        "threshold": head.threshold,
+        "threshold_semantics": head.threshold_semantics,
+        "per_window_decode": head.per_window_decode,
+        "eps": head.eps,
+    }
+
+    head_dir = cache_dir / "heads"
+    head_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_npz = tempfile.mkstemp(prefix=f"{digest}.", suffix=".npz.tmp", dir=head_dir)
+    os.close(fd)
+    try:
+        with open(tmp_npz, "wb") as handle:
+            np.savez(handle, **arrays)
+        os.replace(tmp_npz, npz_path)
+    finally:
+        Path(tmp_npz).unlink(missing_ok=True)
+    _replace_file(json_path, (json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+    return npz_path, json_path, True
+
+
 def export_head(cache_dir: Path, checkpoint: Path, config: dict, head_state: dict, force: bool = False) -> tuple[Path, Path, bool]:
+    if _is_typed_bio_config(config):
+        return _export_bio_head(cache_dir, checkpoint, config, head_state, force)
     npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
     if not force and head_cache_valid(cache_dir, checkpoint):
         return npz_path, json_path, False
@@ -197,9 +274,23 @@ def _write_bert_weights(path: Path, state: dict) -> None:
     onnx.save_model(model, str(path))
 
 
-def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tuple[Path, bool]:
+def export_encoder(
+    cache_dir: Path,
+    encoder_id: str,
+    force: bool = False,
+    feature_mode: str = "last",
+    feature_layers: int = 4,
+    input_dim: int | None = None,
+) -> tuple[Path, bool]:
     target = encoder_dir(cache_dir, encoder_id)
-    if not force and encoder_cache_valid(target, encoder_id):
+    requested_mode = str(feature_mode or "auto")
+    resolved_mode = requested_mode if requested_mode in {"last", "concat"} else None
+    layers = int(feature_layers or 4)
+    if (
+        not force
+        and resolved_mode is not None
+        and encoder_cache_valid(target, encoder_id, resolved_mode, layers)
+    ):
         return target, False
 
     import onnx
@@ -212,6 +303,18 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
     except TypeError:
         model = AutoModel.from_pretrained(encoder_id, low_cpu_mem_usage=True)
     model.eval().requires_grad_(False)
+    hidden_size = int(model.config.hidden_size)
+    if resolved_mode is None:
+        if (
+            input_dim is not None
+            and int(input_dim) == layers * hidden_size
+            and int(input_dim) != hidden_size
+        ):
+            resolved_mode = "concat"
+        else:
+            resolved_mode = "last"
+        if not force and encoder_cache_valid(target, encoder_id, resolved_mode, layers):
+            return target, False
 
     class EncoderModule(torch.nn.Module):
         def __init__(self, encoder):
@@ -221,13 +324,37 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
         def forward(self, input_ids, attention_mask):
             return self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
 
+    class ConcatEncoderModule(torch.nn.Module):
+        def __init__(self, encoder, feature_layers: int):
+            super().__init__()
+            self.encoder = encoder
+            self.feature_layers = int(feature_layers)
+
+        def forward(self, input_ids, attention_mask):
+            output = self.encoder(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=True,
+            )
+            return tuple(output.hidden_states[-self.feature_layers :])
+
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{target.name}.stage-", dir=target.parent))
     try:
         onnx_path = stage / "encoder.onnx"
-        hidden_size = int(model.config.hidden_size)
         stream_weights = type(model) is BertModel and model.dtype == torch.float32
-        module = EncoderModule(model)
+        if resolved_mode == "concat":
+            output_names = [f"hidden_state_{index}" for index in range(layers)]
+            module = ConcatEncoderModule(model, layers)
+        else:
+            output_names = ["last_hidden_state"]
+            module = EncoderModule(model)
+        dynamic_axes = {
+            "input_ids": {0: "batch", 1: "sequence"},
+            "attention_mask": {0: "batch", 1: "sequence"},
+        }
+        for name in output_names:
+            dynamic_axes[name] = {0: "batch", 1: "sequence"}
         ids = torch.ones(2, 8, dtype=torch.long)
         mask = torch.ones(2, 8, dtype=torch.long)
         with torch.inference_mode():
@@ -240,12 +367,8 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
                 do_constant_folding=not stream_weights,
                 opset_version=17,
                 input_names=["input_ids", "attention_mask"],
-                output_names=["last_hidden_state"],
-                dynamic_axes={
-                    "input_ids": {0: "batch", 1: "sequence"},
-                    "attention_mask": {0: "batch", 1: "sequence"},
-                    "last_hidden_state": {0: "batch", 1: "sequence"},
-                },
+                output_names=output_names,
+                dynamic_axes=dynamic_axes,
             )
         if stream_weights:
             _write_bert_weights(onnx_path, module.state_dict())
@@ -273,6 +396,9 @@ def export_encoder(cache_dir: Path, encoder_id: str, force: bool = False) -> tup
             "padding_side": getattr(tokenizer, "padding_side", "right"),
             "hidden_size": hidden_size,
         }
+        if resolved_mode == "concat":
+            meta["feature_mode"] = "concat"
+            meta["feature_layers"] = layers
         (stage / "tokenizer_meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -287,7 +413,23 @@ def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None =
     _payload, config, head_state = validate_checkpoint(checkpoint)
     encoder_id = resolve_encoder_id(config, encoder_override)
     npz_path, head_json, head_exported = export_head(cache_dir, checkpoint, config, head_state, force)
-    enc_dir, encoder_exported = export_encoder(cache_dir, encoder_id, force)
+    if _is_typed_bio_config(config):
+        feature_layers = int(config.get("feature_layers") or config.get("layers") or 4)
+        raw_mode = config.get("feature_mode")
+        feature_mode = str(raw_mode) if raw_mode in {"last", "concat"} else "auto"
+        input_dim = config.get("input_dim")
+    else:
+        feature_layers = 4
+        feature_mode = "last"
+        input_dim = None
+    enc_dir, encoder_exported = export_encoder(
+        cache_dir,
+        encoder_id,
+        force,
+        feature_mode=feature_mode,
+        feature_layers=feature_layers,
+        input_dim=input_dim,
+    )
     meta = json.loads((enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
     return {
         "ok": True,
