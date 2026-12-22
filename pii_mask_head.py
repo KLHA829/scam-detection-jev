@@ -593,14 +593,21 @@ def decode_bio_row_per_window(
     norm_map: list[tuple[int, int]] | None = None,
     norm_len: int | None = None,
     norm_text: str | None = None,
+    normalization: str | None = None,
+    window_fusion: str = "union",
 ) -> list[dict]:
-    """Decode each sliding window separately, then union spans onto original text."""
+    """Decode sliding windows, fusing overlapping predictions onto original text."""
     from itertools import pairwise
 
     import numpy as np
 
-    from pii_mask_norm import bridge_zero_width_flags
+    from pii_mask_norm import (
+        bridge_stripped_flags,
+        bridge_zero_width_flags,
+    )
 
+    if window_fusion not in {"union", "center_logit"}:
+        raise ValueError(f"unknown window fusion mode: {window_fusion}")
     label_list = list(BIO_LABELS if labels is None else labels)
     o_idx = _o_index(label_list)
     logits_array = np.asarray(token_logits, dtype=np.float32)
@@ -636,25 +643,89 @@ def decode_bio_row_per_window(
     else:
         flags = [False] * len(text)
         flag_limit = len(text)
-    for start_boundary, end_boundary in pairwise(boundaries):
-        if end_boundary <= start_boundary:
-            continue
-        active = [
-            index
-            for index in range(start_boundary, end_boundary)
-            if not special_array[index] and offset_list[index][1] > offset_list[index][0]
-        ]
-        if not active:
-            continue
-        decoded = viterbi_decode_row(logits_array[active], threshold, labels=label_list)
-        for token_index, cls in zip(active, decoded, strict=True):
-            if cls == o_idx:
+
+    def mark_span(span_start: int, span_end: int) -> None:
+        clamped_start = max(0, min(span_start, flag_limit))
+        clamped_end = max(0, min(span_end, flag_limit))
+        for position in range(clamped_start, clamped_end):
+            flags[position] = True
+
+    if window_fusion == "center_logit":
+        window_active: list[list[int]] = []
+        for start_boundary, end_boundary in pairwise(boundaries):
+            if end_boundary <= start_boundary:
                 continue
-            span_start, span_end = offset_list[token_index]
-            clamped_start = max(0, min(span_start, flag_limit))
-            clamped_end = max(0, min(span_end, flag_limit))
-            for position in range(clamped_start, clamped_end):
-                flags[position] = True
+            active = [
+                index
+                for index in range(start_boundary, end_boundary)
+                if not special_array[index]
+                and offset_list[index][1] > offset_list[index][0]
+            ]
+            if active:
+                window_active.append(active)
+        key_slots: dict[tuple[int, int], int] = {}
+        keys: list[tuple[int, int]] = []
+        weight_sums: list[float] = []
+        logit_sums: list = []
+        last_window = len(window_active) - 1
+        for window_ordinal, active in enumerate(window_active):
+            length = len(active)
+            margin = max(1, length // 2)
+            is_first = window_ordinal == 0
+            is_last = window_ordinal == last_window
+            for position, token_index in enumerate(active):
+                left_distance = 1.0 if is_first else min(1.0, position / margin)
+                right_distance = (
+                    1.0
+                    if is_last
+                    else min(1.0, (length - 1 - position) / margin)
+                )
+                weight = max(1e-3, min(left_distance, right_distance))
+                key = offset_list[token_index]
+                slot = key_slots.get(key)
+                if slot is None:
+                    slot = len(keys)
+                    key_slots[key] = slot
+                    keys.append(key)
+                    weight_sums.append(0.0)
+                    logit_sums.append(np.zeros(logits_array.shape[1], dtype=np.float32))
+                weight_sums[slot] += weight
+                logit_sums[slot] += logits_array[token_index] * np.float32(weight)
+        if keys:
+            order = sorted(range(len(keys)), key=lambda index: keys[index])
+            fused_logits = np.zeros(
+                (len(order), logits_array.shape[1]), dtype=np.float32
+            )
+            for destination, source in enumerate(order):
+                total = weight_sums[source]
+                if total > 0.0:
+                    fused_logits[destination] = logit_sums[source] / np.float32(total)
+            decoded = viterbi_decode_row(fused_logits, threshold, labels=label_list)
+            for source, cls in zip(order, decoded, strict=True):
+                if cls == o_idx:
+                    continue
+                span_start, span_end = keys[source]
+                mark_span(span_start, span_end)
+    else:
+        for start_boundary, end_boundary in pairwise(boundaries):
+            if end_boundary <= start_boundary:
+                continue
+            active = [
+                index
+                for index in range(start_boundary, end_boundary)
+                if not special_array[index]
+                and offset_list[index][1] > offset_list[index][0]
+            ]
+            if not active:
+                continue
+            decoded = viterbi_decode_row(
+                logits_array[active], threshold, labels=label_list
+            )
+            for token_index, cls in zip(active, decoded, strict=True):
+                if cls == o_idx:
+                    continue
+                span_start, span_end = offset_list[token_index]
+                mark_span(span_start, span_end)
     if norm_map is not None:
         if norm_text is not None:
             clear_lure_chars(norm_text, flags)
@@ -668,11 +739,17 @@ def decode_bio_row_per_window(
             ):
                 orig_flags[position] = True
         flags = orig_flags
-        bridge_zero_width_flags(text, flags)
+        if normalization == "nfkc_zw_ws_emoji":
+            bridge_stripped_flags(text, flags, include_emoji=True)
+        else:
+            bridge_zero_width_flags(text, flags)
         if norm_text is None:
             clear_lure_chars(text, flags)
     else:
-        bridge_zero_width_flags(text, flags)
+        if normalization == "nfkc_zw_ws_emoji":
+            bridge_stripped_flags(text, flags, include_emoji=True)
+        else:
+            bridge_zero_width_flags(text, flags)
         clear_lure_chars(text, flags)
     return spans_from_flags(text, flags)
 
@@ -695,6 +772,7 @@ class TypedBioLinearHead:
         eps: float = 1e-5,
         threshold_semantics: str = "force_o_below",
         per_window_decode: bool = True,
+        window_fusion: str = "union",
     ):
         if labels is None:
             label_list = list(BIO_LABELS)
@@ -750,8 +828,11 @@ class TypedBioLinearHead:
                 )
             hidden_dim = input_dim
         normalization = str(normalization or "none")
-        if normalization not in {"none", "nfkc_zw_ws"}:
+        if normalization not in {"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"}:
             raise ValueError(f"unknown normalization mode: {normalization}")
+        window_fusion = str(window_fusion or "union")
+        if window_fusion not in {"union", "center_logit"}:
+            raise ValueError(f"unknown window fusion mode: {window_fusion}")
         threshold_semantics = str(threshold_semantics or "force_o_below")
         if threshold_semantics != "force_o_below":
             raise ValueError(
@@ -783,6 +864,7 @@ class TypedBioLinearHead:
         self.threshold_semantics = threshold_semantics
         self.eps = eps_value
         self.per_window_decode = bool(per_window_decode)
+        self.window_fusion = window_fusion
 
     @classmethod
     def from_state_dict(cls, state_dict, config=None, hidden_dim: int | None = None):
@@ -804,6 +886,14 @@ class TypedBioLinearHead:
         temperature = config.get("temperature", 1.0)
         if temperature is None:
             temperature = 1.0
+        normalization = config.get("normalization") or "none"
+        env_normalization = os.environ.get("JEVLIKE_MASK_NORMALIZATION", "").strip()
+        if env_normalization:
+            normalization = env_normalization
+        window_fusion = config.get("window_fusion") or "union"
+        env_window_fusion = os.environ.get("JEVLIKE_WINDOW_FUSION", "").strip()
+        if env_window_fusion:
+            window_fusion = env_window_fusion
         return cls(
             weight,
             bias,
@@ -811,12 +901,13 @@ class TypedBioLinearHead:
             feature_mode=feature_mode,
             feature_layers=feature_layers,
             hidden_dim=resolved_hidden,
-            normalization=config.get("normalization") or "none",
+            normalization=normalization,
             temperature=temperature,
             threshold=config.get("mask_threshold", 0.5),
             eps=eps,
             threshold_semantics=config.get("threshold_semantics") or "force_o_below",
             per_window_decode=bool(config.get("per_window_decode", True)),
+            window_fusion=window_fusion,
         )
 
     @classmethod
@@ -920,6 +1011,7 @@ class TypedBioLinearHead:
         special=None,
         norm_map: list[tuple[int, int]] | None = None,
         norm_len: int | None = None,
+        normalization: str | None = None,
     ) -> list[dict]:
         threshold_value = self.threshold if threshold is None else float(threshold)
         scaled = self.apply_temperature(raw_logits)
@@ -933,4 +1025,6 @@ class TypedBioLinearHead:
             special=special,
             norm_map=norm_map,
             norm_len=norm_len,
+            normalization=normalization or self.normalization,
+            window_fusion=self.window_fusion,
         )

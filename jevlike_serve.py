@@ -523,6 +523,9 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     config = dict(head_meta.get("config") or {})
     if not config.get("head_type") and head_meta.get("head_type"):
         config["head_type"] = head_meta.get("head_type")
+    for key in ("normalization", "window_fusion"):
+        if config.get(key) is None and head_meta.get(key) is not None:
+            config[key] = head_meta.get(key)
     is_bio = _is_typed_bio_config(config)
     if config.get("hf_model") and config["hf_model"] != encoder:
         print(
@@ -903,6 +906,41 @@ def _plan_mask_window_chunks(
     return chunks
 
 
+_BIO_NORMALIZATION_MODES = frozenset({"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"})
+_BIO_WINDOW_FUSION_MODES = frozenset({"union", "center_logit"})
+
+
+def resolve_mask_context_tokens() -> int:
+    raw = os.environ.get("JEVLIKE_CONTEXT_TOKENS")
+    if raw is not None and str(raw).strip():
+        return max(8, int(str(raw).strip()))
+    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
+        return max(8, int(_MASK_CFG["context_tokens"]))
+    return 96
+
+
+def resolve_bio_normalization(head=None) -> str:
+    raw = os.environ.get("JEVLIKE_MASK_NORMALIZATION")
+    if raw is not None and str(raw).strip():
+        mode = str(raw).strip()
+    else:
+        mode = getattr(head, "normalization", "none") or "none"
+    if mode not in _BIO_NORMALIZATION_MODES:
+        raise ValueError(f"unknown normalization mode: {mode}")
+    return mode
+
+
+def resolve_bio_window_fusion(head=None) -> str:
+    raw = os.environ.get("JEVLIKE_WINDOW_FUSION")
+    if raw is not None and str(raw).strip():
+        mode = str(raw).strip()
+    else:
+        mode = getattr(head, "window_fusion", "union") or "union"
+    if mode not in _BIO_WINDOW_FUSION_MODES:
+        raise ValueError(f"unknown window fusion mode: {mode}")
+    return mode
+
+
 def _bio_normalize_text(text, normalization: str):
     from pii_mask_norm import normalize_text_with_map, sanitize_surrogates
 
@@ -916,6 +954,8 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
 
     from pii_mask_head import decode_bio_row_per_window
 
+    normalization = resolve_bio_normalization(head)
+    window_fusion = resolve_bio_window_fusion(head)
     results: list[list[dict]] = []
     for item in prepared:
         first_window = item["first_window"]
@@ -947,6 +987,8 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
             norm_map=item["norm_map"],
             norm_len=len(item["norm_map"]),
             norm_text=item.get("normalized_text"),
+            normalization=normalization,
+            window_fusion=window_fusion,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans))
     return results
@@ -962,17 +1004,26 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
 
     tokenizer = _TOKENIZER
     head = _MASK_HEAD
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     padding_side = getattr(tokenizer, "padding_side", "right")
-    normalization = getattr(head, "normalization", "none") or "none"
+    normalization = resolve_bio_normalization(head)
 
     prepared = []
     windows = []
     for text in texts:
         safe_text, normalized_text, norm_map = _bio_normalize_text(text, normalization)
+        if not normalized_text:
+            prepared.append(
+                {
+                    "safe_text": safe_text,
+                    "normalized_text": normalized_text,
+                    "norm_map": norm_map,
+                    "first_window": len(windows),
+                    "window_count": 0,
+                }
+            )
+            continue
         encoded_windows = tokenizer.encode_windows(normalized_text, limit, stride)
         n_windows = len(encoded_windows)
         if n_windows > _MAX_MASK_WINDOWS:
@@ -1052,17 +1103,26 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
 
     tokenizer = _TOKENIZER
     head = _MASK_HEAD
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     padding_side = getattr(tokenizer, "padding_side", "right")
-    normalization = getattr(head, "normalization", "none") or "none"
+    normalization = resolve_bio_normalization(head)
 
     prepared = []
     windows = []
     for text in texts:
         safe_text, normalized_text, norm_map = _bio_normalize_text(text, normalization)
+        if not normalized_text:
+            prepared.append(
+                {
+                    "safe_text": safe_text,
+                    "normalized_text": normalized_text,
+                    "norm_map": norm_map,
+                    "first_window": len(windows),
+                    "window_count": 0,
+                }
+            )
+            continue
         encoded = tokenizer(
             normalized_text,
             truncation=True,
@@ -1191,9 +1251,7 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
     )
 
     tokenizer = _TOKENIZER
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
     keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
@@ -1320,9 +1378,7 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
     )
 
     tokenizer = _TOKENIZER
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
     keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
