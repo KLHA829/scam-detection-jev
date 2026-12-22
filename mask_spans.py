@@ -297,7 +297,7 @@ _DATE_NUMBER = r"(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})"
 _MONTH_DAY = rf"{_DATE_NUMBER}\s*月(?:\s*(?:{_DATE_NUMBER}|初[一二三四五六七八九十])(?:\s*[日號号])?)?"
 _MONTH_EN = (
     r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
-    r"|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 )
 _DAY_EN = r"\d{1,2}(?:st|nd|rd|th)?"
 _BIRTH_VALUE = (
@@ -375,6 +375,364 @@ _FIELD_RULES = (
     ("address", _ADDRESS),
     ("address", _LATIN_ADDRESS),
 )
+
+# --- Deterministic high-precision verifiers (live additions) -----------------
+_HKID_RE = re.compile(
+    r"^[ \t]*([A-Za-z]{1,2})[ \t]*([0-9]{6})[ \t]*(?:\([ \t]*([0-9A-Za-z])[ \t]*\)|([0-9A-Za-z]))[ \t]*$"
+)
+
+
+def is_valid_hkid(raw: str) -> bool:
+    """Validate a Hong Kong Identity Card number with its weighted mod-11 check digit."""
+    if not isinstance(raw, str):
+        return False
+    match = _HKID_RE.fullmatch(raw)
+    if not match:
+        return False
+    letters, digits = match.group(1).upper(), match.group(2)
+    check = match.group(3) or match.group(4)
+    if check is None:
+        return False
+    check = check.upper()
+    if check == "A":
+        check_value = 10
+    elif check.isdigit():
+        check_value = int(check)
+    else:
+        return False
+    if len(letters) == 1:
+        total = 36 * 9 + (ord(letters[0]) - 55) * 8
+    else:
+        total = (ord(letters[0]) - 55) * 9 + (ord(letters[1]) - 55) * 8
+    for digit, weight in zip(digits, (7, 6, 5, 4, 3, 2), strict=True):
+        total += int(digit) * weight
+    total += check_value
+    return total % 11 == 0
+
+
+def is_valid_luhn_card(raw: str) -> bool:
+    """Validate a 13-19 digit payment card number with the Luhn checksum."""
+    if not isinstance(raw, str):
+        return False
+    body = raw.strip()
+    if not body or body[0] == "+":
+        return False
+    if not re.fullmatch(r"[0-9](?:[0-9 -]*[0-9])?", body):
+        return False
+    if re.search(r"[ -]{2,}", body):
+        return False
+    digits = body.replace(" ", "").replace("-", "")
+    if not 13 <= len(digits) <= 19:
+        return False
+    if digits[0] not in "23456":
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        value = int(char)
+        if index % 2 == 1:
+            value *= 2
+            if value > 9:
+                value -= 9
+        total += value
+    return total % 10 == 0
+
+
+_REAL_TLDS = frozenset(
+    {
+        "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name",
+        "pro", "mobi", "asia", "tel", "travel", "jobs", "cat", "coop", "aero",
+        "museum", "post", "xxx", "hk", "cn", "tw", "mo", "uk", "us", "ca", "au",
+        "nz", "sg", "my", "jp", "kr", "in", "id", "ph", "th", "vn", "de", "fr",
+        "it", "es", "nl", "be", "ch", "at", "se", "no", "dk", "fi", "ie", "pt",
+        "pl", "ru", "ua", "tr", "il", "ae", "sa", "za", "br", "mx", "ar", "cl",
+        "io", "co", "me", "tv", "ai", "app", "dev", "xyz", "online", "site",
+        "top", "club", "shop", "store", "email", "tech", "cloud", "link",
+        "live", "life", "world", "today", "news", "bank", "cc",
+    }
+)
+
+_HKID_CANDIDATE_RE = re.compile(
+    _W_BEFORE
+    + r"[A-Z]{1,2}[0-9]{6}[ \t]*(?:\([ \t]*[0-9A][ \t]*\)|[0-9A])"
+    + _W_AFTER,
+    re.I,
+)
+
+_EMAIL_STRICT_RE = re.compile(
+    _W_BEFORE
+    + r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+    + _W_AFTER,
+)
+
+_OBF_AT = r"[ \t]*(?:\([ \t]*at[ \t]*\)|\[[ \t]*at[ \t]*\]|\{[ \t]*at[ \t]*\})[ \t]*"
+_OBF_DOT = r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*"
+_OBFUSCATED_EMAIL_RE = re.compile(
+    _W_BEFORE
+    + r"[A-Za-z0-9._%+-]+"
+    + _OBF_AT
+    + r"[A-Za-z0-9-]+(?:"
+    + _OBF_DOT
+    + r"[A-Za-z0-9-]+)*"
+    + _OBF_DOT
+    + r"[A-Za-z]{2,}"
+    + _W_AFTER,
+    re.I,
+)
+
+_HANDLE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_]{1,}(?:\.[A-Za-z0-9_]+)*"
+)
+
+_HK_INTL_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_+])\+852[ \t-]*(?:[2-9][0-9]{3}[ \t-]?[0-9]{4})(?![A-Za-z0-9_])"
+)
+_CN_INTL_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_+])\+86[ \t-]*(?:"
+    r"1[3-9][0-9](?:[ \t-]?[0-9]{4}){2}"
+    r"|[1-9][0-9]{1,2}[ \t-]?[0-9]{3,4}[ \t-]?[0-9]{4}"
+    r")(?![A-Za-z0-9_])"
+)
+_GENERIC_INTL_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_+])\+(?!(?:852|86))[1-9][0-9]{0,2}"
+    r"(?:[0-9]{4,12}|(?:[ \t-]?\(?[0-9]{1,4}\)?){2,3})"
+    r"(?![A-Za-z0-9_])"
+)
+
+_PHONE_CUE = (
+    r"(?:手提電話|手機號碼|手機|手提|聯絡電話|聯絡|聯繫電話|聯繫|電話"
+    r"|whatsapp|wechat|微信)"
+)
+_PHONE_CUE_RE = re.compile(
+    _PHONE_CUE
+    + r"[^0-9\n。！？!?；;，,]{1,20}?"
+    + r"([2-9](?:[ \t-]*[0-9]){7})"
+    + r"(?![ \t-]*[0-9])",
+    re.I,
+)
+
+_ACCOUNT_CUE = (
+    r"(?:中銀戶口|銀行戶口|戶口|户口|帳號|账号|帳戶|账户|卡號|卡号"
+    r"|轉數快|转数快|[Ff][Pp][Ss]|[Pp]ay[Mm]e|a/c(?:[ \t]*no\.?)?"
+    r"|account(?:[ \t]*(?:no\.?|number))?)"
+)
+_ACCOUNT_FILLER = (
+    r"(?:[ \t]*(?:[:：=]|[轉转]數快|[Ff][Pp][Ss]|[Pp]ay[Mm]e|號碼|号码|ID|id)){0,3}[ \t]*"
+)
+_ACCOUNT_CUE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    + _ACCOUNT_CUE
+    + r"(?![A-Za-z0-9])"
+    + _ACCOUNT_FILLER
+    + r"([0-9]{4}[ \t]+[0-9]{4}|[0-9]+(?:-[0-9]+)*)"
+    + r"(?![0-9-])",
+    re.I,
+)
+
+_CARD_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_+])(?:[0-9][ -]?){12,18}[0-9](?![0-9A-Za-z_])"
+)
+_CARD_REJECT_CONTEXT_RE = re.compile(
+    r"(?:訂單(?:編號)?|單號|編號|取件碼|包裹(?:編號)?|快遞(?:編號)?|追蹤(?:編號)?"
+    r"|參考編號|預約(?:編號)?|交易(?:編號)?|發票|收據"
+    r"|order(?:[ \t]*(?:no\.?|number))?|booking|reference|parcel|tracking"
+    r"|pickup[ \t]*code|invoice|receipt|transaction|ref)"
+    r"[ \t]*[:：#]?[ \t]*$",
+    re.I,
+)
+
+
+def _add_span(spans: list[dict], start: int, end: int, label: str) -> None:
+    if end > start:
+        spans.append({"start": start, "end": end, "label": label})
+
+
+def _obfuscated_tld(text: str) -> str:
+    tail = re.split(r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*", text, flags=re.I)[-1]
+    return tail.strip().lower()
+
+
+def find_high_precision_spans(text: str) -> list[dict]:
+    """Find structurally unambiguous PII checked by math or explicit cues."""
+    body = "" if text is None else str(text)
+    if not body:
+        return []
+    folded = body.translate(_WIDTH_FOLD)
+    spans: list[dict] = []
+
+    for match in _HKID_CANDIDATE_RE.finditer(folded):
+        if is_valid_hkid(match.group(0)):
+            _add_span(spans, match.start(), match.end(), "id")
+
+    for pattern in (_EMAIL_STRICT_RE, _OBFUSCATED_EMAIL_RE):
+        for match in pattern.finditer(folded):
+            if pattern is _OBFUSCATED_EMAIL_RE and _obfuscated_tld(match.group(0)) not in _REAL_TLDS:
+                continue
+            _add_span(spans, match.start(), match.end(), "email")
+
+    for pattern in (_HK_INTL_PHONE_RE, _CN_INTL_PHONE_RE, _GENERIC_INTL_PHONE_RE):
+        for match in pattern.finditer(folded):
+            digits = re.sub(r"[^0-9]", "", match.group(0))
+            if 8 <= len(digits) <= 15:
+                _add_span(spans, match.start(), match.end(), "phone")
+
+    for match in _PHONE_CUE_RE.finditer(folded):
+        if match.group(1) is not None:
+            _add_span(spans, match.start(1), match.end(1), "phone")
+
+    for match in _ACCOUNT_CUE_RE.finditer(folded):
+        if match.group(1) is not None:
+            digits = re.sub(r"[^0-9]", "", match.group(1))
+            if 8 <= len(digits) <= 18:
+                _add_span(spans, match.start(1), match.end(1), "account")
+
+    for match in _CARD_CANDIDATE_RE.finditer(folded):
+        if not is_valid_luhn_card(match.group(0)):
+            continue
+        start, end = match.span()
+        if any(start < span["end"] and end > span["start"] for span in spans):
+            continue
+        prefix = folded[max(0, start - 48) : start]
+        if _CARD_REJECT_CONTEXT_RE.search(prefix):
+            continue
+        _add_span(spans, start, end, "card")
+
+    return merge_mask_spans(spans)
+
+
+# --- Atomic boundary snapping ------------------------------------------------
+_CN_DATE_TOKEN_RE = re.compile(rf"(?<!\d){_YEAR}\s*年(?:\s*{_MONTH_DAY})?")
+_NUMERIC_DATE_TOKEN_RE = re.compile(
+    r"(?<![\d.])(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./](?:\d{4}|\d{2}))(?![\d.])"
+)
+_EN_DATE_TOKEN_RE = re.compile(
+    rf"(?<![A-Za-z0-9])(?:{_DAY_EN}[ \t]+{_MONTH_EN}[ \t]+\d{{4}}"
+    rf"|{_MONTH_EN}[ \t]+{_DAY_EN}(?:,[ \t]*|[ \t]*，[ \t]*|[ \t]+)\d{{4}})(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def _token_spans(text: str, patterns) -> list[tuple[int, int]]:
+    tokens = []
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            tokens.append((match.start(), match.end()))
+    return tokens
+
+
+def _inside_any(span: dict, tokens: list[tuple[int, int]]) -> tuple[int, int] | None:
+    start, end = span["start"], span["end"]
+    best = None
+    for token_start, token_end in tokens:
+        if token_start <= start and end <= token_end and (start, end) != (token_start, token_end):
+            if best is None or (token_end - token_start) < (best[1] - best[0]):
+                best = (token_start, token_end)
+    return best
+
+
+def _expand_numeric_boundaries(text: str, start: int, end: int) -> tuple[int, int]:
+    length = len(text)
+
+    def is_digit(index: int) -> bool:
+        return 0 <= index < length and "0" <= text[index] <= "9"
+
+    def is_sep(index: int) -> bool:
+        return 0 <= index < length and text[index] in (" ", "\t", "-")
+
+    if start < end and is_digit(start):
+        while start > 0:
+            if is_digit(start - 1):
+                start -= 1
+            elif is_sep(start - 1) and is_digit(start - 2):
+                start -= 1
+            else:
+                break
+    if start < end and is_digit(end - 1):
+        while end < length:
+            if is_digit(end):
+                end += 1
+            elif is_sep(end) and is_digit(end + 1):
+                end += 1
+            else:
+                break
+    return start, end
+
+
+def _apply_lure_guard(text: str, spans: list[dict]) -> list[dict]:
+    if not spans:
+        return []
+    from pii_mask_head import clear_lure_chars
+
+    flags = [False] * len(text)
+    labels: list[str] = [""] * len(text)
+    protected = [False] * len(text)
+    for span in spans:
+        start = max(0, int(span["start"]))
+        end = min(len(text), int(span["end"]))
+        label = span.get("label") or "pii"
+        for index in range(start, end):
+            flags[index] = True
+            if not labels[index]:
+                labels[index] = label
+            if label in ("email", "url"):
+                protected[index] = True
+    clear_lure_chars(text, flags)
+    for index, keep in enumerate(protected):
+        if keep:
+            flags[index] = True
+    out: list[dict] = []
+    index = 0
+    while index < len(text):
+        if flags[index]:
+            end = index + 1
+            while end < len(text) and flags[end]:
+                end += 1
+            out.append({"start": index, "end": end, "label": labels[index] or "pii"})
+            index = end
+        else:
+            index += 1
+    return out
+
+
+def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
+    """Expand model spans clipping an atomic identifier/date/email token."""
+    body = "" if text is None else str(text)
+    if not body or not spans:
+        return []
+    folded = body.translate(_WIDTH_FOLD)
+    email_tokens = _token_spans(folded, (_EMAIL_STRICT_RE, _OBFUSCATED_EMAIL_RE))
+    date_tokens = _token_spans(folded, (_CN_DATE_TOKEN_RE, _NUMERIC_DATE_TOKEN_RE, _EN_DATE_TOKEN_RE))
+    handle_tokens = _token_spans(folded, (_HANDLE_TOKEN_RE,))
+
+    snapped: list[dict] = []
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        start, end = span.get("start"), span.get("end")
+        if not isinstance(start, int) or not isinstance(end, int):
+            continue
+        start = max(0, start)
+        end = min(len(folded), end)
+        if end <= start:
+            continue
+        item = dict(span)
+        semantic = False
+        for tokens in (email_tokens, date_tokens, handle_tokens):
+            contained = _inside_any({"start": start, "end": end}, tokens)
+            if contained is not None:
+                start, end = contained
+                semantic = True
+                break
+        if not semantic:
+            start, end = _expand_numeric_boundaries(folded, start, end)
+        item["start"], item["end"] = start, end
+        snapped.append(item)
+    snapped = merge_mask_spans(snapped)
+    snapped = _apply_lure_guard(folded, snapped)
+    return _drop_order_reference_spans(folded, snapped)
+
+
 # Fold full-width ASCII 1:1 so offsets stay valid; keep U+FF0C (，) as a clause
 # delimiter so dates like "1952-09-08，18歲" do not trigger the decimal guard.
 _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 0xFF0C}
@@ -383,12 +741,16 @@ _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 
 def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:
     """Union explicit fields with successful head output before converting offsets."""
     folded = text.translate(_WIDTH_FOLD)
+    spans = snap_atomic_span_boundaries(folded, model_spans or [])
+    spans.extend(find_high_precision_spans(folded))
     extra = []
     for label, pattern in _FIELD_RULES:
         extra.extend(_spans_from_regex(folded, pattern, label, 1))
-    if extra:
-        model_spans = merge_mask_spans(model_spans + _drop_order_reference_spans(folded, extra))
-    return _to_utf16_spans(text, model_spans)
+    spans.extend(extra)
+    spans = merge_mask_spans(spans)
+    spans = _apply_lure_guard(folded, spans)
+    spans = _drop_order_reference_spans(folded, spans)
+    return _to_utf16_spans(text, merge_mask_spans(spans))
 
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")

@@ -539,12 +539,182 @@ class ExplicitFieldTests(unittest.TestCase):
             "公司全名：陳家記，機構英文名：Golden Star，Name: Golden Holdings",
             "Name: Apex Trading Co., Ltd.\nName: HK Postal Department\nName: ABC Corporation",
             "Company Name: Golden Star\nAddress: See the website, reference 20260515",
-            "公司地址：九龍展覽中心，地址：請見網站，電郵地址：help@example.org",
+            "公司地址：九龍展覽中心，地址：請見網站，電郵地址：請用表格",
             "我住喺香港，地址：訂單編號 19520908，會喺 5月8號送到",
             "記住喺九龍勝利道18號集合",
             "https://www.hsbc.com.hk/ 驗證碼 FPS WhatsApp 轉數快",
         ):
             with self.subTest(text=text):
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+
+class HighPrecisionVerifierTests(unittest.TestCase):
+    def _covered_labels(self, text):
+        return [
+            (text[span["start"] : span["end"]], span["label"])
+            for span in serve.find_high_precision_spans(text)
+        ]
+
+    def _snap(self, text, part, label="model"):
+        start = text.index(part)
+        spans = serve.snap_atomic_span_boundaries(
+            text, [{"start": start, "end": start + len(part), "label": label}]
+        )
+        return [(text[span["start"] : span["end"]], span["label"]) for span in spans]
+
+    def test_hkid_check_digit_validation(self):
+        for raw in (
+            "A123456(3)",
+            "A1234563",
+            "A123456 (3)",
+            "AB123456(9)",
+            "ab123456(9)",
+            "AB000005(A)",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(serve.is_valid_hkid(raw))
+        for raw in (
+            "A123456(7)",
+            "AB123456(A)",
+            "SF7788990011",
+            "A12345(3)",
+            "123456(3)",
+            "",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(serve.is_valid_hkid(raw))
+
+    def test_luhn_card_validation(self):
+        for raw in (
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "5555 5555 5555 4444",
+            "3782 822463 10005",
+            "6011 1111 1111 1117",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(serve.is_valid_luhn_card(raw))
+        for raw in (
+            "4111 1111 1111 1112",
+            "8839201947",
+            "1234567890123",
+            "+852 6123 4567",
+            "0000 0000 0000 0000",
+            "1111 1111 1111 1111",
+            "SF7788990011",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(serve.is_valid_luhn_card(raw))
+
+    def test_high_precision_ids_cards_and_emails(self):
+        cases = (
+            ("身份證 A123456(3)", "A123456(3)", "id"),
+            ("身份證 AB000005(A)", "AB000005(A)", "id"),
+            ("信用卡 4111 1111 1111 1111", "4111 1111 1111 1111", "card"),
+            ("信用卡 5555-5555-5555-4444", "5555-5555-5555-4444", "card"),
+            ("電郵 kelvin_cheung@example.com 請回覆", "kelvin_cheung@example.com", "email"),
+            (
+                "聯絡 kelvin_cheung (at) example (dot) hk 多謝",
+                "kelvin_cheung (at) example (dot) hk",
+                "email",
+            ),
+            ("聯絡 user [at] example [dot] com", "user [at] example [dot] com", "email"),
+        )
+        for text, value, label in cases:
+            with self.subTest(text=text):
+                self.assertIn((value, label), self._covered_labels(text))
+
+        self.assertEqual(self._covered_labels("訂單編號 4111111111111111"), [])
+        self.assertEqual(self._covered_labels("meet (at) park (dot) good"), [])
+        self.assertEqual(self._covered_labels("信用卡 4111 1111 1111 1112"), [])
+
+    def test_high_precision_phones_and_accounts(self):
+        cases = (
+            ("電話 +852 6123 4567", "+852 6123 4567", "phone"),
+            ("手機 +86 138 0013 8000", "+86 138 0013 8000", "phone"),
+            ("call +44 20 7946 0958", "+44 20 7946 0958", "phone"),
+            ("我個手機 9 7 5 7 9 4 9 6", "9 7 5 7 9 4 9 6", "phone"),
+            ("FPS 轉數快 1029384756", "1029384756", "account"),
+            ("中銀戶口 012-883-9201947", "012-883-9201947", "account"),
+            ("銀行戶口：012-883-9201947", "012-883-9201947", "account"),
+        )
+        for text, value, label in cases:
+            with self.subTest(text=text):
+                self.assertIn((value, label), self._covered_labels(text))
+
+        self.assertEqual(self._covered_labels("普通訊息 9 7 5 7 9 4 9 6"), [])
+        self.assertEqual(self._covered_labels("地址 012-883-9201947"), [])
+
+    def test_atomic_boundary_snap_expands_digits_dates_emails_and_handles(self):
+        cases = (
+            ("卡號 9788 2210", "9788 221", [("9788 2210", "model")]),
+            ("卡嘅 CVV 係 739", "73", [("739", "model")]),
+            ("中銀戶口 012-883-9201947", "012", [("012-883-9201947", "model")]),
+            ("生日係 1961年4月7日", "1961年4月", [("1961年4月7日", "model")]),
+            ("生日 1952-09-08", "09-08", [("1952-09-08", "model")]),
+            ("Born 15th December 1952", "15th", [("15th December 1952", "model")]),
+            ("Born 15th December 1952", "December", [("15th December 1952", "model")]),
+            (
+                "Email kelvin_cheung@example.com ok",
+                "kelvin_cheung",
+                [("kelvin_cheung@example.com", "model")],
+            ),
+            (
+                "Email kelvin_cheung (at) example (dot) hk ok",
+                "example",
+                [("kelvin_cheung (at) example (dot) hk", "model")],
+            ),
+            ("Contact @john_doe now", "@john", [("@john_doe", "model")]),
+            ("Contact @john_doe now", "john_doe", [("@john_doe", "model")]),
+        )
+        for text, part, expected in cases:
+            with self.subTest(text=text, part=part):
+                self.assertEqual(self._snap(text, part), expected)
+
+    def test_atomic_boundary_snap_stops_before_units_and_guards_order_and_lure(self):
+        self.assertEqual(self._snap("用咗 80%", "8"), [("80", "model")])
+        self.assertEqual(self._snap("等 48小時後", "4"), [("48", "model")])
+        self.assertEqual(self._snap("739室", "73"), [("739", "model")])
+        self.assertEqual(self._snap("張明91234567", "張明"), [("張明", "model")])
+        self.assertEqual(self._snap("訂單編號 8839201947", "8839"), [])
+        self.assertEqual(
+            self._snap("驗證碼 123456 請小心", "123"),
+            [("123456", "model")],
+        )
+
+    def test_finalize_uses_snapped_and_verified_spans_with_utf16_offsets(self):
+        text = "😀 身份證 A123456(3)，卡 9788 2210"
+        partial_start = text.index("9788 221")
+        spans = serve._finalize_mask_spans(
+            text, [{"start": partial_start, "end": partial_start + len("9788 221"), "label": "model"}]
+        )
+        data = text.encode("utf-16-le")
+        covered = [data[2 * span["start"] : 2 * span["end"]].decode("utf-16-le") for span in spans]
+        self.assertEqual(covered, ["A123456(3)", "9788 2210"])
+        self.assertEqual(spans[0], {"start": 7, "end": 17, "label": "id"})
+        self.assertEqual(spans[1]["start"], partial_start + 1)
+
+    def test_finalize_masks_only_email_address_value(self):
+        text = "公司地址：九龍展覽中心，地址：請見網站，電郵地址：help@example.org"
+        spans = serve._finalize_mask_spans(text, [])
+        self.assertEqual(
+            [(text[span["start"] : span["end"]], span["label"]) for span in spans],
+            [("help@example.org", "email")],
+        )
+
+    def test_deterministic_hard_negatives_stay_completely_unmasked(self):
+        for text in (
+            "順豐速運：包裹已到荃灣自取點，取件碼 4821，48小時內取",
+            "快遞通知：你嘅包裹編號 SF7788990011 已到自取點",
+            "csl 提示：你的流動數據已用咗 80%，可以打 *111# 查詢。",
+            "入境事務處：預約換證日期 2026-08-19，地址 灣仔入境事務大樓",
+            "家庭群組：星期日拜山，朝早八點喺荃灣地鐵站等，記得帶遮",
+            "入學日期：1962-11-08，帶齊文件",
+            "Room 739",
+            "訂單編號 8839201947",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
                 self.assertEqual(serve._finalize_mask_spans(text, []), [])
 
 
