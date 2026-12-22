@@ -40,8 +40,12 @@ from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     _sanitize_surrogates,
     _to_utf16_spans,
     _url_spans,
+    find_high_precision_spans,
     find_mask_spans,
+    is_valid_hkid,
+    is_valid_luhn_card,
     merge_mask_spans,
+    snap_atomic_span_boundaries,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -179,6 +183,7 @@ def _onnx_encoder_cache_valid(
     encoder_id: str,
     feature_mode: str = "last",
     feature_layers: int = 0,
+    source_encoder_id: str | None = None,
 ) -> bool:
     from pii_mask_head import onnx_encoder_cache_valid
 
@@ -187,6 +192,7 @@ def _onnx_encoder_cache_valid(
         encoder_id,
         feature_mode=feature_mode,
         feature_layers=feature_layers,
+        source_encoder_id=source_encoder_id,
     )
 
 
@@ -406,6 +412,35 @@ def _is_typed_bio_config(config) -> bool:
     return str((config or {}).get("head_type") or "") == "typed_bio_linear_viterbi"
 
 
+def _is_bio_crf_config(config) -> bool:
+    from pii_mask_head import is_bio_crf_head_type
+
+    return is_bio_crf_head_type((config or {}).get("head_type"))
+
+
+def _is_bio_config(config) -> bool:
+    return _is_typed_bio_config(config) or _is_bio_crf_config(config)
+
+
+def _has_lora_onnx_metadata(config: dict, head_meta: dict | None = None) -> bool:
+    if (config or {}).get("base_encoder"):
+        return True
+    cache_id = str((head_meta or {}).get("encoder_cache_id") or "")
+    return "#lora:" in cache_id
+
+
+def _resolve_onnx_encoder_source(config: dict, head_meta: dict | None = None) -> str:
+    env_encoder = os.environ.get("JEVLIKE_ENCODER") or os.environ.get("JEVLIKE_HF_MODEL")
+    if env_encoder:
+        return env_encoder
+    merged = dict(config or {})
+    if _has_lora_onnx_metadata(merged, head_meta):
+        base_encoder = merged.get("base_encoder")
+        if base_encoder:
+            return str(base_encoder)
+    return str(merged.get("hf_model") or DEFAULT_ENCODER)
+
+
 def _bio_encoder_feature_settings(
     config: dict,
     enc_dir: Path | None = None,
@@ -415,14 +450,24 @@ def _bio_encoder_feature_settings(
     merged = dict(config or {})
     if not merged.get("head_type") and meta.get("head_type"):
         merged["head_type"] = meta.get("head_type")
-    if not _is_typed_bio_config(merged):
+    if not _is_bio_config(merged):
         return "last", 0
     from pii_mask_head import resolve_bio_feature_mode
 
-    for key in ("feature_mode", "feature_layers", "input_dim", "hidden_dim"):
+    for key in (
+        "feature_mode",
+        "feature_layers",
+        "input_dim",
+        "hidden_dim",
+        "encoder_hidden_dim",
+    ):
         if merged.get(key) is None and meta.get(key) is not None:
             merged[key] = meta.get(key)
-    if merged.get("hidden_dim") is None and meta.get("hidden_size") is not None:
+    if (
+        merged.get("hidden_dim") is None
+        and merged.get("encoder_hidden_dim") is None
+        and meta.get("hidden_size") is not None
+    ):
         merged["hidden_dim"] = meta.get("hidden_size")
     hidden_size = None
     if enc_dir is not None:
@@ -480,35 +525,36 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     head_npz, head_json = _head_cache_paths(cache_dir, path)
     head_meta = _read_json_file(head_json)
     config = dict(head_meta.get("config") or {}) if head_meta else {}
-    encoder = (
-        os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
-        or config.get("hf_model")
-        or DEFAULT_ENCODER
+    encoder = _resolve_onnx_encoder_source(config, head_meta)
+    cache_encoder_id = str(head_meta.get("encoder_cache_id") or encoder)
+    enc_dir = _encoder_cache_dir(cache_dir, cache_encoder_id)
+    feature_mode, feature_layers = _bio_encoder_feature_settings(
+        config, enc_dir, head_meta=head_meta
     )
-    enc_dir = _encoder_cache_dir(cache_dir, encoder)
-    feature_mode, feature_layers = _bio_encoder_feature_settings(config, enc_dir, head_meta=head_meta)
     cache_ready = (
         head_npz.is_file()
         and head_json.is_file()
         and head_meta.get("format_version") == 1
         and _onnx_encoder_cache_valid(
             enc_dir,
-            encoder,
+            cache_encoder_id,
             feature_mode=feature_mode,
             feature_layers=feature_layers,
+            source_encoder_id=encoder,
         )
     )
     if not cache_ready:
         summary = _run_onnx_export(path, cache_dir)
         encoder = summary.get("encoder_id") or encoder
-        enc_dir = Path(summary.get("encoder_dir") or _encoder_cache_dir(cache_dir, encoder))
+        cache_encoder_id = str(summary.get("encoder_cache_id") or cache_encoder_id)
+        enc_dir = Path(summary.get("encoder_dir") or _encoder_cache_dir(cache_dir, cache_encoder_id))
         head_npz = Path(summary.get("head_npz") or head_npz)
         head_json = Path(summary.get("head_json") or head_json)
 
     head_meta = _read_json_file(head_json)
     if head_meta.get("format_version") != 1:
         raise RuntimeError(f"invalid ONNX head metadata: {head_json}")
+    cache_encoder_id = str(head_meta.get("encoder_cache_id") or cache_encoder_id)
     tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
     if tokenizer_meta.get("format_version") != 1:
         raise RuntimeError(f"invalid ONNX tokenizer metadata: {enc_dir / 'tokenizer_meta.json'}")
@@ -519,7 +565,41 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     config = dict(head_meta.get("config") or {})
     if not config.get("head_type") and head_meta.get("head_type"):
         config["head_type"] = head_meta.get("head_type")
-    is_bio = _is_typed_bio_config(config)
+    is_bio_crf = _is_bio_crf_config(config)
+    if is_bio_crf:
+        for key in (
+            "head_arch",
+            "head_type",
+            "feature_mode",
+            "feature_layers",
+            "input_dim",
+            "hidden_dim",
+            "encoder_hidden_dim",
+            "labels",
+            "normalization",
+            "window_fusion",
+            "temperature",
+            "mask_threshold",
+            "threshold_semantics",
+            "illegal_score",
+            "o_index",
+            "per_window_decode",
+            "eps",
+            "feature_layer_norm_eps",
+            "head_layer_norm_eps",
+        ):
+            if config.get(key) is None and head_meta.get(key) is not None:
+                config[key] = head_meta.get(key)
+        if (
+            config.get("hidden_dim") is None
+            and config.get("encoder_hidden_dim") is None
+            and head_meta.get("hidden_size") is not None
+        ):
+            config["hidden_dim"] = head_meta.get("hidden_size")
+    for key in ("normalization", "window_fusion"):
+        if config.get(key) is None and head_meta.get(key) is not None:
+            config[key] = head_meta.get(key)
+    is_bio = _is_bio_config(config)
     if config.get("hf_model") and config["hf_model"] != encoder:
         print(
             f"[WARN] overriding checkpoint encoder {config['hf_model']} -> {encoder}",
@@ -549,7 +629,26 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         raise RuntimeError(f"corrupt ONNX head cache {head_npz}: {exc}") from exc
     head = None
     temperature = None
-    if is_bio:
+    if is_bio_crf:
+        from pii_mask_head import TypedBioCrfHead
+
+        head = TypedBioCrfHead.from_state_dict(
+            arrays,
+            config,
+            hidden_dim=meta_hidden if isinstance(meta_hidden, int) else None,
+        )
+        if not _onnx_encoder_cache_valid(
+            enc_dir,
+            cache_encoder_id,
+            feature_mode=head.feature_mode,
+            feature_layers=head.feature_layers,
+            source_encoder_id=encoder,
+        ):
+            raise IncompatibleMaskRuntimeError(
+                f"ONNX encoder cache does not match BIO-CRF head ({head.feature_mode}, layers={head.feature_layers})"
+            )
+        temperature = head.temperature
+    elif is_bio:
         from pii_mask_head import TypedBioLinearHead
 
         head = TypedBioLinearHead.from_state_dict(
@@ -559,9 +658,10 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         )
         if not _onnx_encoder_cache_valid(
             enc_dir,
-            encoder,
+            cache_encoder_id,
             feature_mode=head.feature_mode,
             feature_layers=head.feature_layers,
+            source_encoder_id=encoder,
         ):
             raise IncompatibleMaskRuntimeError(
                 f"ONNX encoder cache does not match BIO head ({head.feature_mode}, layers={head.feature_layers})"
@@ -639,7 +739,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         "encoder": encoder_adapter,
         "tokenizer": tokenizer,
         "head": head,
-        "encoder_id": tokenizer_meta.get("encoder_id") or encoder,
+        "encoder_id": tokenizer_meta.get("source_encoder_id") or tokenizer_meta.get("encoder_id") or encoder,
         "device": "cpu",
         "threshold": float(config.get("mask_threshold", 0.5)),
         "temperature": temperature,
@@ -655,7 +755,14 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     import torch
     from jevlike.model import AttentionHead
 
-    from pii_mask_head import head_state_from_checkpoint
+    from pii_mask_head import (
+        BIO_CRF_HEAD_TYPE,
+        apply_lora_state_to_encoder,
+        bio_crf_state_from_checkpoint,
+        head_state_from_checkpoint,
+        is_bio_crf_head_type,
+        typed_bio_state_from_checkpoint,
+    )
 
     torch.set_num_threads(threads)
     try:
@@ -673,15 +780,27 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     config = dict(payload.get("config") or {})
     if config.get("task") != "pii_mask":
         raise ValueError(f"{path} is not a pii_mask checkpoint")
-    head_type = str(payload.get("head_type") or config.get("head_type") or "")
+    head_type = str(
+        payload.get("head_type")
+        or config.get("head_type")
+        or payload.get("format")
+        or ""
+    )
+    lora_state = payload.get("lora_state") if isinstance(payload.get("lora_state"), dict) else None
+    is_bio_crf = is_bio_crf_head_type(head_type) or str(payload.get("format") or "") == BIO_CRF_HEAD_TYPE
+    if is_bio_crf and not config.get("head_type"):
+        config["head_type"] = head_type or BIO_CRF_HEAD_TYPE
     if head_type == "typed_bio_linear_viterbi" and not config.get("head_type"):
         config["head_type"] = head_type
-    is_bio = _is_typed_bio_config(config)
+    is_typed_bio = _is_typed_bio_config(config)
     head_state = None
     bio_head_state = None
-    if is_bio:
-        from pii_mask_head import typed_bio_state_from_checkpoint
-
+    bio_crf_state = None
+    if is_bio_crf:
+        bio_crf_state = bio_crf_state_from_checkpoint(payload)
+        temperature = config.get("temperature")
+        rank = int(config.get("rank") or 0)
+    elif is_typed_bio:
         bio_head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
         temperature = 1.0
         rank = int(config.get("rank") or 0)
@@ -690,9 +809,10 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
         head_state = head_state_from_checkpoint(payload["state_dict"])
         rank = int(config.get("rank") or 32)
 
+    env_encoder = os.environ.get("JEVLIKE_ENCODER") or os.environ.get("JEVLIKE_HF_MODEL")
     encoder = (
-        os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
+        env_encoder
+        or (config.get("base_encoder") if lora_state and is_bio_crf else None)
         or config.get("hf_model")
         or DEFAULT_ENCODER
     )
@@ -723,12 +843,26 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
             encoder_model = AutoModel.from_pretrained(encoder, low_cpu_mem_usage=True)
         except TypeError:
             encoder_model = AutoModel.from_pretrained(encoder)
+    if lora_state:
+        apply_lora_state_to_encoder(encoder_model, lora_state, config)
     if hasattr(encoder_model, "requires_grad_"):
         encoder_model.requires_grad_(False)
     encoder_model.to(device).eval()
 
     hidden = int(encoder_model.config.hidden_size)
-    if is_bio:
+    if is_bio_crf:
+        from pii_mask_head import TypedBioCrfHead
+
+        bio_head = TypedBioCrfHead.from_state_dict(
+            bio_crf_state, config, hidden_dim=hidden
+        )
+        if bio_head.hidden_dim != hidden:
+            raise IncompatibleMaskRuntimeError(
+                f"BIO-CRF head hidden_dim {bio_head.hidden_dim} does not match encoder hidden_size {hidden}"
+            )
+        temperature = bio_head.temperature
+        head = bio_head
+    elif is_typed_bio:
         from pii_mask_head import TypedBioLinearHead
 
         bio_head = TypedBioLinearHead.from_state_dict(
@@ -899,6 +1033,41 @@ def _plan_mask_window_chunks(
     return chunks
 
 
+_BIO_NORMALIZATION_MODES = frozenset({"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"})
+_BIO_WINDOW_FUSION_MODES = frozenset({"union", "center_logit"})
+
+
+def resolve_mask_context_tokens() -> int:
+    raw = os.environ.get("JEVLIKE_CONTEXT_TOKENS")
+    if raw is not None and str(raw).strip():
+        return max(8, int(str(raw).strip()))
+    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
+        return max(8, int(_MASK_CFG["context_tokens"]))
+    return 96
+
+
+def resolve_bio_normalization(head=None) -> str:
+    raw = os.environ.get("JEVLIKE_MASK_NORMALIZATION")
+    if raw is not None and str(raw).strip():
+        mode = str(raw).strip()
+    else:
+        mode = getattr(head, "normalization", "none") or "none"
+    if mode not in _BIO_NORMALIZATION_MODES:
+        raise ValueError(f"unknown normalization mode: {mode}")
+    return mode
+
+
+def resolve_bio_window_fusion(head=None) -> str:
+    raw = os.environ.get("JEVLIKE_WINDOW_FUSION")
+    if raw is not None and str(raw).strip():
+        mode = str(raw).strip()
+    else:
+        mode = getattr(head, "window_fusion", "union") or "union"
+    if mode not in _BIO_WINDOW_FUSION_MODES:
+        raise ValueError(f"unknown window fusion mode: {mode}")
+    return mode
+
+
 def _bio_normalize_text(text, normalization: str):
     from pii_mask_norm import normalize_text_with_map, sanitize_surrogates
 
@@ -912,6 +1081,8 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
 
     from pii_mask_head import decode_bio_row_per_window
 
+    normalization = resolve_bio_normalization(head)
+    window_fusion = resolve_bio_window_fusion(head)
     results: list[list[dict]] = []
     for item in prepared:
         first_window = item["first_window"]
@@ -932,6 +1103,9 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
         else:
             row_logits = np.zeros((0, head.num_classes), dtype=np.float32)
         scaled_logits = head.apply_temperature(row_logits)
+        decode_kwargs = {}
+        if hasattr(head, "decode_scaled_row"):
+            decode_kwargs["row_decoder"] = head.decode_scaled_row
         spans = decode_bio_row_per_window(
             item["safe_text"],
             offsets,
@@ -943,6 +1117,9 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
             norm_map=item["norm_map"],
             norm_len=len(item["norm_map"]),
             norm_text=item.get("normalized_text"),
+            normalization=normalization,
+            window_fusion=window_fusion,
+            **decode_kwargs,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans))
     return results
@@ -958,17 +1135,26 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
 
     tokenizer = _TOKENIZER
     head = _MASK_HEAD
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     padding_side = getattr(tokenizer, "padding_side", "right")
-    normalization = getattr(head, "normalization", "none") or "none"
+    normalization = resolve_bio_normalization(head)
 
     prepared = []
     windows = []
     for text in texts:
         safe_text, normalized_text, norm_map = _bio_normalize_text(text, normalization)
+        if not normalized_text:
+            prepared.append(
+                {
+                    "safe_text": safe_text,
+                    "normalized_text": normalized_text,
+                    "norm_map": norm_map,
+                    "first_window": len(windows),
+                    "window_count": 0,
+                }
+            )
+            continue
         encoded_windows = tokenizer.encode_windows(normalized_text, limit, stride)
         n_windows = len(encoded_windows)
         if n_windows > _MAX_MASK_WINDOWS:
@@ -1027,7 +1213,16 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
                     batch_ids[row, : item["width"]] = item["input_ids"]
                     batch_mask[row, : item["width"]] = item["attention_mask"]
             raw_hidden = _ENCODER(batch_ids, batch_mask)
-            logits = head.logits(raw_hidden)
+            if getattr(head, "head_arch", "linear") == "conv_mlp":
+                head_mask = np.zeros((len(chunk), width), dtype=bool)
+                for row, item in enumerate(chunk):
+                    if padding_side == "left":
+                        head_mask[row, width - item["width"] :] = True
+                    else:
+                        head_mask[row, : item["width"]] = True
+                logits = head.logits(raw_hidden, mask=head_mask)
+            else:
+                logits = head.logits(raw_hidden)
             for row, win_idx in enumerate(chunk_indices):
                 item = windows[win_idx]
                 if padding_side == "left":
@@ -1044,21 +1239,31 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
         return [[] for _ in texts]
     if not texts:
         return []
+    import numpy as np
     import torch
 
     tokenizer = _TOKENIZER
     head = _MASK_HEAD
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     padding_side = getattr(tokenizer, "padding_side", "right")
-    normalization = getattr(head, "normalization", "none") or "none"
+    normalization = resolve_bio_normalization(head)
 
     prepared = []
     windows = []
     for text in texts:
         safe_text, normalized_text, norm_map = _bio_normalize_text(text, normalization)
+        if not normalized_text:
+            prepared.append(
+                {
+                    "safe_text": safe_text,
+                    "normalized_text": normalized_text,
+                    "norm_map": norm_map,
+                    "first_window": len(windows),
+                    "window_count": 0,
+                }
+            )
+            continue
         encoded = tokenizer(
             normalized_text,
             truncation=True,
@@ -1158,7 +1363,16 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
                     )
                     raw_tensor = output.last_hidden_state
                 raw_hidden = raw_tensor.detach().cpu().numpy()
-                logits = head.logits(raw_hidden)
+                if getattr(head, "head_arch", "linear") == "conv_mlp":
+                    head_mask = np.zeros((len(chunk), width), dtype=bool)
+                    for row, item in enumerate(chunk):
+                        if padding_side == "left":
+                            head_mask[row, width - item["width"] :] = True
+                        else:
+                            head_mask[row, : item["width"]] = True
+                    logits = head.logits(raw_hidden, mask=head_mask)
+                else:
+                    logits = head.logits(raw_hidden)
                 for row, win_idx in enumerate(chunk_indices):
                     item = windows[win_idx]
                     if padding_side == "left":
@@ -1187,9 +1401,7 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
     )
 
     tokenizer = _TOKENIZER
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
     keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
@@ -1292,9 +1504,9 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
         return [[] for _ in texts]
     if not texts:
         return []
-    from pii_mask_head import TypedBioLinearHead
+    from pii_mask_head import TypedBioCrfHead, TypedBioLinearHead
 
-    if isinstance(_MASK_HEAD, TypedBioLinearHead):
+    if isinstance(_MASK_HEAD, (TypedBioLinearHead, TypedBioCrfHead)):
         if isinstance(_ENCODER, _OnnxEncoderAdapter) and isinstance(_TOKENIZER, _FastTokenizerAdapter):
             return _model_mask_spans_batch_bio_onnx(texts)
         return _model_mask_spans_batch_bio_torch(texts)
@@ -1316,9 +1528,7 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
     )
 
     tokenizer = _TOKENIZER
-    limit = 96
-    if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        limit = max(8, int(_MASK_CFG["context_tokens"]))
+    limit = resolve_mask_context_tokens()
     stride = max(1, limit // 2)
     mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
     keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
