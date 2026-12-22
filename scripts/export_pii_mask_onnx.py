@@ -6,6 +6,7 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -57,6 +58,12 @@ def _is_typed_bio_config(config: dict) -> bool:
     return str((config or {}).get("head_type") or "") == "typed_bio_linear_viterbi"
 
 
+def _is_bio_crf_config(config: dict) -> bool:
+    from pii_mask_head import is_bio_crf_head_type
+
+    return is_bio_crf_head_type((config or {}).get("head_type"))
+
+
 def validate_checkpoint(checkpoint: Path):
     import torch
 
@@ -67,6 +74,17 @@ def validate_checkpoint(checkpoint: Path):
     if config.get("task") != "pii_mask":
         raise ValueError(f"{checkpoint} is not a pii_mask checkpoint")
     head_type = str(payload.get("head_type") or config.get("head_type") or "")
+    payload_format = str(payload.get("format") or "")
+    from pii_mask_head import BIO_CRF_HEAD_TYPE, is_bio_crf_head_type
+
+    if is_bio_crf_head_type(head_type) or payload_format == BIO_CRF_HEAD_TYPE:
+        if not config.get("head_type"):
+            config["head_type"] = head_type or BIO_CRF_HEAD_TYPE
+        from pii_mask_head import TypedBioCrfHead, bio_crf_state_from_checkpoint
+
+        state = bio_crf_state_from_checkpoint(payload)
+        TypedBioCrfHead.from_state_dict(state, config)
+        return payload, state["config"], state
     if head_type == "typed_bio_linear_viterbi":
         if not config.get("head_type"):
             config["head_type"] = head_type
@@ -97,6 +115,7 @@ def encoder_cache_valid(
     encoder_id: str,
     feature_mode: str = "last",
     feature_layers: int = 0,
+    source_encoder_id: str | None = None,
 ) -> bool:
     from pii_mask_head import onnx_encoder_cache_valid
 
@@ -105,6 +124,7 @@ def encoder_cache_valid(
         encoder_id,
         feature_mode=feature_mode,
         feature_layers=feature_layers,
+        source_encoder_id=source_encoder_id,
     )
 
 
@@ -145,6 +165,145 @@ def _install_tree(stage: Path, target: Path) -> None:
             raise
     finally:
         shutil.rmtree(backup, ignore_errors=True)
+
+
+def _lora_state_digest(lora_state: dict, config: dict | None = None) -> str:
+    import numpy as np
+
+    cfg = dict(config or {})
+    raw_alpha = cfg.get("lora_alpha", cfg.get("alpha", 16.0))
+    raw_rank = cfg.get("lora_rank", cfg.get("rank"))
+    tensor_ranks = []
+    for key in sorted(lora_state):
+        if str(key).endswith(".lora_a"):
+            value = lora_state[key]
+            shape = getattr(value, "shape", None)
+            if shape is None:
+                shape = np.asarray(value).shape
+            if len(shape) >= 1:
+                tensor_ranks.append(int(shape[0]))
+    if raw_rank is None:
+        rank_value = tensor_ranks[0] if tensor_ranks else None
+    elif isinstance(raw_rank, bool):
+        rank_value = raw_rank
+    else:
+        try:
+            rank_value = int(raw_rank)
+        except (TypeError, ValueError):
+            rank_value = str(raw_rank)
+    if isinstance(raw_alpha, bool):
+        alpha_value = raw_alpha
+    else:
+        try:
+            alpha_value = float(raw_alpha)
+        except (TypeError, ValueError):
+            alpha_value = str(raw_alpha)
+    scale_value = None
+    if (
+        isinstance(alpha_value, float)
+        and math.isfinite(alpha_value)
+        and isinstance(rank_value, int)
+        and rank_value > 0
+    ):
+        scale_value = alpha_value / float(rank_value)
+    metadata = {
+        "lora_alpha": alpha_value,
+        "lora_rank": rank_value,
+        "lora_scale": scale_value,
+    }
+    hasher = hashlib.sha256()
+    hasher.update(
+        json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    for key in sorted(lora_state):
+        value = lora_state[key]
+        if hasattr(value, "detach"):
+            value = value.detach()
+        if hasattr(value, "cpu"):
+            value = value.cpu()
+        if hasattr(value, "numpy"):
+            value = value.numpy()
+        array = np.ascontiguousarray(np.asarray(value))
+        hasher.update(str(key).encode("utf-8"))
+        hasher.update(str(array.shape).encode("ascii"))
+        hasher.update(str(array.dtype).encode("ascii"))
+        hasher.update(array.tobytes())
+    return hasher.hexdigest()[:16]
+
+
+def _write_head_cache(
+    cache_dir: Path,
+    digest: str,
+    arrays: dict,
+    meta: dict,
+) -> tuple[Path, Path]:
+    import numpy as np
+
+    npz_path = cache_dir / "heads" / f"{digest}.npz"
+    json_path = cache_dir / "heads" / f"{digest}.json"
+    head_dir = cache_dir / "heads"
+    head_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_npz = tempfile.mkstemp(prefix=f"{digest}.", suffix=".npz.tmp", dir=head_dir)
+    os.close(fd)
+    try:
+        with open(tmp_npz, "wb") as handle:
+            np.savez(handle, **arrays)
+        os.replace(tmp_npz, npz_path)
+    finally:
+        Path(tmp_npz).unlink(missing_ok=True)
+    _replace_file(json_path, (json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+    return npz_path, json_path
+
+
+def _export_bio_crf_head(
+    cache_dir: Path,
+    checkpoint: Path,
+    config: dict,
+    head_state: dict,
+    force: bool = False,
+    hidden_dim: int | None = None,
+    encoder_cache_id: str | None = None,
+) -> tuple[Path, Path, bool]:
+    npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
+    if not force and head_cache_valid(cache_dir, checkpoint):
+        return npz_path, json_path, False
+
+    import numpy as np
+
+    from pii_mask_head import BIO_CRF_HEAD_TYPE, TypedBioCrfHead
+
+    head = TypedBioCrfHead.from_state_dict(head_state, config, hidden_dim=hidden_dim)
+    arrays = {name: np.asarray(value) for name, value in head.export_numpy_state().items()}
+    meta = {
+        "format_version": FORMAT_VERSION,
+        "head_type": BIO_CRF_HEAD_TYPE,
+        "config": config,
+        "hidden_size": int(head.hidden_dim),
+        "encoder_hidden_dim": int(head.hidden_dim),
+        "input_dim": int(head.input_dim),
+        "feature_mode": head.feature_mode,
+        "feature_layers": int(head.feature_layers),
+        "head_arch": head.head_arch,
+        "normalization": head.normalization,
+        "labels": list(head.labels),
+        "temperature": head.temperature,
+        "threshold": head.threshold,
+        "threshold_semantics": head.threshold_semantics,
+        "illegal_score": head.illegal_score,
+        "o_index": head.o_index,
+        "per_window_decode": head.per_window_decode,
+        "window_fusion": head.window_fusion,
+        "eps": head.eps,
+        "feature_layer_norm_eps": head.feature_layer_norm_eps,
+        "head_layer_norm_eps": head.head_layer_norm_eps,
+    }
+    if head.head_arch == "conv_mlp":
+        meta["head_hidden_dim"] = int(head.head_hidden_dim)
+        meta["head_kernel_size"] = int(head.kernel_size)
+    if encoder_cache_id:
+        meta["encoder_cache_id"] = encoder_cache_id
+    npz_path, json_path = _write_head_cache(cache_dir, digest, arrays, meta)
+    return npz_path, json_path, True
 
 
 def _export_bio_head(
@@ -208,7 +367,18 @@ def export_head(
     head_state: dict,
     force: bool = False,
     hidden_dim: int | None = None,
+    encoder_cache_id: str | None = None,
 ) -> tuple[Path, Path, bool]:
+    if _is_bio_crf_config(config):
+        return _export_bio_crf_head(
+            cache_dir,
+            checkpoint,
+            config,
+            head_state,
+            force,
+            hidden_dim=hidden_dim,
+            encoder_cache_id=encoder_cache_id,
+        )
     if _is_typed_bio_config(config):
         return _export_bio_head(
             cache_dir, checkpoint, config, head_state, force, hidden_dim=hidden_dim
@@ -292,15 +462,22 @@ def export_encoder(
     feature_mode: str = "last",
     feature_layers: int = 4,
     input_dim: int | None = None,
+    *,
+    source_encoder_id: str | None = None,
+    lora_state: dict | None = None,
+    lora_config: dict | None = None,
 ) -> tuple[Path, bool]:
     target = encoder_dir(cache_dir, encoder_id)
+    load_encoder_id = source_encoder_id or encoder_id
     requested_mode = str(feature_mode or "auto")
     resolved_mode = requested_mode if requested_mode in {"last", "concat"} else None
     layers = int(feature_layers or 4)
     if (
         not force
         and resolved_mode is not None
-        and encoder_cache_valid(target, encoder_id, resolved_mode, layers)
+        and encoder_cache_valid(
+            target, encoder_id, resolved_mode, layers, source_encoder_id=source_encoder_id
+        )
     ):
         return target, False
 
@@ -308,11 +485,15 @@ def export_encoder(
     import torch
     from transformers import AutoModel, AutoTokenizer, BertModel
 
-    tokenizer = AutoTokenizer.from_pretrained(encoder_id, use_fast=True)
+    tokenizer = AutoTokenizer.from_pretrained(load_encoder_id, use_fast=True)
     try:
-        model = AutoModel.from_pretrained(encoder_id, add_pooling_layer=False, low_cpu_mem_usage=True)
+        model = AutoModel.from_pretrained(load_encoder_id, add_pooling_layer=False, low_cpu_mem_usage=True)
     except TypeError:
-        model = AutoModel.from_pretrained(encoder_id, low_cpu_mem_usage=True)
+        model = AutoModel.from_pretrained(load_encoder_id, low_cpu_mem_usage=True)
+    if lora_state:
+        from pii_mask_head import apply_lora_state_to_encoder
+
+        apply_lora_state_to_encoder(model, lora_state, lora_config)
     model.eval().requires_grad_(False)
     from pii_mask_head import resolve_bio_feature_mode
 
@@ -326,7 +507,9 @@ def export_encoder(
         input_dim=input_dim,
         hidden_dim=hidden_size,
     )
-    if not force and encoder_cache_valid(target, encoder_id, resolved_mode, layers):
+    if not force and encoder_cache_valid(
+        target, encoder_id, resolved_mode, layers, source_encoder_id=source_encoder_id
+    ):
         return target, False
 
     class EncoderModule(torch.nn.Module):
@@ -399,7 +582,7 @@ def export_encoder(
         tokenizer.backend_tokenizer.save(str(stage / "tokenizer.json"))
         from pii_mask_head import encoder_source_identity
 
-        encoder_fingerprint, encoder_is_local = encoder_source_identity(encoder_id)
+        encoder_fingerprint, encoder_is_local = encoder_source_identity(load_encoder_id)
         meta = {
             "format_version": FORMAT_VERSION,
             "encoder_id": encoder_id,
@@ -409,6 +592,10 @@ def export_encoder(
             "padding_side": getattr(tokenizer, "padding_side", "right"),
             "hidden_size": hidden_size,
         }
+        if source_encoder_id:
+            meta["source_encoder_id"] = source_encoder_id
+        if lora_state:
+            meta["lora_state_digest"] = _lora_state_digest(lora_state, lora_config)
         if resolved_mode == "concat":
             meta["feature_mode"] = "concat"
             meta["feature_layers"] = layers
@@ -425,6 +612,64 @@ def export_encoder(
 def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None = None, force: bool = False) -> dict:
     _payload, config, head_state = validate_checkpoint(checkpoint)
     encoder_id = resolve_encoder_id(config, encoder_override)
+    if _is_bio_crf_config(config):
+        from pii_mask_head import TypedBioCrfHead
+
+        lora_state = _payload.get("lora_state") if isinstance(_payload, dict) else None
+        if not isinstance(lora_state, dict) or not lora_state:
+            lora_state = None
+        if (
+            lora_state
+            and not encoder_override
+            and not os.environ.get("JEVLIKE_ENCODER")
+            and not os.environ.get("JEVLIKE_HF_MODEL")
+            and config.get("base_encoder")
+        ):
+            encoder_id = str(config["base_encoder"])
+        head = TypedBioCrfHead.from_state_dict(head_state, config)
+        width = int(head.input_dim)
+        cache_encoder_id = encoder_id
+        if lora_state:
+            cache_encoder_id = f"{encoder_id}#lora:{_lora_state_digest(lora_state, config)}"
+        enc_dir, encoder_exported = export_encoder(
+            cache_dir,
+            cache_encoder_id,
+            force,
+            feature_mode=config.get("feature_mode") or "auto",
+            feature_layers=head.feature_layers,
+            input_dim=width,
+            source_encoder_id=encoder_id if lora_state else None,
+            lora_state=lora_state,
+            lora_config=config,
+        )
+        meta = json.loads((enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
+        encoder_hidden = meta.get("hidden_size")
+        npz_path, head_json, head_exported = export_head(
+            cache_dir,
+            checkpoint,
+            config,
+            head_state,
+            force,
+            hidden_dim=int(encoder_hidden) if isinstance(encoder_hidden, int) else None,
+            encoder_cache_id=cache_encoder_id if lora_state else None,
+        )
+        summary = {
+            "ok": True,
+            "checkpoint": str(checkpoint),
+            "encoder_id": encoder_id,
+            "cache_dir": str(cache_dir),
+            "encoder_dir": str(enc_dir),
+            "encoder_onnx": str(enc_dir / "encoder.onnx"),
+            "tokenizer_json": str(enc_dir / "tokenizer.json"),
+            "tokenizer_meta": meta,
+            "head_npz": str(npz_path),
+            "head_json": str(head_json),
+            "head_exported": head_exported,
+            "encoder_exported": encoder_exported,
+        }
+        if lora_state:
+            summary["encoder_cache_id"] = cache_encoder_id
+        return summary
     if _is_typed_bio_config(config):
         from pii_mask_head import resolve_bio_feature_mode, typed_bio_state_from_checkpoint
 
