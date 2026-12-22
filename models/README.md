@@ -1,19 +1,19 @@
 # 模型權重（不進 git）
 
-此目錄放 **jevlike PII 脫敏微調頭**（約 280 KB）。凍結的 Hugging Face 編碼器（`hfl/chinese-roberta-wwm-ext`，約 400 MB）**不會**放進 git，執行時由 Hub 下載。
+此目錄放 **jevlike PII 脫敏微調頭**（約 3.06 MB）。凍結的 Hugging Face 編碼器（`hfl/chinese-roberta-wwm-ext`，約 400 MB）**不會**放進 git，執行時由 Hub 下載。
 
-This folder holds the **PII mask checkpoint** only (~280 KB). The frozen encoder is **not** in git; `jevlike_serve.py` downloads it from Hugging Face Hub on first run.
+This folder holds the **PII mask checkpoint** only (~3.06 MB). The frozen encoder is **not** in git; `jevlike_serve.py` downloads it from Hugging Face Hub on first run.
 
 ## 已發布的 PII mask Release
 
 | | |
 |--|--|
-| Tag | `jevlike-pii-mask-v4-bio` |
-| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v4-bio |
-| 資產 | `jevlike_hf_pii_mask_v4_concat_perclass.pt`（285925 bytes，約 280 KB） |
-| SHA-256 | `0b4a63642b81ee3421d9d67f029c84554c43fb8467c31fbc80612e85041efb38` |
+| Tag | `jevlike-pii-mask-v5-conv-crf` |
+| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v5-conv-crf |
+| 資產 | `jevlike_hf_pii_mask_v5_conv_crf.pt`（3208452 bytes，約 3.06 MB） |
+| SHA-256 | `82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba` |
 
-上一個 `AttentionHead` fallback Release 仍然可用：`jevlike-pii-mask-hn2`（`jevlike_hf_pii_mask_hn2.pt`）。
+上一個 fallback Release 仍然可用：`jevlike-pii-mask-v4-bio`（`jevlike_hf_pii_mask_v4_concat_perclass.pt`）同更早嘅 `jevlike-pii-mask-hn2`（`jevlike_hf_pii_mask_hn2.pt`）。
 
 ```bash
 scripts/download_pii_mask_ckpt.sh
@@ -21,7 +21,7 @@ scripts/download_pii_mask_ckpt.sh
 
 預設寫入 `models/jevlike_hf_pii_mask.pt`；設咗 `JEVLIKE_MASK_CKPT` 就寫去嗰個路徑（相對路徑由 repo root 計）。腳本會核對 SHA-256。`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。
 
-`v4-bio` 係 typed 23-class BIO linear tagger（last-4-layer LN concat 3072-d、per-class temperature scaling、`nfkc_zw_ws` normalization、zero-width gap bridging、per-window BIO-constrained Viterbi、`force_o_below` threshold 0.05），需要 PR #366 嘅 typed BIO runtime 支援。公開 Release 嘅評估結果（synthetic evals only，唔係真實香港對話）：isolated `blind_hk_holdout_v2`（112 rows）F1 0.9169、P 0.9782、R 0.8628（secrets 291/95/23）；`ood_test`（520 rows）F1 0.9362、NLL 0.0940、ECE 0.0117、cf_neg 38/45、neg_clean 180/193；`independent_hk_stress`（107 rows）F1 0.8932、cf_neg 19/21（secrets 49/7/4）；`legit-messages.json`（322 rows）clear non-name overmask 27/322（8.4%）、masked 135/322。已知限制：`whitespace_noise` 同 `emoji_noise` metamorphic drops 仍然大過 0.03；所有評估只係 synthetic。
+`v5-conv-crf` 係 23-class Conv-MLP + Linear-Chain BioCRF（`head_type="bio_lora_crf"`，last-4-layer LN concat 3072-d -> 256-d residual Conv1d k=3 加 learned BioCRF transitions、`nfkc_zw_ws_emoji`、`window_fusion="center_logit"`、`context_tokens=128`、`temperature=3.9319`、`mask_threshold=0.35`），沿用凍結嘅 `hfl/chinese-roberta-wwm-ext`，需要 PR #376–#378 嘅 runtime 支援。公開 Release 嘅評估結果（synthetic evals only，唔係真實香港對話）：zero-exposure `blind_hk_v3_audit.jsonl`（120 rows，164 secrets）F1 0.9810、全遮 164/164（100%）、hard-neg clean 29/30（96.7%）；`blind_hk_holdout_v2` F1 0.9862；`ood_test` F1 0.9827、NLL 0.0366、ECE 0.0046、neg clean 193/193（100%）、cf_neg 45/45（100%）；`independent_hk_stress` F1 0.9888；grouped 5-fold CV（unseen families）0.9739 ± 0.0077（worst fold 0.9648）；metamorphic robustness：`emoji_noise` 0.9755、`whitespace_noise` 0.9351、`chunk_shift_48` 0.9659、`chunk_shift_95` 0.9391、`zero_width` 0.9940；`legit-messages.json`（322 rows）masked 119/322、ordinary non-name overmask 17/322（5.3%）。已知限制：訓練只係 synthetic 香港數據，真實廣東話 WhatsApp domain gap 仍然存在；公開場所街道地址、含姓氏嘅機構名、非出生日期嘅歷史日期仍可能被保守過度遮蓋；`jevlike-pii-mask-v4-bio` 同 `jevlike-pii-mask-hn2` 保留作之前嘅 fallback releases。
 
 **不要** 把 `hfl/chinese-roberta-wwm-ext` 編碼器（約 400 MB）commit 進 repo。第一次跑 `python jevlike_serve.py` 會寫入 Hugging Face cache（通常 `~/.cache/huggingface/`），Raspberry Pi 上可能要數分鐘。
 
@@ -32,11 +32,11 @@ scripts/download_pii_mask_ckpt.sh
 | `JEVLIKE_ENCODER` | `hfl/chinese-roberta-wwm-ext` | 凍結 HF encoder id；須與訓練時一致 |
 | `JEVLIKE_DEVICE` | `cpu` | Pi / 沒有 CUDA 的機器用 CPU |
 
-檢查點只含 attention head（`state_dict` + `config`），不含 encoder 權重。
+檢查點只含 PII mask head（`state_dict` + `config`），不含 encoder 權重。
 
 ## 脫敏頭 / PII mask head
 
-`POST /v1/mask` 只用 `models/jevlike_hf_pii_mask.pt`（或 `JEVLIKE_MASK_CKPT`）呢個 `AttentionHead`。頭未載入或缺失時 worker 會拒絕啟動，bot 亦不會把原文送出去。識別字規則只係訓練標註同離線 stub，不會喺線上同頭的結果合併。`jevlike-pii-mask-v4-bio` 係 typed BIO checkpoint；舊 `hn2` 係 previous `AttentionHead` fallback release。
+`POST /v1/mask` 只用 `models/jevlike_hf_pii_mask.pt`（或 `JEVLIKE_MASK_CKPT`）呢個 PII mask head。頭未載入或缺失時 worker 會拒絕啟動，bot 亦不會把原文送出去。識別字規則只係訓練標註同離線 stub，不會喺線上同頭的結果合併。`jevlike-pii-mask-v5-conv-crf` 係 Conv-MLP + BioCRF checkpoint；舊 `v4-bio` 同 `hn2` 係之前嘅 fallback releases。
 
 下載已發佈 checkpoint（建議）：
 
@@ -71,7 +71,7 @@ python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_h
 
 1. 下載模型 / Download checkpoint:
    - macOS / Raspberry Pi: `scripts/download_pii_mask_ckpt.sh`
-   - Windows (Git Bash): `bash scripts/download_pii_mask_ckpt.sh`（若失敗，手動下載 `jevlike_hf_pii_mask_v4_concat_perclass.pt` 到 `models/jevlike_hf_pii_mask.pt` 並核對上方 SHA-256）
+   - Windows (Git Bash): `bash scripts/download_pii_mask_ckpt.sh`（若失敗，手動下載 `jevlike_hf_pii_mask_v5_conv_crf.pt` 到 `models/jevlike_hf_pii_mask.pt` 並核對上方 SHA-256）
 2. 啟動 worker / Start worker（記得先 `export` / 設定 `JEVLIKE_MASK_CKPT`，因為 worker 唔會自動讀 `.env`）：
    - macOS / Raspberry Pi: `JEVLIKE_MASK_CKPT=models/jevlike_hf_pii_mask.pt .venv/bin/python jevlike_serve.py`
    - Windows (PowerShell): `$env:JEVLIKE_MASK_CKPT="models/jevlike_hf_pii_mask.pt"; .\.venv\Scripts\python.exe jevlike_serve.py`
@@ -82,6 +82,6 @@ python scripts/train_pii_mask.py --output ../scam-detection-jev/models/jevlike_h
    - **搵唔到模型 / Missing model**: 重新執行 `scripts/download_pii_mask_ckpt.sh` 或檢查 `JEVLIKE_MASK_CKPT` 路徑。
    - **模型或環境唔相容（或模型檔損壞） / Incompatible or corrupt model or runtime**:
      - macOS / Raspberry Pi / Windows (Git Bash): `JEVLIKE_CKPT_FORCE=1 scripts/download_pii_mask_ckpt.sh`
-     - Windows (PowerShell): `$env:JEVLIKE_CKPT_FORCE="1"; bash scripts/download_pii_mask_ckpt.sh`（若無 Git Bash，手動重新下載 `jevlike_hf_pii_mask_v4_concat_perclass.pt` 覆蓋並核對上方 SHA-256）
+     - Windows (PowerShell): `$env:JEVLIKE_CKPT_FORCE="1"; bash scripts/download_pii_mask_ckpt.sh`（若無 Git Bash，手動重新下載 `jevlike_hf_pii_mask_v5_conv_crf.pt` 覆蓋並核對上方 SHA-256）
      - 若仍然報錯，重建 `.venv` 並安裝 `requirements-onnx.txt`（或兼容嘅 CPU torch）。
 
