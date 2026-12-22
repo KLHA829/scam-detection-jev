@@ -496,8 +496,8 @@ _CN_INTL_PHONE_RE = re.compile(
 )
 _GENERIC_INTL_PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9_+])\+(?!(?:852|86))[1-9][0-9]{0,2}"
-    r"(?:[0-9]{4,12}|(?:[ \t-]?\(?[0-9]{1,4}\)?){2,3})"
-    r"(?![A-Za-z0-9_])"
+    r"(?:(?:[ \t-]+[0-9]{1,4}){1,6}|[0-9]{4,12})"
+    r"(?![0-9-]|[ \t]+[0-9]|[A-Za-z0-9_])",
 )
 
 _PHONE_CUE = (
@@ -525,8 +525,8 @@ _ACCOUNT_CUE_RE = re.compile(
     + _ACCOUNT_CUE
     + r"(?![A-Za-z0-9])"
     + _ACCOUNT_FILLER
-    + r"([0-9]{4}[ \t]+[0-9]{4}|[0-9]+(?:-[0-9]+)*)"
-    + r"(?![0-9-])",
+    + r"([0-9]+(?:[ \t-]+[0-9]+)*)"
+    + r"(?![0-9-]|[ \t]+[0-9])",
     re.I,
 )
 
@@ -579,6 +579,8 @@ def find_high_precision_spans(text: str) -> list[dict]:
 
     for match in _PHONE_CUE_RE.finditer(folded):
         if match.group(1) is not None:
+            if _NUMERIC_DATE_TOKEN_RE.fullmatch(match.group(1)):
+                continue
             _add_span(spans, match.start(1), match.end(1), "phone")
 
     for match in _ACCOUNT_CUE_RE.finditer(folded):
@@ -591,7 +593,7 @@ def find_high_precision_spans(text: str) -> list[dict]:
         if not is_valid_luhn_card(match.group(0)):
             continue
         start, end = match.span()
-        if any(start < span["end"] and end > span["start"] for span in spans):
+        if any(span["start"] <= start and end <= span["end"] for span in spans):
             continue
         prefix = folded[max(0, start - 48) : start]
         if _CARD_REJECT_CONTEXT_RE.search(prefix):
@@ -748,7 +750,6 @@ def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:
         extra.extend(_spans_from_regex(folded, pattern, label, 1))
     spans.extend(extra)
     spans = merge_mask_spans(spans)
-    spans = _apply_lure_guard(folded, spans)
     spans = _drop_order_reference_spans(folded, spans)
     return _to_utf16_spans(text, merge_mask_spans(spans))
 

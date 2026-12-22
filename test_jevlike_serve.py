@@ -645,6 +645,71 @@ class HighPrecisionVerifierTests(unittest.TestCase):
         self.assertEqual(self._covered_labels("普通訊息 9 7 5 7 9 4 9 6"), [])
         self.assertEqual(self._covered_labels("地址 012-883-9201947"), [])
 
+    def test_cued_account_spans_cover_full_spaced_and_hyphenated_tokens(self):
+        for text, value, label in (
+            ("銀行戶口 1234 5678 9012 3456", "1234 5678 9012 3456", "account"),
+            ("中銀戶口 012-883-9201947 001", "012-883-9201947 001", "account"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], [label])
+
+        for text in (
+            "銀行戶口 1234 5678 9012 3456 7890 1234",
+            "銀行戶口 12345678 901234567890123",
+            "戶口 1234567890123456789",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
+
+    def test_complete_luhn_card_unions_over_partial_overlap(self):
+        for text, value, label in (
+            ("卡號 4111 1111 1111 1111", "4111 1111 1111 1111", "account"),
+            ("卡號 4111-1111 1111 1111", "4111-1111 1111 1111", "account"),
+            ("電話 4111 1111 1111 1111", "4111 1111 1111 1111", "card"),
+            ("聯絡 4111-1111 1111 1111", "4111-1111 1111 1111", "card"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], [label])
+
+    def test_finalize_keeps_lure_words_inside_explicit_field_spans(self):
+        text = "地址：新聞街18號"
+        spans = serve._finalize_mask_spans(text, [])
+        self.assertEqual(
+            [(text[span["start"] : span["end"]], span["label"]) for span in spans],
+            [("新聞街18號", "address")],
+        )
+
+    def test_cued_phone_does_not_mask_iso_dates(self):
+        for text in (
+            "聯絡日期 2026-08-19",
+            "聯絡 2026-08-19",
+            "聯絡日期 2026/08/19",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+        text = "聯絡日期 2026-08-19，電話 6123 4567"
+        self.assertIn(("6123 4567", "phone"), self._covered_labels(text))
+        self.assertNotIn(("2026-08-19", "phone"), self._covered_labels(text))
+
+    def test_generic_international_phone_keeps_multi_group_formats(self):
+        for text, value in (
+            ("+33 1 23 45 67 89", "+33 1 23 45 67 89"),
+            ("+44 20 7946 0958 12", "+44 20 7946 0958 12"),
+            ("call +44 20 7946 0958.", "+44 20 7946 0958"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], ["phone"])
+
+        self.assertEqual(serve.find_high_precision_spans("+33 1 23 45 67 89 99 11"), [])
+
     def test_atomic_boundary_snap_expands_digits_dates_emails_and_handles(self):
         cases = (
             ("卡號 9788 2210", "9788 221", [("9788 2210", "model")]),
