@@ -40,8 +40,12 @@ from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     _sanitize_surrogates,
     _to_utf16_spans,
     _url_spans,
+    find_high_precision_spans,
     find_mask_spans,
+    is_valid_hkid,
+    is_valid_luhn_card,
     merge_mask_spans,
+    snap_atomic_span_boundaries,
 )
 
 ROOT = Path(__file__).resolve().parent
