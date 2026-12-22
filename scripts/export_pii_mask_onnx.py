@@ -183,6 +183,7 @@ def _export_bio_head(
         "threshold": head.threshold,
         "threshold_semantics": head.threshold_semantics,
         "per_window_decode": head.per_window_decode,
+        "window_fusion": head.window_fusion,
         "eps": head.eps,
     }
 

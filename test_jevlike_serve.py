@@ -3123,6 +3123,417 @@ class PiiMaskNormTests(unittest.TestCase):
         )
         self.assertEqual(window_spans, [])
 
+    def test_normalize_emoji_and_cjk_whitespace_mode(self):
+        from pii_mask_norm import (
+            bridge_stripped_flags,
+            bridge_zero_width_flags,
+            is_stripped_noise_char,
+            normalize_text_with_map,
+        )
+
+        original = "😀電話 9123👨‍👩‍👧‍👦4567❤️ 👍🏽 我 個 手 機"
+        normalized, mapping = normalize_text_with_map(original, "nfkc_zw_ws_emoji")
+        self.assertEqual(normalized, "電話 91234567 我個手機")
+        starts = [span[0] for span in mapping]
+        self.assertEqual(starts, sorted(starts))
+        for start, end in mapping:
+            self.assertTrue(0 <= start < end <= len(original))
+        for raw in ("👨‍👩‍👧‍👦", "👍🏽", "❤️", "😀👍🎉"):
+            self.assertEqual(
+                normalize_text_with_map(raw, "nfkc_zw_ws_emoji"), ("", [])
+            )
+        self.assertEqual(
+            normalize_text_with_map("😀電話9😀1", "nfkc_zw_ws_emoji"),
+            ("電話91", [(1, 2), (2, 3), (3, 4), (5, 6)]),
+        )
+        self.assertEqual(
+            normalize_text_with_map("我 個 手 機", "nfkc_zw_ws_emoji")[0],
+            "我個手機",
+        )
+        self.assertEqual(
+            normalize_text_with_map("你 好， 嗎 ？", "nfkc_zw_ws_emoji")[0],
+            "你好,嗎?",
+        )
+        for text in ("hello world 123", "電話 9876 5432"):
+            self.assertEqual(
+                normalize_text_with_map(text, "nfkc_zw_ws_emoji")[0], text
+            )
+        self.assertEqual(
+            normalize_text_with_map("😀a\u200bb", "nfkc_zw_ws")[0], "😀ab"
+        )
+        self.assertTrue(is_stripped_noise_char("\u200b"))
+        self.assertTrue(is_stripped_noise_char("😀"))
+        self.assertTrue(is_stripped_noise_char("\ufe0f"))
+        self.assertFalse(is_stripped_noise_char("A"))
+        self.assertEqual(
+            bridge_stripped_flags(
+                "9😀👍🏽1", [True, False, False, False, True], include_emoji=True
+            ),
+            [True, True, True, True, True],
+        )
+        self.assertEqual(
+            bridge_stripped_flags("9😀1", [True, False, True]), [True, False, True]
+        )
+        self.assertEqual(
+            bridge_zero_width_flags("a\u200b\u200cb", [True, False, False, True]),
+            [True, True, True, True],
+        )
+
+    def test_normalize_preserves_spaces_around_ascii_punctuation(self):
+        from pii_mask_norm import normalize_text_with_map
+
+        for text in ("Hi! (there)", "See (a) (b)"):
+            with self.subTest(text=text):
+                normalized, mapping = normalize_text_with_map(
+                    text, "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(normalized, text)
+                self.assertEqual(
+                    mapping, [(index, index + 1) for index in range(len(text))]
+                )
+
+    def test_decode_bridges_cjk_interior_whitespace_and_finalize_keeps_span(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import bridge_unmapped_flags, normalize_text_with_map
+
+        original = "香 港 仔"
+        self.assertEqual(
+            bridge_unmapped_flags(
+                original,
+                [True, False, True, False, True],
+                [(0, 1), (2, 3), (4, 5)],
+            ),
+            [True, True, True, True, True],
+        )
+        for original in ("香 港 仔", "陳 大文"):
+            with self.subTest(original=original):
+                normalized, norm_map = normalize_text_with_map(
+                    original, "nfkc_zw_ws_emoji"
+                )
+                offsets = [(index, index + 1) for index in range(len(normalized))]
+                logits = np.tile(
+                    np.array([[-5.0, 5.0, -5.0]], dtype=np.float32),
+                    (len(normalized), 1),
+                )
+                logits[1:] = np.array([-5.0, -5.0, 5.0], dtype=np.float32)
+                spans = decode_bio_row_per_window(
+                    original,
+                    offsets,
+                    logits,
+                    0.1,
+                    labels=["O", "B-X", "I-X"],
+                    norm_map=norm_map,
+                    norm_len=len(normalized),
+                    norm_text=normalized,
+                    normalization="nfkc_zw_ws_emoji",
+                )
+                self.assertEqual(
+                    spans,
+                    [{"start": 0, "end": len(original), "label": "model"}],
+                )
+                final_spans = serve._finalize_mask_spans(original, spans)
+                self.assertEqual(
+                    _covered(original, final_spans),
+                    original,
+                )
+                self.assertEqual(
+                    [(span["start"], span["end"]) for span in final_spans],
+                    [(0, len(original))],
+                )
+
+    def test_emoji_normalization_roundtrips_utf16_spans_inside_and_before_pii(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import normalize_text_with_map, to_utf16_spans
+
+        original = "😀電話9123😀4567"
+        normalized, norm_map = normalize_text_with_map(original, "nfkc_zw_ws_emoji")
+        self.assertEqual(normalized, "電話91234567")
+        offsets = [(index, index + 1) for index in range(len(normalized))]
+        logits = np.tile(
+            np.array([[-5.0, 5.0, -5.0]], dtype=np.float32),
+            (len(normalized), 1),
+        )
+        logits[1:] = np.array([-5.0, -5.0, 5.0], dtype=np.float32)
+        spans = decode_bio_row_per_window(
+            original,
+            offsets,
+            logits,
+            0.1,
+            labels=["O", "B-X", "I-X"],
+            norm_map=norm_map,
+            norm_len=len(normalized),
+            norm_text=normalized,
+            normalization="nfkc_zw_ws_emoji",
+        )
+        self.assertEqual(spans, [{"start": 1, "end": 12, "label": "model"}])
+        utf16 = to_utf16_spans(original, spans)
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in utf16], [(2, 14)]
+        )
+        data = original.encode("utf-16-le")
+        self.assertEqual(
+            data[2 * 2 : 2 * 14].decode("utf-16-le"), "電話9123😀4567"
+        )
+
+    def test_emoji_only_message_returns_empty_spans_without_truncation(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        safe_text, normalized, norm_map = serve._bio_normalize_text(
+            "😀👍🎉", "nfkc_zw_ws_emoji"
+        )
+        self.assertEqual(safe_text, "😀👍🎉")
+        self.assertEqual(normalized, "")
+        self.assertEqual(norm_map, [])
+        self.assertFalse(
+            serve.mask_coverage_truncated(normalized, [], tokenizer=None)
+        )
+        head = TypedBioLinearHead(
+            np.zeros((3, 4), dtype=np.float32),
+            np.zeros((3,), dtype=np.float32),
+            ["O", "B-X", "I-X"],
+            normalization="nfkc_zw_ws_emoji",
+        )
+
+        class FailTokenizer:
+            pad_token_id = 0
+
+            def encode_windows(self, *_args, **_kwargs):
+                raise AssertionError("empty normalized text must not be tokenized")
+
+        with (
+            patch.dict(os.environ, {"JEVLIKE_CONTEXT_TOKENS": ""}),
+            patch.multiple(
+                serve,
+                _MASK_HEAD=head,
+                _ENCODER=object(),
+                _TOKENIZER=FailTokenizer(),
+                _DEVICE="cpu",
+                _MASK_CFG={},
+                _MASK_THRESHOLD=0.1,
+            ),
+        ):
+            self.assertEqual(
+                serve._model_mask_spans_batch_bio_onnx(["😀👍🎉"]), [[]]
+            )
+
+    def test_center_logit_window_fusion_overrides_noisy_edges_and_keeps_true_ends(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+
+        labels = ["O", "B-X", "I-X"]
+
+        def window(offsets, classes):
+            logits = []
+            for cls in classes:
+                row = [-5.0, -5.0, -5.0]
+                row[cls] = 5.0
+                logits.append(row)
+            return offsets, np.asarray(logits, dtype=np.float32)
+
+        text = "abcdefghijk"
+        windows = [
+            window(
+                [(index, index + 1) for index in range(3)],
+                [1, 2, 0],
+            ),
+            window(
+                [(index, index + 1) for index in range(3, 9)],
+                [1, 2, 0, 0, 0, 0],
+            ),
+            window(
+                [(index, index + 1) for index in range(2, 11)],
+                [0, 0, 0, 0, 0, 0, 0, 1, 2],
+            ),
+        ]
+        offsets = []
+        logits_parts = []
+        boundaries = [0]
+        for window_offsets, window_logits in windows:
+            offsets.extend(window_offsets)
+            logits_parts.append(window_logits)
+            boundaries.append(boundaries[-1] + len(window_offsets))
+        logits = np.concatenate(logits_parts, axis=0)
+        union_spans = decode_bio_row_per_window(
+            text,
+            offsets,
+            logits,
+            0.1,
+            labels=labels,
+            window_starts=boundaries,
+            special=[False] * len(offsets),
+            window_fusion="union",
+        )
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in union_spans],
+            [(0, 2), (3, 5), (9, 11)],
+        )
+        fused_spans = decode_bio_row_per_window(
+            text,
+            offsets,
+            logits,
+            0.1,
+            labels=labels,
+            window_starts=boundaries,
+            special=[False] * len(offsets),
+            window_fusion="center_logit",
+        )
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in fused_spans],
+            [(0, 2), (9, 11)],
+        )
+        with self.assertRaises(ValueError):
+            decode_bio_row_per_window(
+                text,
+                offsets,
+                logits,
+                0.1,
+                labels=labels,
+                window_fusion="unknown",
+            )
+
+    def test_window_fusion_and_normalization_config_and_env_overrides(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        weight = np.zeros((3, 4), dtype=np.float32)
+        bias = np.zeros((3,), dtype=np.float32)
+        labels = ["O", "B-X", "I-X"]
+        state = {"linear.weight": weight, "linear.bias": bias}
+        clear_env = {
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        with patch.dict(os.environ, clear_env):
+            head = TypedBioLinearHead.from_state_dict(
+                state,
+                {
+                    "labels": labels,
+                    "normalization": "nfkc_zw_ws_emoji",
+                    "window_fusion": "center_logit",
+                },
+            )
+            self.assertEqual(head.normalization, "nfkc_zw_ws_emoji")
+            self.assertEqual(head.window_fusion, "center_logit")
+            default_head = TypedBioLinearHead.from_state_dict(
+                state, {"labels": labels}
+            )
+            self.assertEqual(default_head.normalization, "none")
+            self.assertEqual(default_head.window_fusion, "union")
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "nfkc_zw_ws",
+                    "JEVLIKE_WINDOW_FUSION": "center_logit",
+                },
+            ):
+                env_head = TypedBioLinearHead.from_state_dict(
+                    state, {"labels": labels}
+                )
+                self.assertEqual(env_head.normalization, "nfkc_zw_ws")
+                self.assertEqual(env_head.window_fusion, "center_logit")
+            with self.assertRaises(ValueError):
+                TypedBioLinearHead(weight, bias, labels, window_fusion="bogus")
+
+    def test_serve_env_overrides_and_decode_plumbing(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        class Head:
+            normalization = "nfkc_zw_ws"
+            window_fusion = "union"
+
+        with patch.dict(
+            os.environ,
+            {
+                "JEVLIKE_MASK_NORMALIZATION": "",
+                "JEVLIKE_WINDOW_FUSION": "",
+                "JEVLIKE_CONTEXT_TOKENS": "",
+            },
+        ):
+            self.assertEqual(serve.resolve_bio_normalization(Head), "nfkc_zw_ws")
+            self.assertEqual(serve.resolve_bio_window_fusion(Head), "union")
+            saved_cfg = serve._MASK_CFG
+            try:
+                serve._MASK_CFG = {"context_tokens": 64}
+                self.assertEqual(serve.resolve_mask_context_tokens(), 64)
+            finally:
+                serve._MASK_CFG = saved_cfg
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "nfkc_zw_ws_emoji",
+                    "JEVLIKE_WINDOW_FUSION": "center_logit",
+                    "JEVLIKE_CONTEXT_TOKENS": "32",
+                },
+            ):
+                self.assertEqual(
+                    serve.resolve_bio_normalization(Head), "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(
+                    serve.resolve_bio_window_fusion(Head), "center_logit"
+                )
+                self.assertEqual(serve.resolve_mask_context_tokens(), 32)
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "bogus",
+                    "JEVLIKE_WINDOW_FUSION": "bogus",
+                },
+            ):
+                with self.assertRaises(ValueError):
+                    serve.resolve_bio_normalization(Head)
+                with self.assertRaises(ValueError):
+                    serve.resolve_bio_window_fusion(Head)
+
+        head = TypedBioLinearHead(
+            np.zeros((3, 4), dtype=np.float32),
+            np.zeros((3,), dtype=np.float32),
+            ["O", "B-X", "I-X"],
+            normalization="nfkc_zw_ws_emoji",
+            window_fusion="center_logit",
+        )
+        captured = {}
+
+        def fake_decode(*_args, **kwargs):
+            captured.update(kwargs)
+            return []
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ),
+            patch("pii_mask_head.decode_bio_row_per_window", side_effect=fake_decode),
+        ):
+            serve._decode_bio_prepared(
+                [
+                    {
+                        "safe_text": "a😀b",
+                        "normalized_text": "ab",
+                        "norm_map": [(0, 1), (2, 3)],
+                        "first_window": 0,
+                        "window_count": 1,
+                    }
+                ],
+                [{"offsets": [(0, 1), (1, 2)]}],
+                [np.zeros((2, 3), dtype=np.float32)],
+                head,
+            )
+        self.assertEqual(captured["normalization"], "nfkc_zw_ws_emoji")
+        self.assertEqual(captured["window_fusion"], "center_logit")
+
 
 def _save_tiny_bio_checkpoint(
     root: Path,

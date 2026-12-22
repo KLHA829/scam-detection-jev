@@ -236,6 +236,9 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `JEVLIKE_BACKEND` | `auto` | Worker inference backend: exact-FP32 ONNX Runtime on CPU when available, falling back to PyTorch; accepts `auto`, `onnx`, or `torch`. |
 | `JEVLIKE_THREADS` | `min(4, cpu_count)` | Worker CPU intra-op thread cap, reducing thread-pool RAM overhead. |
 | `JEVLIKE_ONNX_CACHE_DIR` | `~/.cache/scam-detection-jev/onnx` | Cache directory for exported FP32 ONNX encoder and head artifacts. |
+| `JEVLIKE_MASK_NORMALIZATION` | Checkpoint `normalization` | Overrides BIO text normalization (`none`, `nfkc_zw_ws`, `nfkc_zw_ws_emoji`); emoji mode also strips decorative emoji and CJK inner whitespace noise. |
+| `JEVLIKE_WINDOW_FUSION` | Checkpoint `window_fusion` (or `union`) | Overrides overlapping sliding-window fusion (`union` or `center_logit` in the typed BIO decoder). |
+| `JEVLIKE_CONTEXT_TOKENS` | Checkpoint `context_tokens` (or `96`) | Overrides tokenizer window size (minimum 8) for the mask worker. |
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
