@@ -422,6 +422,25 @@ def _is_bio_config(config) -> bool:
     return _is_typed_bio_config(config) or _is_bio_crf_config(config)
 
 
+def _has_lora_onnx_metadata(config: dict, head_meta: dict | None = None) -> bool:
+    if (config or {}).get("base_encoder"):
+        return True
+    cache_id = str((head_meta or {}).get("encoder_cache_id") or "")
+    return "#lora:" in cache_id
+
+
+def _resolve_onnx_encoder_source(config: dict, head_meta: dict | None = None) -> str:
+    env_encoder = os.environ.get("JEVLIKE_ENCODER") or os.environ.get("JEVLIKE_HF_MODEL")
+    if env_encoder:
+        return env_encoder
+    merged = dict(config or {})
+    if _has_lora_onnx_metadata(merged, head_meta):
+        base_encoder = merged.get("base_encoder")
+        if base_encoder:
+            return str(base_encoder)
+    return str(merged.get("hf_model") or DEFAULT_ENCODER)
+
+
 def _bio_encoder_feature_settings(
     config: dict,
     enc_dir: Path | None = None,
@@ -435,10 +454,20 @@ def _bio_encoder_feature_settings(
         return "last", 0
     from pii_mask_head import resolve_bio_feature_mode
 
-    for key in ("feature_mode", "feature_layers", "input_dim", "hidden_dim"):
+    for key in (
+        "feature_mode",
+        "feature_layers",
+        "input_dim",
+        "hidden_dim",
+        "encoder_hidden_dim",
+    ):
         if merged.get(key) is None and meta.get(key) is not None:
             merged[key] = meta.get(key)
-    if merged.get("hidden_dim") is None and meta.get("hidden_size") is not None:
+    if (
+        merged.get("hidden_dim") is None
+        and merged.get("encoder_hidden_dim") is None
+        and meta.get("hidden_size") is not None
+    ):
         merged["hidden_dim"] = meta.get("hidden_size")
     hidden_size = None
     if enc_dir is not None:
@@ -496,12 +525,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     head_npz, head_json = _head_cache_paths(cache_dir, path)
     head_meta = _read_json_file(head_json)
     config = dict(head_meta.get("config") or {}) if head_meta else {}
-    encoder = (
-        os.environ.get("JEVLIKE_ENCODER")
-        or os.environ.get("JEVLIKE_HF_MODEL")
-        or config.get("hf_model")
-        or DEFAULT_ENCODER
-    )
+    encoder = _resolve_onnx_encoder_source(config, head_meta)
     cache_encoder_id = str(head_meta.get("encoder_cache_id") or encoder)
     enc_dir = _encoder_cache_dir(cache_dir, cache_encoder_id)
     feature_mode, feature_layers = _bio_encoder_feature_settings(
@@ -550,6 +574,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
             "feature_layers",
             "input_dim",
             "hidden_dim",
+            "encoder_hidden_dim",
             "labels",
             "normalization",
             "window_fusion",
@@ -565,7 +590,11 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         ):
             if config.get(key) is None and head_meta.get(key) is not None:
                 config[key] = head_meta.get(key)
-        if config.get("hidden_dim") is None and head_meta.get("hidden_size") is not None:
+        if (
+            config.get("hidden_dim") is None
+            and config.get("encoder_hidden_dim") is None
+            and head_meta.get("hidden_size") is not None
+        ):
             config["hidden_dim"] = head_meta.get("hidden_size")
     for key in ("normalization", "window_fusion"):
         if config.get(key) is None and head_meta.get(key) is not None:
@@ -769,7 +798,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     bio_crf_state = None
     if is_bio_crf:
         bio_crf_state = bio_crf_state_from_checkpoint(payload)
-        temperature = float(config.get("temperature") or 1.0)
+        temperature = config.get("temperature")
         rank = int(config.get("rank") or 0)
     elif is_typed_bio:
         bio_head_state = typed_bio_state_from_checkpoint(payload["state_dict"])

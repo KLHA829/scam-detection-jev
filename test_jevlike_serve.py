@@ -4636,6 +4636,162 @@ class TypedBioCrfHeadTests(unittest.TestCase):
                 [("9788 2210", "model"), ("A123456(3)", "id")],
             )
 
+    def test_threshold_semantics_force_o_below_differs_from_crf_marginal(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioCrfHead, bio_allowed_masks
+
+        labels = ["O", "B-X", "I-X"]
+        allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+        transitions = np.zeros((3, 3), dtype=np.float32)
+        transitions[1, 2] = 5.0
+        transitions[1, 1] = 5.0
+        transitions[2, 2] = 5.0
+        transitions[2, 1] = 5.0
+        start = np.zeros(3, dtype=np.float32)
+        end = np.zeros(3, dtype=np.float32)
+        emissions = np.array(
+            [[0.0, 10.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float32
+        )
+        weight = np.zeros((3, 1), dtype=np.float32)
+        bias = np.zeros(3, dtype=np.float32)
+
+        def make(semantics):
+            return TypedBioCrfHead(
+                {"arch": "linear", "weight": weight, "bias": bias},
+                transitions,
+                start,
+                end,
+                labels,
+                feature_mode="last",
+                feature_layers=1,
+                hidden_dim=1,
+                threshold=0.7,
+                threshold_semantics=semantics,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+            )
+
+        self.assertEqual(
+            make("force_o_below_crf_marginal").decode_scaled_row(emissions), [1, 2]
+        )
+        self.assertEqual(make("crf_marginal").decode_scaled_row(emissions), [1, 2])
+        self.assertEqual(make("force_o_below").decode_scaled_row(emissions), [1, 0])
+        with self.assertRaises(ValueError):
+            make("bogus")
+
+    def test_crf_decode_bridges_cjk_interior_whitespace_and_finalizes(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioCrfHead, bio_allowed_masks
+        from pii_mask_norm import normalize_text_with_map
+
+        labels = ["O", "B-X", "I-X"]
+        allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+        head = TypedBioCrfHead(
+            {
+                "arch": "linear",
+                "weight": np.zeros((3, 1), dtype=np.float32),
+                "bias": np.zeros(3, dtype=np.float32),
+            },
+            np.zeros((3, 3), dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            threshold=0.0,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+        )
+        for original in ("香 港 仔", "陳 大文"):
+            with self.subTest(original=original):
+                normalized, norm_map = normalize_text_with_map(
+                    original, "nfkc_zw_ws_emoji"
+                )
+                offsets = [(index, index + 1) for index in range(len(normalized))]
+                logits = np.full((len(normalized), 3), -5.0, dtype=np.float32)
+                logits[:, 1] = 5.0
+                spans = head.decode_spans(
+                    original,
+                    offsets,
+                    logits,
+                    threshold=0.0,
+                    norm_map=norm_map,
+                    norm_len=len(normalized),
+                    norm_text=normalized,
+                    normalization="nfkc_zw_ws_emoji",
+                )
+                self.assertEqual(
+                    spans,
+                    [{"start": 0, "end": len(original), "label": "model"}],
+                )
+                final_spans = serve._finalize_mask_spans(original, spans)
+                self.assertEqual(_covered(original, final_spans), original)
+                self.assertEqual(
+                    [(span["start"], span["end"]) for span in final_spans],
+                    [(0, len(original))],
+                )
+
+    def test_from_state_dict_auto_feature_mode_reads_encoder_hidden_dim(self):
+        import torch
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            bio_crf_state_from_checkpoint,
+            resolve_bio_feature_mode,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                Path(tmp) / "auto",
+                head_arch="conv_mlp",
+                hidden_size=4,
+                feature_layers=2,
+                head_hidden_dim=5,
+                seed=79,
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            config = dict(payload["config"])
+            config.pop("feature_mode", None)
+            config["encoder_hidden_dim"] = 4
+            payload["config"] = config
+            state = bio_crf_state_from_checkpoint(payload)
+            head = TypedBioCrfHead.from_state_dict(state)
+            self.assertEqual(head.feature_mode, "concat")
+            self.assertEqual(head.hidden_dim, 4)
+            self.assertEqual(head.feature_layers, 2)
+            self.assertEqual(head.input_dim, 8)
+            self.assertEqual(head.head_hidden_dim, 5)
+            with self.assertRaises(ValueError):
+                TypedBioCrfHead.from_state_dict(state, hidden_dim=8)
+
+            legacy_config = dict(config)
+            legacy_config.pop("encoder_hidden_dim")
+            legacy_config["hidden_dim"] = 4
+            legacy_payload = dict(payload)
+            legacy_payload["config"] = legacy_config
+            legacy_state = bio_crf_state_from_checkpoint(legacy_payload)
+            legacy_head = TypedBioCrfHead.from_state_dict(legacy_state)
+            self.assertEqual(legacy_head.feature_mode, "concat")
+            self.assertEqual(legacy_head.hidden_dim, 4)
+            self.assertEqual(
+                resolve_bio_feature_mode(
+                    {"layers": 2, "encoder_hidden_dim": 4, "input_dim": 8}
+                ),
+                ("concat", 2, 4),
+            )
+            with self.assertRaises(ValueError):
+                resolve_bio_feature_mode(
+                    {
+                        "layers": 2,
+                        "encoder_hidden_dim": 4,
+                        "hidden_dim": 8,
+                        "input_dim": 8,
+                    }
+                )
+
 
 class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
     def setUp(self):
@@ -5071,17 +5227,494 @@ class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
             self.assertEqual(captured["feature_layers"], 2)
             self.assertEqual(captured["input_dim"], 8)
 
-    def test_optional_real_bio_lora_crf_checkpoint_compatibility(self):
-        from pii_mask_head import TypedBioCrfHead, bio_crf_state_from_checkpoint
+    def test_lora_cache_key_changes_with_lora_alpha(self):
+        import importlib.util
 
-        checkpoint = Path("/tmp/opencode/pii_v5/conv_crf_v2cache.pt")
-        if not checkpoint.is_file():
-            self.skipTest(f"optional lab checkpoint unavailable: {checkpoint}")
         import torch
 
-        payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        state = bio_crf_state_from_checkpoint(payload)
-        head = TypedBioCrfHead.from_state_dict(state)
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_lora_alpha_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lora_state = {
+                "encoder.layer.0.attention.self.query.lora_a": torch.randn(2, 4) * 0.1,
+                "encoder.layer.0.attention.self.query.lora_b": torch.randn(4, 2) * 0.1,
+            }
+            enc_dir, base_ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "lora",
+                head_arch="linear",
+                seed=91,
+                lora_state=lora_state,
+            )
+            base_payload = torch.load(base_ckpt, map_location="cpu", weights_only=True)
+            fake_enc_dir = root / "fake-encoder"
+            fake_enc_dir.mkdir()
+            (fake_enc_dir / "tokenizer_meta.json").write_text(
+                json.dumps({"format_version": 1, "hidden_size": 4}),
+                encoding="utf-8",
+            )
+            cache_ids = {}
+            digests = {}
+            for alpha in (4.0, 8.0):
+                payload = dict(base_payload)
+                config = dict(base_payload["config"])
+                config.update(
+                    {
+                        "lora_rank": 2,
+                        "lora_alpha": alpha,
+                        "base_encoder": str(enc_dir),
+                    }
+                )
+                payload["config"] = config
+                ckpt = root / f"lora-alpha-{alpha}.pt"
+                torch.save(payload, ckpt)
+                captured = {}
+
+                def fake_export_encoder(
+                    cache_dir,
+                    encoder_id,
+                    force,
+                    *,
+                    feature_mode,
+                    feature_layers,
+                    input_dim,
+                    source_encoder_id=None,
+                    lora_state=None,
+                    lora_config=None,
+                    captured=captured,
+                ):
+                    captured["encoder_id"] = encoder_id
+                    return fake_enc_dir, True
+
+                def fake_export_head(
+                    cache_dir,
+                    checkpoint,
+                    config,
+                    head_state,
+                    force=False,
+                    hidden_dim=None,
+                    encoder_cache_id=None,
+                ):
+                    return root / "head.npz", root / "head.json", True
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"JEVLIKE_ENCODER": "", "JEVLIKE_HF_MODEL": ""},
+                    ),
+                    patch.object(
+                        exporter, "export_encoder", side_effect=fake_export_encoder
+                    ),
+                    patch.object(
+                        exporter, "export_head", side_effect=fake_export_head
+                    ),
+                ):
+                    summary = exporter.export_all(ckpt, root / f"cache-{alpha}")
+                cache_ids[alpha] = summary["encoder_cache_id"]
+                digests[alpha] = exporter._lora_state_digest(
+                    lora_state, {"lora_rank": 2, "lora_alpha": alpha}
+                )
+                self.assertEqual(summary["encoder_cache_id"], captured["encoder_id"])
+            self.assertNotEqual(cache_ids[4.0], cache_ids[8.0])
+            self.assertTrue(cache_ids[4.0].startswith(f"{enc_dir}#lora:"))
+            self.assertTrue(cache_ids[8.0].startswith(f"{enc_dir}#lora:"))
+            self.assertNotEqual(digests[4.0], digests[8.0])
+
+    def test_prebuilt_lora_onnx_cache_loads_with_base_encoder_without_export(self):
+        import builtins
+        import types
+
+        import numpy as np
+
+        class FakeOutput:
+            def __init__(self, name):
+                self.name = name
+                self.shape = ("batch", "seq", 4)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput("hidden_state_0"), FakeOutput("hidden_state_1")]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+
+        from pii_mask_head import bio_allowed_masks
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_encoder = str(root / "base-encoder")
+                other_encoder = str(root / "hf-encoder")
+                cache_id = f"{base_encoder}#lora:deadbeef12345678"
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-lora-crf-checkpoint")
+                cache = root / "onnx-cache"
+                enc_dir = serve._encoder_cache_dir(cache, cache_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": cache_id,
+                            "source_encoder_id": base_encoder,
+                            "encoder_fingerprint": None,
+                            "encoder_is_local": False,
+                            "hidden_size": 4,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                            "lora_state_digest": "deadbeef12345678",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                labels = ["O", "B-X", "I-X"]
+                allowed, start_allowed, o_index = bio_allowed_masks(labels)
+                np.savez(
+                    head_npz,
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
+                    transitions=np.zeros((3, 3), dtype=np.float32),
+                    start_transitions=np.zeros((3,), dtype=np.float32),
+                    end_transitions=np.zeros((3,), dtype=np.float32),
+                    allowed_transitions=allowed.astype(np.uint8),
+                    allowed_start=start_allowed.astype(np.uint8),
+                    illegal_score=np.float32(-10000.0),
+                    o_index=np.int64(o_index),
+                )
+                config = {
+                    "task": "pii_mask",
+                    "head_type": "bio_lora_crf",
+                    "head_arch": "linear",
+                    "feature_mode": "concat",
+                    "feature_layers": 2,
+                    "input_dim": 8,
+                    "encoder_hidden_dim": 4,
+                    "labels": labels,
+                    "normalization": "nfkc_zw_ws",
+                    "threshold_semantics": "force_o_below_crf_marginal",
+                    "temperature": 1.2,
+                    "mask_threshold": 0.05,
+                    "context_tokens": 12,
+                    "base_encoder": base_encoder,
+                    "hf_model": other_encoder,
+                    "lora_rank": 2,
+                    "lora_alpha": 4.0,
+                }
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "head_type": "bio_lora_crf_v1",
+                            "head_arch": "linear",
+                            "hidden_size": 4,
+                            "encoder_hidden_dim": 4,
+                            "input_dim": 8,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "encoder_cache_id": cache_id,
+                            "config": config,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                valid_calls = []
+
+                def fake_valid(directory, encoder_id, **kwargs):
+                    valid_calls.append(
+                        {
+                            "directory": Path(directory),
+                            "encoder_id": encoder_id,
+                            **kwargs,
+                        }
+                    )
+                    return True
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": "",
+                            "JEVLIKE_HF_MODEL": "",
+                        },
+                    ),
+                    patch.object(
+                        serve, "_onnx_encoder_cache_valid", side_effect=fake_valid
+                    ),
+                    patch.object(
+                        serve,
+                        "_run_onnx_export",
+                        side_effect=AssertionError(
+                            "prebuilt LoRA cache must not export"
+                        ),
+                    ),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+            self.assertEqual(runtime["encoder_id"], base_encoder)
+            self.assertEqual(runtime["head"].feature_mode, "concat")
+            self.assertTrue(valid_calls)
+            for call in valid_calls:
+                self.assertEqual(call["encoder_id"], cache_id)
+                self.assertEqual(call["source_encoder_id"], base_encoder)
+                self.assertEqual(call["directory"], enc_dir)
+            with patch.dict(
+                os.environ,
+                {"JEVLIKE_ENCODER": other_encoder, "JEVLIKE_HF_MODEL": ""},
+            ):
+                self.assertEqual(
+                    serve._resolve_onnx_encoder_source(
+                        config, {"encoder_cache_id": cache_id}
+                    ),
+                    other_encoder,
+                )
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_torch_runtime_accepts_per_class_temperature_list_for_bio_crf(self):
+        import numpy as np
+        import torch
+
+        from pii_mask_head import TypedBioCrfHead
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                    root / "torch-temp",
+                    head_arch="conv_mlp",
+                    seed=93,
+                    temperature=[1.0, 2.0, 4.0],
+                )
+                payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+                self.assertEqual(payload["config"]["temperature"], [1.0, 2.0, 4.0])
+                env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_BACKEND": "torch",
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                with patch.dict(os.environ, env):
+                    serve.load_runtime()
+                self.assertEqual(serve._BACKEND, "torch")
+                self.assertIsInstance(serve._MASK_HEAD, TypedBioCrfHead)
+                self.assertEqual(serve._MASK_HEAD.temperature, [1.0, 2.0, 4.0])
+                np.testing.assert_allclose(
+                    serve._MASK_HEAD.temperature_vector, [1.0, 2.0, 4.0]
+                )
+                self.assertEqual(serve._MASK_TEMPERATURE, [1.0, 2.0, 4.0])
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_export_all_auto_feature_mode_matches_encoder_and_head_cache(self):
+        import importlib.util
+
+        import torch
+
+        from pii_mask_head import resolve_bio_feature_mode
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_auto_mode_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "auto-export",
+                head_arch="conv_mlp",
+                hidden_size=4,
+                feature_layers=2,
+                seed=83,
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            config = dict(payload["config"])
+            config.pop("feature_mode", None)
+            config.pop("encoder_hidden_dim", None)
+            config["input_dim"] = 8
+            config["feature_layers"] = 2
+            payload["config"] = config
+            torch.save(payload, ckpt)
+            fake_enc_dir = root / "fake-encoder"
+            fake_enc_dir.mkdir()
+            captured = {}
+
+            def fake_export_encoder(
+                cache_dir,
+                encoder_id,
+                force,
+                *,
+                feature_mode,
+                feature_layers,
+                input_dim,
+                source_encoder_id=None,
+                lora_state=None,
+                lora_config=None,
+            ):
+                mode, layers, _hidden = resolve_bio_feature_mode(
+                    {
+                        "feature_mode": feature_mode,
+                        "feature_layers": feature_layers,
+                        "input_dim": input_dim,
+                    },
+                    input_dim=input_dim,
+                    hidden_dim=4,
+                )
+                captured.update(
+                    {
+                        "feature_mode": feature_mode,
+                        "resolved_mode": mode,
+                        "feature_layers": layers,
+                    }
+                )
+                meta = {
+                    "format_version": 1,
+                    "encoder_id": encoder_id,
+                    "encoder_fingerprint": None,
+                    "encoder_is_local": False,
+                    "hidden_size": 4,
+                    "pad_token_id": 0,
+                    "padding_side": "right",
+                }
+                if mode == "concat":
+                    meta["feature_mode"] = "concat"
+                    meta["feature_layers"] = layers
+                (fake_enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                return fake_enc_dir, True
+
+            with patch.object(
+                exporter, "export_encoder", side_effect=fake_export_encoder
+            ):
+                summary = exporter.export_all(ckpt, root / "cache")
+            self.assertEqual(captured["feature_mode"], "auto")
+            self.assertEqual(captured["resolved_mode"], "concat")
+            self.assertEqual(captured["feature_layers"], 2)
+            encoder_meta = json.loads(
+                (fake_enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8")
+            )
+            head_meta = json.loads(
+                Path(summary["head_json"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(encoder_meta.get("feature_mode"), "concat")
+            self.assertEqual(head_meta["feature_mode"], "concat")
+            self.assertEqual(head_meta["feature_layers"], 2)
+            self.assertEqual(head_meta["hidden_size"], 4)
+            self.assertEqual(head_meta["encoder_hidden_dim"], 4)
+
+    def test_bio_lora_crf_conv_mlp_checkpoint_compatibility(self):
+        import torch
+
+        from pii_mask_head import (
+            BIO_LABELS,
+            TypedBioCrfHead,
+            bio_allowed_masks,
+            bio_crf_state_from_checkpoint,
+        )
+
+        labels = list(BIO_LABELS)
+        count = len(labels)
+        encoder_hidden = 768
+        feature_layers = 4
+        input_dim = encoder_hidden * feature_layers
+        head_hidden = 8
+        kernel_size = 3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "conv_crf_v2cache.pt"
+            allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+            generator = torch.Generator().manual_seed(17)
+
+            def randn(*shape, scale=0.02):
+                return torch.randn(*shape, generator=generator) * scale
+
+            state_dict = {
+                "head.norm.weight": torch.ones(input_dim, dtype=torch.float32),
+                "head.norm.bias": torch.zeros(input_dim, dtype=torch.float32),
+                "head.proj_in.weight": randn(head_hidden, input_dim),
+                "head.proj_in.bias": torch.zeros(head_hidden, dtype=torch.float32),
+                "head.conv.weight": randn(head_hidden, 1, kernel_size),
+                "head.conv.bias": torch.zeros(head_hidden, dtype=torch.float32),
+                "head.proj_out.weight": randn(count, head_hidden),
+                "head.proj_out.bias": torch.zeros(count, dtype=torch.float32),
+                "crf.transitions": randn(count, count, scale=0.05),
+                "crf.start_transitions": randn(count, scale=0.05),
+                "crf.end_transitions": randn(count, scale=0.05),
+                "crf.allowed_transitions": torch.as_tensor(allowed),
+                "crf.allowed_start": torch.as_tensor(start_allowed),
+            }
+            config = {
+                "task": "pii_mask",
+                "head_type": "bio_lora_crf",
+                "head_arch": "conv_mlp",
+                "feature_mode": "concat",
+                "feature_layers": feature_layers,
+                "encoder_hidden_dim": encoder_hidden,
+                "head_hidden_dim": head_hidden,
+                "input_dim": input_dim,
+                "head_kernel_size": kernel_size,
+                "head_layer_norm_eps": 1e-5,
+                "feature_layer_norm_eps": 1e-5,
+                "labels": labels,
+                "normalization": "nfkc_zw_ws",
+                "threshold_semantics": "force_o_below_crf_marginal",
+                "temperature": 2.1045,
+                "mask_threshold": 0.25,
+                "illegal_score": -10000.0,
+                "context_tokens": 96,
+                "per_window_decode": True,
+            }
+            torch.save(
+                {
+                    "format": "bio_lora_crf_v1",
+                    "task": "pii_mask",
+                    "head_type": "bio_lora_crf",
+                    "config": config,
+                    "state_dict": state_dict,
+                },
+                checkpoint,
+            )
+            payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            state = bio_crf_state_from_checkpoint(payload)
+            head = TypedBioCrfHead.from_state_dict(state)
         self.assertEqual(head.head_arch, "conv_mlp")
         self.assertEqual(head.input_dim, 3072)
         self.assertEqual(head.hidden_dim, 768)

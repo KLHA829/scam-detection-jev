@@ -847,7 +847,21 @@ def resolve_bio_feature_mode(
         raise ValueError(f"config input_dim {cfg_input} != weight width {arg_input}")
     width = arg_input if arg_input is not None else cfg_input
 
-    cfg_hidden = _positive_int(cfg.get("hidden_dim"), "hidden_dim")
+    cfg_encoder_hidden = _positive_int(
+        cfg.get("encoder_hidden_dim"), "encoder_hidden_dim"
+    )
+    cfg_legacy_hidden = _positive_int(cfg.get("hidden_dim"), "hidden_dim")
+    if (
+        cfg_encoder_hidden is not None
+        and cfg_legacy_hidden is not None
+        and cfg_encoder_hidden != cfg_legacy_hidden
+    ):
+        raise ValueError(
+            f"config encoder_hidden_dim {cfg_encoder_hidden} != hidden_dim {cfg_legacy_hidden}"
+        )
+    cfg_hidden = (
+        cfg_encoder_hidden if cfg_encoder_hidden is not None else cfg_legacy_hidden
+    )
     arg_hidden = _positive_int(hidden_dim, "hidden_dim")
     if arg_hidden is not None and cfg_hidden is not None and arg_hidden != cfg_hidden:
         raise ValueError(f"config hidden_dim {cfg_hidden} != encoder hidden_dim {arg_hidden}")
@@ -1773,8 +1787,14 @@ class TypedBioCrfHead:
         window_fusion = str(window_fusion or "union")
         if window_fusion not in {"union", "center_logit"}:
             raise ValueError(f"unknown window fusion mode: {window_fusion}")
-        threshold_semantics = str(threshold_semantics or "force_o_below_crf_marginal")
-        if threshold_semantics not in {"force_o_below_crf_marginal", "force_o_below"}:
+        threshold_semantics = str(
+            threshold_semantics or "force_o_below_crf_marginal"
+        ).strip()
+        if threshold_semantics not in {
+            "force_o_below_crf_marginal",
+            "crf_marginal",
+            "force_o_below",
+        }:
             raise ValueError(f"unknown threshold semantics: {threshold_semantics}")
         if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
             raise ValueError(f"invalid mask threshold: {threshold!r}")
@@ -1923,8 +1943,18 @@ class TypedBioCrfHead:
         env_window_fusion = os.environ.get("JEVLIKE_WINDOW_FUSION", "").strip()
         if env_window_fusion:
             window_fusion = env_window_fusion
+        head_weights = state["head_weights"]
+        if state["arch"] == "linear":
+            input_dim = int(_to_numpy_array(head_weights["weight"]).shape[1])
+        else:
+            input_dim = int(_to_numpy_array(head_weights["norm_weight"]).shape[0])
+        feature_mode, feature_layers, resolved_hidden = resolve_bio_feature_mode(
+            cfg,
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+        )
         return cls(
-            state["head_weights"],
+            head_weights,
             state["transitions"],
             state["start_transitions"],
             state["end_transitions"],
@@ -1934,9 +1964,9 @@ class TypedBioCrfHead:
             allowed_start=state["allowed_start"],
             illegal_score=state["illegal_score"],
             o_index=state["o_index"],
-            feature_mode=cfg.get("feature_mode") or "auto",
-            feature_layers=cfg.get("feature_layers", cfg.get("layers", 4)),
-            hidden_dim=hidden_dim,
+            feature_mode=feature_mode,
+            feature_layers=feature_layers,
+            hidden_dim=resolved_hidden,
             normalization=normalization,
             window_fusion=window_fusion,
             temperature=temperature,
@@ -2126,7 +2156,42 @@ class TypedBioCrfHead:
         raise ValueError("logits must be 2-D or 3-D [tokens, classes]")
 
     def decode_scaled_row(self, logits, threshold: float | None = None) -> list[int]:
-        threshold_value = self.threshold if threshold is None else float(threshold)
+        import numpy as np
+
+        if threshold is not None:
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+                raise ValueError(f"invalid CRF threshold: {threshold!r}")
+            threshold_value = float(threshold)
+            if not math.isfinite(threshold_value):
+                raise ValueError(f"invalid CRF threshold: {threshold!r}")
+        else:
+            threshold_value = self.threshold
+        if self.threshold_semantics == "force_o_below":
+            emissions = np.asarray(logits, dtype=np.float64)
+            if emissions.ndim != 2:
+                raise ValueError("emissions must be 2-D [tokens, classes]")
+            if emissions.shape[0] == 0:
+                return []
+            shifted = emissions - emissions.max(axis=1, keepdims=True)
+            exp_values = np.exp(shifted)
+            probabilities = exp_values / np.maximum(
+                exp_values.sum(axis=1, keepdims=True), 1e-300
+            )
+            p_pii = 1.0 - probabilities[:, self.o_index]
+            return viterbi_decode_crf(
+                emissions,
+                self.transitions,
+                self.start_transitions,
+                self.end_transitions,
+                allowed_transitions=self.allowed_transitions,
+                allowed_start=self.allowed_start,
+                illegal_score=self.illegal_score,
+                force_o_mask=p_pii < threshold_value,
+                o_index=self.o_index,
+                labels=self.labels,
+                temperature=1.0,
+                threshold=None,
+            )
         return viterbi_decode_crf(
             logits,
             self.transitions,

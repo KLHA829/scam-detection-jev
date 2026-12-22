@@ -6,6 +6,7 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -166,10 +167,54 @@ def _install_tree(stage: Path, target: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
-def _lora_state_digest(lora_state: dict) -> str:
+def _lora_state_digest(lora_state: dict, config: dict | None = None) -> str:
     import numpy as np
 
+    cfg = dict(config or {})
+    raw_alpha = cfg.get("lora_alpha", cfg.get("alpha", 16.0))
+    raw_rank = cfg.get("lora_rank", cfg.get("rank"))
+    tensor_ranks = []
+    for key in sorted(lora_state):
+        if str(key).endswith(".lora_a"):
+            value = lora_state[key]
+            shape = getattr(value, "shape", None)
+            if shape is None:
+                shape = np.asarray(value).shape
+            if len(shape) >= 1:
+                tensor_ranks.append(int(shape[0]))
+    if raw_rank is None:
+        rank_value = tensor_ranks[0] if tensor_ranks else None
+    elif isinstance(raw_rank, bool):
+        rank_value = raw_rank
+    else:
+        try:
+            rank_value = int(raw_rank)
+        except (TypeError, ValueError):
+            rank_value = str(raw_rank)
+    if isinstance(raw_alpha, bool):
+        alpha_value = raw_alpha
+    else:
+        try:
+            alpha_value = float(raw_alpha)
+        except (TypeError, ValueError):
+            alpha_value = str(raw_alpha)
+    scale_value = None
+    if (
+        isinstance(alpha_value, float)
+        and math.isfinite(alpha_value)
+        and isinstance(rank_value, int)
+        and rank_value > 0
+    ):
+        scale_value = alpha_value / float(rank_value)
+    metadata = {
+        "lora_alpha": alpha_value,
+        "lora_rank": rank_value,
+        "lora_scale": scale_value,
+    }
     hasher = hashlib.sha256()
+    hasher.update(
+        json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
     for key in sorted(lora_state):
         value = lora_state[key]
         if hasattr(value, "detach"):
@@ -234,6 +279,7 @@ def _export_bio_crf_head(
         "head_type": BIO_CRF_HEAD_TYPE,
         "config": config,
         "hidden_size": int(head.hidden_dim),
+        "encoder_hidden_dim": int(head.hidden_dim),
         "input_dim": int(head.input_dim),
         "feature_mode": head.feature_mode,
         "feature_layers": int(head.feature_layers),
@@ -549,7 +595,7 @@ def export_encoder(
         if source_encoder_id:
             meta["source_encoder_id"] = source_encoder_id
         if lora_state:
-            meta["lora_state_digest"] = _lora_state_digest(lora_state)
+            meta["lora_state_digest"] = _lora_state_digest(lora_state, lora_config)
         if resolved_mode == "concat":
             meta["feature_mode"] = "concat"
             meta["feature_layers"] = layers
@@ -584,12 +630,12 @@ def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None =
         width = int(head.input_dim)
         cache_encoder_id = encoder_id
         if lora_state:
-            cache_encoder_id = f"{encoder_id}#lora:{_lora_state_digest(lora_state)}"
+            cache_encoder_id = f"{encoder_id}#lora:{_lora_state_digest(lora_state, config)}"
         enc_dir, encoder_exported = export_encoder(
             cache_dir,
             cache_encoder_id,
             force,
-            feature_mode=config.get("feature_mode") or head.feature_mode or "auto",
+            feature_mode=config.get("feature_mode") or "auto",
             feature_layers=head.feature_layers,
             input_dim=width,
             source_encoder_id=encoder_id if lora_state else None,
