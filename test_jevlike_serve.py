@@ -3179,6 +3179,70 @@ class PiiMaskNormTests(unittest.TestCase):
             [True, True, True, True],
         )
 
+    def test_normalize_preserves_spaces_around_ascii_punctuation(self):
+        from pii_mask_norm import normalize_text_with_map
+
+        for text in ("Hi! (there)", "See (a) (b)"):
+            with self.subTest(text=text):
+                normalized, mapping = normalize_text_with_map(
+                    text, "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(normalized, text)
+                self.assertEqual(
+                    mapping, [(index, index + 1) for index in range(len(text))]
+                )
+
+    def test_decode_bridges_cjk_interior_whitespace_and_finalize_keeps_span(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import bridge_unmapped_flags, normalize_text_with_map
+
+        original = "香 港 仔"
+        self.assertEqual(
+            bridge_unmapped_flags(
+                original,
+                [True, False, True, False, True],
+                [(0, 1), (2, 3), (4, 5)],
+            ),
+            [True, True, True, True, True],
+        )
+        for original in ("香 港 仔", "陳 大文"):
+            with self.subTest(original=original):
+                normalized, norm_map = normalize_text_with_map(
+                    original, "nfkc_zw_ws_emoji"
+                )
+                offsets = [(index, index + 1) for index in range(len(normalized))]
+                logits = np.tile(
+                    np.array([[-5.0, 5.0, -5.0]], dtype=np.float32),
+                    (len(normalized), 1),
+                )
+                logits[1:] = np.array([-5.0, -5.0, 5.0], dtype=np.float32)
+                spans = decode_bio_row_per_window(
+                    original,
+                    offsets,
+                    logits,
+                    0.1,
+                    labels=["O", "B-X", "I-X"],
+                    norm_map=norm_map,
+                    norm_len=len(normalized),
+                    norm_text=normalized,
+                    normalization="nfkc_zw_ws_emoji",
+                )
+                self.assertEqual(
+                    spans,
+                    [{"start": 0, "end": len(original), "label": "model"}],
+                )
+                final_spans = serve._finalize_mask_spans(original, spans)
+                self.assertEqual(
+                    _covered(original, final_spans),
+                    original,
+                )
+                self.assertEqual(
+                    [(span["start"], span["end"]) for span in final_spans],
+                    [(0, len(original))],
+                )
+
     def test_emoji_normalization_roundtrips_utf16_spans_inside_and_before_pii(self):
         import numpy as np
 

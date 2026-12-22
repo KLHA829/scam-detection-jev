@@ -27,7 +27,7 @@ _EMOJI_NOISE_RANGES = (
     (0xFE00, 0xFE0F),  # variation selectors (incl. emoji presentation FE0E/FE0F)
 )
 _CJK_PUNCTUATION = frozenset(
-    "，,。、！!？?：:；;（）()「」『』《》【】〈〉〔〕〖〗…—·～〜"
+    "，。、！？：；（）「」『』《》【】〈〉〔〕〖〗…—·～〜"
 )
 _NORMALIZATION_MODES = frozenset({"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"})
 
@@ -187,6 +187,50 @@ def bridge_stripped_flags(
 def bridge_zero_width_flags(text: str, flags: list[bool]) -> list[bool]:
     """Flag stripped zero-width characters that sit between two flagged chars."""
     return bridge_stripped_flags(text, flags, include_emoji=False)
+
+
+def bridge_unmapped_flags(
+    text: str,
+    flags: list[bool],
+    norm_map: list[tuple[int, int]],
+) -> list[bool]:
+    """Flag original positions omitted from ``norm_map`` between two flagged chars.
+
+    ``norm_map`` covers every original character that survives normalization.
+    Omitted positions are stripped noise: zero-width chars, decorative emoji, and
+    CJK-interior whitespace dropped by the emoji normalization mode. Bridge each
+    contiguous run of omitted positions whose neighbours are both flagged.
+    """
+    limit = min(len(text), len(flags))
+    mapped = [False] * limit
+    for orig_start, orig_end in norm_map:
+        start = max(0, int(orig_start))
+        end = min(limit, int(orig_end))
+        for position in range(start, end):
+            mapped[position] = True
+    unmapped = [position < limit and not mapped[position] for position in range(limit)]
+    index = 0
+    while index < limit:
+        if not unmapped[index] or flags[index]:
+            index += 1
+            continue
+        gap_end = index
+        while gap_end < limit and unmapped[gap_end] and not flags[gap_end]:
+            gap_end += 1
+        if (
+            gap_end < limit
+            and flags[gap_end]
+            and index > 0
+            and flags[index - 1]
+        ):
+            for position in range(index, gap_end):
+                flags[position] = True
+            index = gap_end
+        elif gap_end == index:
+            index += 1
+        else:
+            index = gap_end
+    return flags
 
 
 def to_utf16_spans(text: str, spans):

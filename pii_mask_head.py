@@ -603,6 +603,7 @@ def decode_bio_row_per_window(
 
     from pii_mask_norm import (
         bridge_stripped_flags,
+        bridge_unmapped_flags,
         bridge_zero_width_flags,
     )
 
@@ -739,6 +740,7 @@ def decode_bio_row_per_window(
             ):
                 orig_flags[position] = True
         flags = orig_flags
+        bridge_unmapped_flags(text, flags, norm_map)
         if normalization == "nfkc_zw_ws_emoji":
             bridge_stripped_flags(text, flags, include_emoji=True)
         else:
