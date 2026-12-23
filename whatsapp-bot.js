@@ -853,6 +853,13 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('auth_failure', (m) => {
+    const reason = String(m && typeof m === 'object' && m.message ? m.message : m || '');
+    if (reason === 'bridge_auth_failure' || /(?:^|wa-bridge\s+(?:SSE\s+)?)HTTP\s+(?:401|403)\b/i.test(reason)) {
+      screening.disconnect();
+      sendAlert('bridge_auth_failure', 'bridge_token_rejected');
+      log.error('wa-bridge authentication rejected', m);
+      return;
+    }
     screening.disconnect();
     sendAlert('wa_logged_out', 'auth_failure');
     log.error('auth failure', m);
