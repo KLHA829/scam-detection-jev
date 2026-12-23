@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,182 @@ type BridgeStore struct {
 	maxJournalEvents    int
 	journalWrites       atomic.Int64
 	journalPrunePending atomic.Bool
+
+	stmtsMu sync.RWMutex
+	closed  bool
+	stmts   []*sql.Stmt
+
+	stmtGetArchiveState          *sql.Stmt
+	stmtPutArchiveState          *sql.Stmt
+	stmtSavePollOptions          *sql.Stmt
+	stmtDeletePollOptions        *sql.Stmt
+	stmtGetPollOptions           *sql.Stmt
+	stmtSaveMessage              *sql.Stmt
+	stmtGetMessage               *sql.Stmt
+	stmtGetLastChatMessage       *sql.Stmt
+	stmtSaveBotContactLabel      *sql.Stmt
+	stmtListBotContactLabels     *sql.Stmt
+	stmtDeleteBotContactLabel    *sql.Stmt
+	stmtMarkUnreconciledContact  *sql.Stmt
+	stmtClearUnreconciledContact *sql.Stmt
+	stmtHasUnreconciledContact   *sql.Stmt
+	stmtGetMeta                  *sql.Stmt
+	stmtInitStoreID              *sql.Stmt
+	stmtSetMeta                  *sql.Stmt
+	stmtDeleteMeta               *sql.Stmt
+	stmtPruneMessages            *sql.Stmt
+	stmtPrunePolls               *sql.Stmt
+	stmtStartJournalEpochCheck   *sql.Stmt
+	stmtBindJournalOwner         *sql.Stmt
+	stmtAppendJournalEvent       *sql.Stmt
+	stmtJournalCursorStart       *sql.Stmt
+	stmtJournalReadAfter         *sql.Stmt
+	stmtPruneJournal             *sql.Stmt
+}
+
+var errBridgeStoreClosed = errors.New("bridge store closed")
+
+func (s *BridgeStore) initStatements(ctx context.Context) error {
+	preparations := []struct {
+		dst   **sql.Stmt
+		query string
+	}{
+		{&s.stmtGetArchiveState, `SELECT archived FROM bridge_archive_state WHERE our_jid=$1 AND chat_jid=$2`},
+		{&s.stmtPutArchiveState, `
+INSERT INTO bridge_archive_state (our_jid, chat_jid, archived, updated_at) VALUES ($1, $2, $3, $4)
+ON CONFLICT(our_jid, chat_jid) DO UPDATE SET archived=excluded.archived, updated_at=excluded.updated_at
+`},
+		{&s.stmtSavePollOptions, `INSERT INTO bridge_polls(poll_id, chat_jid, options_json, created_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(poll_id) DO UPDATE SET chat_jid = excluded.chat_jid, options_json = excluded.options_json, created_at = excluded.created_at`},
+		{&s.stmtDeletePollOptions, `DELETE FROM bridge_polls WHERE poll_id = ?`},
+		{&s.stmtGetPollOptions, `SELECT options_json FROM bridge_polls WHERE poll_id = ?`},
+		{&s.stmtSaveMessage, `INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = MIN(ts_unix, excluded.ts_unix), content = excluded.content, edited = MAX(edited, excluded.edited)`},
+		{&s.stmtGetMessage, `SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited FROM bridge_messages WHERE msg_id = ?`},
+		{&s.stmtGetLastChatMessage, `SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix
+		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC, rowid DESC LIMIT 1`},
+		{&s.stmtSaveBotContactLabel, `INSERT INTO bridge_bot_contact_labels (jid, key_id, index_mac, value_mac, label_name)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(jid, key_id) DO UPDATE SET
+			index_mac = excluded.index_mac,
+			value_mac = excluded.value_mac,
+			label_name = excluded.label_name`},
+		{&s.stmtListBotContactLabels, `SELECT key_id, index_mac, value_mac, label_name FROM bridge_bot_contact_labels WHERE jid = ?`},
+		{&s.stmtDeleteBotContactLabel, `DELETE FROM bridge_bot_contact_labels WHERE jid = ? AND key_id = ?`},
+		{&s.stmtMarkUnreconciledContact, `INSERT INTO bridge_unreconciled_contacts (jid) VALUES (?) ON CONFLICT(jid) DO NOTHING`},
+		{&s.stmtClearUnreconciledContact, `DELETE FROM bridge_unreconciled_contacts WHERE jid = ?`},
+		{&s.stmtHasUnreconciledContact, `SELECT 1 FROM bridge_unreconciled_contacts WHERE jid = ? LIMIT 1`},
+		{&s.stmtGetMeta, `SELECT value FROM bridge_meta WHERE key = ?`},
+		{&s.stmtInitStoreID, `INSERT INTO bridge_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`},
+		{&s.stmtSetMeta, `INSERT INTO bridge_meta(key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`},
+		{&s.stmtDeleteMeta, `DELETE FROM bridge_meta WHERE key = ?`},
+		{&s.stmtPruneMessages, `DELETE FROM bridge_messages WHERE rowid IN (
+			SELECT rowid FROM bridge_messages ORDER BY ts_unix DESC, rowid DESC LIMIT -1 OFFSET ?
+		)`},
+		{&s.stmtPrunePolls, `DELETE FROM bridge_polls WHERE rowid IN (
+			SELECT rowid FROM bridge_polls ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+		)`},
+		{&s.stmtStartJournalEpochCheck, `SELECT NOT EXISTS(SELECT 1 FROM bridge_event_journal)`},
+		{&s.stmtBindJournalOwner, `UPDATE bridge_event_journal SET data_json = ?
+		WHERE epoch = ? AND seq = 0 AND type = ? AND data_json = 'null'`},
+		{&s.stmtAppendJournalEvent, `INSERT INTO bridge_event_journal(epoch, seq, type, data_json, at_ms) VALUES ($1, $2, $3, $4, $5)`},
+		{&s.stmtJournalCursorStart, `SELECT COALESCE(MAX(e.log_id), 0) FROM bridge_event_journal e
+		 JOIN bridge_event_journal h ON h.epoch = e.epoch AND h.seq = 0
+		 WHERE e.epoch = ? AND e.seq = ? AND e.type != ? AND h.type = ? AND h.data_json = ?`},
+		{&s.stmtJournalReadAfter, `SELECT log_id, epoch, seq, type, data_json, at_ms FROM bridge_event_journal WHERE log_id > ? ORDER BY log_id LIMIT ?`},
+		{&s.stmtPruneJournal, `WITH cutoff AS (SELECT MAX(log_id) - ? AS id FROM bridge_event_journal)
+		 DELETE FROM bridge_event_journal WHERE log_id <= (SELECT id FROM cutoff)
+		 AND (type != ? OR epoch NOT IN (
+		   SELECT DISTINCT epoch FROM bridge_event_journal WHERE log_id > (SELECT id FROM cutoff)
+		 ))`},
+	}
+	for _, p := range preparations {
+		stmt, err := s.db.PrepareContext(ctx, p.query)
+		if err != nil {
+			return fmt.Errorf("prepare bridge statement: %w", err)
+		}
+		s.stmts = append(s.stmts, stmt)
+		*p.dst = stmt
+	}
+	return nil
+}
+
+// Close releases cached prepared statements. The underlying *sql.DB stays owned
+// by the caller and is closed separately by bridge shutdown.
+func (s *BridgeStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.stmtsMu.Lock()
+	defer s.stmtsMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	var errs []error
+	for _, stmt := range s.stmts {
+		if stmt == nil {
+			continue
+		}
+		if err := stmt.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	s.stmts = nil
+	s.stmtGetArchiveState = nil
+	s.stmtPutArchiveState = nil
+	s.stmtSavePollOptions = nil
+	s.stmtDeletePollOptions = nil
+	s.stmtGetPollOptions = nil
+	s.stmtSaveMessage = nil
+	s.stmtGetMessage = nil
+	s.stmtGetLastChatMessage = nil
+	s.stmtSaveBotContactLabel = nil
+	s.stmtListBotContactLabels = nil
+	s.stmtDeleteBotContactLabel = nil
+	s.stmtMarkUnreconciledContact = nil
+	s.stmtClearUnreconciledContact = nil
+	s.stmtHasUnreconciledContact = nil
+	s.stmtGetMeta = nil
+	s.stmtInitStoreID = nil
+	s.stmtSetMeta = nil
+	s.stmtDeleteMeta = nil
+	s.stmtPruneMessages = nil
+	s.stmtPrunePolls = nil
+	s.stmtStartJournalEpochCheck = nil
+	s.stmtBindJournalOwner = nil
+	s.stmtAppendJournalEvent = nil
+	s.stmtJournalCursorStart = nil
+	s.stmtJournalReadAfter = nil
+	s.stmtPruneJournal = nil
+	return errors.Join(errs...)
+}
+
+func (s *BridgeStore) execCached(ctx context.Context, stmt **sql.Stmt, query string, args ...any) (sql.Result, error) {
+	s.stmtsMu.RLock()
+	defer s.stmtsMu.RUnlock()
+	if s.closed {
+		return nil, errBridgeStoreClosed
+	}
+	if st := *stmt; st != nil {
+		return st.ExecContext(ctx, args...)
+	}
+	return s.db.ExecContext(ctx, query, args...)
+}
+
+func (s *BridgeStore) queryRowCached(ctx context.Context, stmt **sql.Stmt, query string, dest []any, args ...any) error {
+	s.stmtsMu.RLock()
+	defer s.stmtsMu.RUnlock()
+	if s.closed {
+		return errBridgeStoreClosed
+	}
+	if st := *stmt; st != nil {
+		return st.QueryRowContext(ctx, args...).Scan(dest...)
+	}
+	return s.db.QueryRowContext(ctx, query, args...).Scan(dest...)
 }
 
 const metaKeyStoreID = "store_id"
@@ -138,6 +315,10 @@ CREATE INDEX IF NOT EXISTS idx_bridge_event_journal_cursor ON bridge_event_journ
 		maxStoredPolls:    maxPolls,
 		pruneInterval:     pruneInterval,
 		maxJournalEvents:  maxJournalEvents,
+	}
+	if err := s.initStatements(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
 	}
 	if err := s.pruneMessages(ctx); err != nil {
 		s.messagePrunePending.Store(true)
@@ -420,8 +601,8 @@ func shouldRunPrune(counter *atomic.Int64, pending *atomic.Bool, interval int) b
 }
 
 func (s *BridgeStore) pruneMessages(ctx context.Context) error {
-	_, err := s.db.ExecContext(
-		ctx,
+	_, err := s.execCached(
+		ctx, &s.stmtPruneMessages,
 		`DELETE FROM bridge_messages WHERE rowid IN (
 			SELECT rowid FROM bridge_messages ORDER BY ts_unix DESC, rowid DESC LIMIT -1 OFFSET ?
 		)`,
@@ -431,8 +612,8 @@ func (s *BridgeStore) pruneMessages(ctx context.Context) error {
 }
 
 func (s *BridgeStore) prunePolls(ctx context.Context) error {
-	_, err := s.db.ExecContext(
-		ctx,
+	_, err := s.execCached(
+		ctx, &s.stmtPrunePolls,
 		`DELETE FROM bridge_polls WHERE rowid IN (
 			SELECT rowid FROM bridge_polls ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
 		)`,
@@ -443,7 +624,11 @@ func (s *BridgeStore) prunePolls(ctx context.Context) error {
 
 func (s *BridgeStore) GetArchiveState(ctx context.Context, ourJID, chatJID string) (bool, bool, error) {
 	var archived bool
-	err := s.db.QueryRowContext(ctx, `SELECT archived FROM bridge_archive_state WHERE our_jid=$1 AND chat_jid=$2`, ourJID, chatJID).Scan(&archived)
+	err := s.queryRowCached(
+		ctx, &s.stmtGetArchiveState,
+		`SELECT archived FROM bridge_archive_state WHERE our_jid=$1 AND chat_jid=$2`,
+		[]any{&archived}, ourJID, chatJID,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	}
@@ -454,7 +639,7 @@ func (s *BridgeStore) GetArchiveState(ctx context.Context, ourJID, chatJID strin
 }
 
 func (s *BridgeStore) PutArchiveState(ctx context.Context, ourJID, chatJID string, archived bool) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execCached(ctx, &s.stmtPutArchiveState, `
 INSERT INTO bridge_archive_state (our_jid, chat_jid, archived, updated_at) VALUES ($1, $2, $3, $4)
 ON CONFLICT(our_jid, chat_jid) DO UPDATE SET archived=excluded.archived, updated_at=excluded.updated_at
 `, ourJID, chatJID, archived, time.Now().Unix())
@@ -473,8 +658,8 @@ func (s *BridgeStore) SavePollOptions(ctx context.Context, pollID, chatJID strin
 		return fmt.Errorf("marshal poll options: %w", err)
 	}
 	now := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(
-		ctx,
+	_, err = s.execCached(
+		ctx, &s.stmtSavePollOptions,
 		`INSERT INTO bridge_polls(poll_id, chat_jid, options_json, created_at)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(poll_id) DO UPDATE SET chat_jid = excluded.chat_jid, options_json = excluded.options_json, created_at = excluded.created_at`,
@@ -493,7 +678,7 @@ func (s *BridgeStore) SavePollOptions(ctx context.Context, pollID, chatJID strin
 
 // DeletePollOptions forgets options saved for a poll that was never sent.
 func (s *BridgeStore) DeletePollOptions(ctx context.Context, pollID string) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM bridge_polls WHERE poll_id = ?`, pollID); err != nil {
+	if _, err := s.execCached(ctx, &s.stmtDeletePollOptions, `DELETE FROM bridge_polls WHERE poll_id = ?`, pollID); err != nil {
 		return fmt.Errorf("delete poll options: %w", err)
 	}
 	return nil
@@ -504,7 +689,10 @@ func (s *BridgeStore) GetPollOptions(ctx context.Context, pollID string) ([]stri
 		return nil, false, nil
 	}
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT options_json FROM bridge_polls WHERE poll_id = ?`, pollID).Scan(&raw)
+	err := s.queryRowCached(
+		ctx, &s.stmtGetPollOptions, `SELECT options_json FROM bridge_polls WHERE poll_id = ?`,
+		[]any{&raw}, pollID,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -558,8 +746,8 @@ func (s *BridgeStore) SaveMessage(ctx context.Context, msg StoredMessage) error 
 	}
 	// A message keeps the time it was sent: an edit (or a replay) of the same msg_id updates
 	// its content but never moves it later in the chat, whichever copy arrives first.
-	_, err := s.db.ExecContext(
-		ctx,
+	_, err := s.execCached(
+		ctx, &s.stmtSaveMessage,
 		`INSERT INTO bridge_messages(msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(msg_id) DO UPDATE SET chat_jid = excluded.chat_jid, sender_jid = excluded.sender_jid, from_me = excluded.from_me, msg_type = excluded.msg_type, body = excluded.body, ts_unix = MIN(ts_unix, excluded.ts_unix), content = excluded.content, edited = MAX(edited, excluded.edited)`,
@@ -583,11 +771,25 @@ func (s *BridgeStore) GetMessage(ctx context.Context, msgID string) (StoredMessa
 	var out StoredMessage
 	var fromMe, edited int
 	var tsUnix int64
-	err := s.db.QueryRowContext(
-		ctx,
-		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited FROM bridge_messages WHERE msg_id = ?`,
-		msgID,
-	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content, &edited)
+	s.stmtsMu.RLock()
+	if s.closed {
+		s.stmtsMu.RUnlock()
+		return StoredMessage{}, false, fmt.Errorf("query message: %w", errBridgeStoreClosed)
+	}
+	var err error
+	if stmt := s.stmtGetMessage; stmt != nil {
+		err = stmt.QueryRowContext(
+			ctx,
+			msgID,
+		).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content, &edited)
+	} else {
+		err = s.db.QueryRowContext(
+			ctx,
+			`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix, content, edited FROM bridge_messages WHERE msg_id = ?`,
+			msgID,
+		).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix, &out.Content, &edited)
+	}
+	s.stmtsMu.RUnlock()
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredMessage{}, false, nil
 	}
@@ -607,12 +809,26 @@ func (s *BridgeStore) GetLastChatMessage(ctx context.Context, chatJID string) (S
 	var out StoredMessage
 	var fromMe int
 	var tsUnix int64
-	err := s.db.QueryRowContext(
-		ctx,
-		`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix
+	s.stmtsMu.RLock()
+	if s.closed {
+		s.stmtsMu.RUnlock()
+		return StoredMessage{}, false, fmt.Errorf("query last chat message: %w", errBridgeStoreClosed)
+	}
+	var err error
+	if stmt := s.stmtGetLastChatMessage; stmt != nil {
+		err = stmt.QueryRowContext(
+			ctx,
+			chatJID,
+		).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
+	} else {
+		err = s.db.QueryRowContext(
+			ctx,
+			`SELECT msg_id, chat_jid, sender_jid, from_me, msg_type, body, ts_unix
 		 FROM bridge_messages WHERE chat_jid = ? ORDER BY ts_unix DESC, rowid DESC LIMIT 1`,
-		chatJID,
-	).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
+			chatJID,
+		).Scan(&out.ID, &out.ChatJID, &out.SenderJID, &fromMe, &out.MsgType, &out.Body, &tsUnix)
+	}
+	s.stmtsMu.RUnlock()
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredMessage{}, false, nil
 	}
@@ -636,8 +852,8 @@ func (s *BridgeStore) SaveBotContactLabel(ctx context.Context, jid string, keyID
 	if s == nil || s.db == nil || jid == "" || len(keyID) == 0 || len(indexMAC) == 0 || len(valueMAC) == 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(
-		ctx,
+	_, err := s.execCached(
+		ctx, &s.stmtSaveBotContactLabel,
 		`INSERT INTO bridge_bot_contact_labels (jid, key_id, index_mac, value_mac, label_name)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(jid, key_id) DO UPDATE SET
@@ -660,11 +876,22 @@ func (s *BridgeStore) ListBotContactLabels(ctx context.Context, jid string) ([]B
 	if s == nil || s.db == nil || jid == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT key_id, index_mac, value_mac, label_name FROM bridge_bot_contact_labels WHERE jid = ?`,
-		jid,
-	)
+	s.stmtsMu.RLock()
+	defer s.stmtsMu.RUnlock()
+	if s.closed {
+		return nil, fmt.Errorf("list bot contact labels: %w", errBridgeStoreClosed)
+	}
+	var rows *sql.Rows
+	var err error
+	if stmt := s.stmtListBotContactLabels; stmt != nil {
+		rows, err = stmt.QueryContext(ctx, jid)
+	} else {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT key_id, index_mac, value_mac, label_name FROM bridge_bot_contact_labels WHERE jid = ?`,
+			jid,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list bot contact labels: %w", err)
 	}
@@ -687,7 +914,7 @@ func (s *BridgeStore) DeleteBotContactLabel(ctx context.Context, jid string, key
 	if s == nil || s.db == nil || jid == "" || len(keyID) == 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM bridge_bot_contact_labels WHERE jid = ? AND key_id = ?`, jid, keyID)
+	_, err := s.execCached(ctx, &s.stmtDeleteBotContactLabel, `DELETE FROM bridge_bot_contact_labels WHERE jid = ? AND key_id = ?`, jid, keyID)
 	if err != nil {
 		return fmt.Errorf("delete bot contact label: %w", err)
 	}
@@ -698,7 +925,7 @@ func (s *BridgeStore) MarkUnreconciledContact(ctx context.Context, jid string) e
 	if s == nil || s.db == nil || jid == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO bridge_unreconciled_contacts (jid) VALUES (?) ON CONFLICT(jid) DO NOTHING`, jid)
+	_, err := s.execCached(ctx, &s.stmtMarkUnreconciledContact, `INSERT INTO bridge_unreconciled_contacts (jid) VALUES (?) ON CONFLICT(jid) DO NOTHING`, jid)
 	if err != nil {
 		return fmt.Errorf("mark unreconciled contact: %w", err)
 	}
@@ -709,9 +936,47 @@ func (s *BridgeStore) ClearUnreconciledContact(ctx context.Context, jid string) 
 	if s == nil || s.db == nil || jid == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM bridge_unreconciled_contacts WHERE jid = ?`, jid)
+	_, err := s.execCached(ctx, &s.stmtClearUnreconciledContact, `DELETE FROM bridge_unreconciled_contacts WHERE jid = ?`, jid)
 	if err != nil {
 		return fmt.Errorf("clear unreconciled contact: %w", err)
+	}
+	return nil
+}
+
+// ClearUnreconciledContacts removes all given markers in one transaction with a
+// single prepared delete, so a bulk contact sync does not pay one commit per JID.
+func (s *BridgeStore) ClearUnreconciledContacts(ctx context.Context, jids []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	s.stmtsMu.RLock()
+	defer s.stmtsMu.RUnlock()
+	if s.closed {
+		return errBridgeStoreClosed
+	}
+	if len(jids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin clear unreconciled contacts: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM bridge_unreconciled_contacts WHERE jid = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare clear unreconciled contacts: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, jid := range jids {
+		if jid == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, jid); err != nil {
+			return fmt.Errorf("clear unreconciled contacts: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit clear unreconciled contacts: %w", err)
 	}
 	return nil
 }
@@ -721,7 +986,11 @@ func (s *BridgeStore) HasUnreconciledContact(ctx context.Context, jid string) (b
 		return false, nil
 	}
 	var found int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM bridge_unreconciled_contacts WHERE jid = ? LIMIT 1`, jid).Scan(&found)
+	err := s.queryRowCached(
+		ctx, &s.stmtHasUnreconciledContact,
+		`SELECT 1 FROM bridge_unreconciled_contacts WHERE jid = ? LIMIT 1`,
+		[]any{&found}, jid,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -736,7 +1005,10 @@ func (s *BridgeStore) GetMeta(ctx context.Context, key string) (string, bool, er
 		return "", false, nil
 	}
 	var val string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM bridge_meta WHERE key = ?`, key).Scan(&val)
+	err := s.queryRowCached(
+		ctx, &s.stmtGetMeta, `SELECT value FROM bridge_meta WHERE key = ?`,
+		[]any{&val}, key,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -753,8 +1025,8 @@ func (s *BridgeStore) StoreID(ctx context.Context) (string, error) {
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", fmt.Errorf("generate store id: %w", err)
 	}
-	if _, err := s.db.ExecContext(
-		ctx,
+	if _, err := s.execCached(
+		ctx, &s.stmtInitStoreID,
 		`INSERT INTO bridge_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
 		metaKeyStoreID, hex.EncodeToString(buf[:]),
 	); err != nil {
@@ -768,8 +1040,8 @@ func (s *BridgeStore) SetMeta(ctx context.Context, key, value string) error {
 	if key == "" {
 		return errors.New("meta key is required")
 	}
-	_, err := s.db.ExecContext(
-		ctx,
+	_, err := s.execCached(
+		ctx, &s.stmtSetMeta,
 		`INSERT INTO bridge_meta(key, value) VALUES (?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		key, value,
@@ -784,7 +1056,7 @@ func (s *BridgeStore) DeleteMeta(ctx context.Context, key string) error {
 	if key == "" {
 		return errors.New("meta key is required")
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM bridge_meta WHERE key = ?`, key); err != nil {
+	if _, err := s.execCached(ctx, &s.stmtDeleteMeta, `DELETE FROM bridge_meta WHERE key = ?`, key); err != nil {
 		return fmt.Errorf("delete meta %q: %w", key, err)
 	}
 	return nil
@@ -795,6 +1067,11 @@ func (s *BridgeStore) DeleteMeta(ctx context.Context, key string) error {
 // non-store_id metadata) and rotates store_id so SSE clients discard any
 // cursor from the logged-out account.
 func (s *BridgeStore) ResetAccountState(ctx context.Context) (string, error) {
+	s.stmtsMu.RLock()
+	defer s.stmtsMu.RUnlock()
+	if s.closed {
+		return "", errBridgeStoreClosed
+	}
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", fmt.Errorf("generate store id: %w", err)
