@@ -155,6 +155,14 @@ def _trim_malloc() -> None:
         pass
 
 
+_MALLOC_TRIM_WINDOW_THRESHOLD = 4
+
+
+def _trim_malloc_after_batch(window_count: int) -> None:
+    if window_count > _MALLOC_TRIM_WINDOW_THRESHOLD:
+        _trim_malloc()
+
+
 def _onnx_deps_available() -> bool:
     return all(importlib.util.find_spec(name) is not None for name in ("onnxruntime", "tokenizers", "numpy"))
 
@@ -1069,10 +1077,15 @@ def resolve_bio_window_fusion(head=None) -> str:
 
 
 def _bio_normalize_text(text, normalization: str):
-    from pii_mask_norm import normalize_text_with_map, sanitize_surrogates
+    from pii_mask_norm import (
+        _normalize_text_with_map_sanitized,
+        sanitize_surrogates,
+    )
 
     safe_text = sanitize_surrogates("" if text is None else str(text))
-    normalized_text, norm_map = normalize_text_with_map(safe_text, normalization or "none")
+    normalized_text, norm_map = _normalize_text_with_map_sanitized(
+        safe_text, normalization or "none"
+    )
     return safe_text, normalized_text, norm_map
 
 
@@ -1099,7 +1112,9 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
             boundaries.append(boundaries[-1] + len(window_offsets))
             logits_parts.append(window_logits[win_idx])
         if logits_parts:
-            row_logits = np.concatenate(logits_parts, axis=0).astype(np.float32)
+            row_logits = np.concatenate(logits_parts, axis=0).astype(
+                np.float32, copy=False
+            )
         else:
             row_logits = np.zeros((0, head.num_classes), dtype=np.float32)
         scaled_logits = head.apply_temperature(row_logits)
@@ -1125,12 +1140,14 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
     return results
 
 
-def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
+def _run_model_mask_spans_batch_bio_onnx(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX typed-BIO inference path; intentionally does not import torch."""
     if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+        return [[] for _ in texts], 0
     if not texts:
-        return []
+        return [], 0
     import numpy as np
 
     tokenizer = _TOKENIZER
@@ -1165,7 +1182,6 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
             raise MaskTruncated("mask truncated")
 
         first_window = len(windows)
-        trimmed_window_offsets = []
         for row, encoded in enumerate(encoded_windows):
             row_ids = np.asarray(encoded.ids, dtype=np.int64)
             row_mask = np.asarray(encoded.attention_mask, dtype=np.int64)
@@ -1186,7 +1202,6 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
                     "offsets": offsets,
                 }
             )
-            trimmed_window_offsets.append(offsets)
         prepared.append(
             {
                 "safe_text": safe_text,
@@ -1231,14 +1246,23 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
                     row_logits = logits[row, : item["width"]]
                 window_logits[win_idx] = np.asarray(row_logits, dtype=np.float32)
 
-    return _decode_bio_prepared(prepared, windows, window_logits, head)
+    results = _decode_bio_prepared(prepared, windows, window_logits, head)
+    return results, len(windows)
 
 
-def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
+def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_onnx(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_bio_torch(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
     if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+        return [[] for _ in texts], 0
     if not texts:
-        return []
+        return [], 0
     import numpy as np
     import torch
 
@@ -1286,7 +1310,6 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
         input_ids = encoded["input_ids"].detach().cpu()
         attention_mask = encoded["attention_mask"].detach().cpu()
         first_window = len(windows)
-        trimmed_window_offsets = []
         for row in range(n_windows):
             width = int(attention_mask[row].sum().item())
             if width <= 0:
@@ -1307,7 +1330,6 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
                     "offsets": row_offsets,
                 }
             )
-            trimmed_window_offsets.append(row_offsets)
         prepared.append(
             {
                 "safe_text": safe_text,
@@ -1381,16 +1403,25 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
                         row_logits = logits[row, : item["width"]]
                     window_logits[win_idx] = row_logits
 
-    return _decode_bio_prepared(prepared, windows, window_logits, head)
+    results = _decode_bio_prepared(prepared, windows, window_logits, head)
+    return results, len(windows)
 
 
-def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
+def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_torch(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_onnx(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX inference path; intentionally does not import torch."""
     global _MASK_OPTION_CACHE
     if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+        return [[] for _ in texts], 0
     if not texts:
-        return []
+        return [], 0
     import numpy as np
 
     from pii_mask_head import (
@@ -1494,6 +1525,12 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
             _MASK_THRESHOLD,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
+    return results, len(windows)
+
+
+def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_onnx(texts)
+    _trim_malloc_after_batch(window_count)
     return results
 
 
@@ -1516,6 +1553,15 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
         and isinstance(_TOKENIZER, _FastTokenizerAdapter)
     ):
         return _model_mask_spans_batch_onnx(texts)
+    results, window_count = _run_model_mask_spans_batch_attention(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_attention(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
+    global _MASK_OPTION_CACHE
     import torch
 
     from pii_mask_head import (
@@ -1655,7 +1701,7 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
             _MASK_THRESHOLD,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
-    return results
+    return results, len(windows)
 
 
 def model_mask_spans(text: str) -> list[dict]:
@@ -1692,24 +1738,60 @@ def authorized(handler: BaseHTTPRequestHandler) -> bool:
     )
 
 
+ThreadingHTTPServer.daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     timeout = 30
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("[INFO] " + (fmt % args) + "\n")
 
-    def _send(self, status: int, payload: dict | list) -> None:
+    def _send(self, status: int, payload: dict | list, *, close: bool = False) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        if close:
+            self.close_connection = True
+            self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _content_length_values(self) -> list[str]:
+        return [str(value) for value in (self.headers.get_all("content-length") or [])]
+
+    def _parse_content_length(self) -> int | None:
+        values = self._content_length_values()
+        if not values:
+            return 0
+        if len(values) != 1:
+            return None
+        raw = values[0].strip()
+        if "," in raw:
+            return None
+        try:
+            length = int(raw)
+        except ValueError:
+            return None
+        if length < 0:
+            return None
+        return length
+
+    def _has_unconsumed_body_headers(self) -> bool:
+        transfer_encoding = self.headers.get("transfer-encoding")
+        return bool(transfer_encoding and transfer_encoding.strip()) or bool(
+            self._content_length_values()
+        )
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path not in ("/health", "/healthz"):
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "not found"}, close=True)
+            return
+        if self._content_length_values() and self._parse_content_length() is None:
+            self._send(400, {"error": "bad_content_length"}, close=True)
             return
         ready = _ENCODER is not None and _MASK_HEAD is not None
         self._send(
@@ -1726,29 +1808,30 @@ class Handler(BaseHTTPRequestHandler):
                 "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
                 "backend": _BACKEND,
             },
+            close=self._has_unconsumed_body_headers(),
         )
 
     def do_POST(self) -> None:
         if not authorized(self):
-            self._send(401, {"error": "unauthorized"})
+            self._send(401, {"error": "unauthorized"}, close=True)
             return
         path = self.path.split("?", 1)[0]
         if path != "/v1/mask":
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "not found"}, close=True)
             return
-        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
-            self._send(411, {"error": "length_required"})
+        transfer_encoding = self.headers.get("transfer-encoding")
+        if transfer_encoding is not None:
+            if "chunked" in transfer_encoding.lower():
+                self._send(411, {"error": "length_required"}, close=True)
+            else:
+                self._send(400, {"error": "unsupported_transfer_encoding"}, close=True)
             return
-        try:
-            length = int(self.headers.get("content-length") or 0)
-        except ValueError:
-            self._send(400, {"error": "bad_content_length"})
-            return
-        if length < 0:
-            self._send(400, {"error": "bad_content_length"})
+        length = self._parse_content_length()
+        if length is None:
+            self._send(400, {"error": "bad_content_length"}, close=True)
             return
         if length > MAX_BODY:
-            self._send(413, {"error": "payload_too_large"})
+            self._send(413, {"error": "payload_too_large"}, close=True)
             return
         raw = self.rfile.read(length) if length else b"{}"
         try:
