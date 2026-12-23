@@ -220,7 +220,7 @@ async function handleWaMessage(msg, {
     from: msg.from,
   });
   if (preIgnore.ignore) {
-    log.info(`skip message (${preIgnore.reason})`, { chatId: msg.from || null });
+    log.info(`skip message (${preIgnore.reason})`, { chatId: log.redactId(msg.from || null) });
     return { ignored: true, reason: preIgnore.reason };
   }
 
@@ -259,6 +259,7 @@ async function handleWaMessage(msg, {
   }
   const restored = () => Boolean(userRestoredChats &&
     (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const restoredDegraded = () => Boolean(userRestoredChats && userRestoredChats.isDegraded?.());
   const listName = chatListName(uncertain ? contact : sender || contact, msg);
   if (inbound) {
     inbound.listName = listName;
@@ -286,6 +287,7 @@ async function handleWaMessage(msg, {
       chatId,
       savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
       userRestored: restored(),
+      userRestoredDegraded: restoredDegraded(),
       messageId: incomingMessageId(msg),
     },
     {
@@ -318,6 +320,7 @@ async function handleWaMessage(msg, {
         operatorMode: operator ? operator.mode() : 'auto',
         holdBlock: operator ? operator.awaitingChoice() : false,
         userRestored: restored(),
+        userRestoredDegraded: restoredDegraded(),
       }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
@@ -397,7 +400,7 @@ async function handleWaMessage(msg, {
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
   if (!wid) {
-    log.error('guided review has no self chat', { chatId });
+    log.error('guided review has no self chat', { chatId: log.redactId(chatId) });
     return result;
   }
   try {
@@ -430,12 +433,12 @@ async function handleWaMessage(msg, {
     if (delivered?.explanation) result.explanation = delivered.explanation;
     if (delivered && delivered.deliveryError) {
       log.warn('guided card or poll failed', {
-        chatId,
+        chatId: log.redactId(chatId),
         error: delivered.deliveryError,
       });
     }
   } catch (err) {
-    log.error('guided review failed', { chatId, error: err.message });
+    log.error('guided review failed', { chatId: log.redactId(chatId), error: err.message });
   }
   return result;
 }
@@ -959,7 +962,7 @@ function attachHandlers(transport, deps) {
     const event = session();
     const { alias } = await verifiedChatAlias(event.transport, chatId);
     if (alias && event.isCurrent()) record(alias);
-    log.info('chat restored by user; model verdicts only alert from now on', { chatId });
+    log.info('chat restored by user; model verdicts only alert from now on', { chatId: log.redactId(chatId) });
   });
 
   transport.on('vote_update', async (vote) => {
