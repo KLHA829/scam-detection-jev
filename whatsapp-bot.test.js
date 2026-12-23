@@ -961,6 +961,7 @@ describe('startup preflight', () => {
           assert.equal(err.code, 'llm_url_missing');
           assert.match(err.message, /LLM_REVIEW_API_URL/);
           assert.match(err.message, /OPENAI_BASE_URL/);
+          assert.match(err.message, /OPENAI_API_BASE/);
           assert.match(err.message, /LLM_REVIEW_ENABLED=false/);
           return true;
         },
@@ -983,6 +984,24 @@ describe('startup preflight', () => {
       }),
       /LLM_REVIEW_MIN_CONFIDENCE/,
     );
+  });
+
+  it('rejects invalid LLM_REVIEW_MAX_TOKENS at preflight', async () => {
+    for (const raw of ['-1', '12.5', 'nope']) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: raw },
+          maskClient: maskStub(),
+        }),
+        /LLM_REVIEW_MAX_TOKENS/,
+        raw,
+      );
+    }
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: 'off' },
+      maskClient: maskStub(),
+    });
+    assert.equal(out.llmUrl, null);
   });
 
   it('main refuses to initialize WhatsApp when preflight fails', async () => {

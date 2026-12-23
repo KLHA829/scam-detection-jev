@@ -1080,8 +1080,8 @@ async function runStartupPreflight({ env = process.env, maskClient, llmReview } 
     if (!llmUrl) {
       throw new StartupPreflightError(
         'llm_url_missing',
-        '已開啟 AI 檢查（LLM_REVIEW_ENABLED），但未設定有效嘅 LLM_REVIEW_API_URL 或 OPENAI_BASE_URL。請設定 HTTP(S) 端點，或設 LLM_REVIEW_ENABLED=false。',
-        'LLM review is enabled (LLM_REVIEW_ENABLED) but LLM_REVIEW_API_URL / OPENAI_BASE_URL is not configured. Set a valid HTTP(S) endpoint or set LLM_REVIEW_ENABLED=false.',
+        '已開啟 AI 檢查（LLM_REVIEW_ENABLED），但未設定有效嘅 LLM_REVIEW_API_URL、OPENAI_BASE_URL 或 OPENAI_API_BASE。請設定 HTTP(S) 端點，或設 LLM_REVIEW_ENABLED=false。',
+        'LLM review is enabled (LLM_REVIEW_ENABLED) but LLM_REVIEW_API_URL / OPENAI_BASE_URL / OPENAI_API_BASE is not configured. Set a valid HTTP(S) endpoint or set LLM_REVIEW_ENABLED=false.',
       );
     }
   }
