@@ -25,13 +25,13 @@ const { isAllowlistedHost } = require('../lib/lookalike');
 
 const PHISHTANK_CSV_URL = 'https://data.phishtank.com/data/online-valid.csv';
 const HKMA_FRAUD_SCAMS_URL =
-  'https://api.hkma.gov.hk/public/bank-svf-info/fraudulent-bank-scams';
-const PHISHING_DATABASE_URL =
-  'https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt';
+  'https://api.hkma.gov.hk/public/bank-svf-info/fraudulent-bank-scams?lang=en';
+const PHISHING_DATABASE_URL = 'https://phish.co.za/latest/phishing-domains-ACTIVE.txt';
 const DEFAULT_OUT = path.join(__dirname, '..', 'data', 'threat-feed-hosts.json');
 const DEFAULT_MAX_HOSTS = 5000;
 const DEFAULT_HKMA_PAGE_SIZE = 100;
 const DEFAULT_HKMA_MAX_PAGES = 50;
+const MAX_HKMA_PAGE_SIZE = 100;
 
 /**
  * Exact shared-hosting / public-suffix entries are dropped: suffix matching
@@ -269,7 +269,7 @@ function hostFromUrl(raw) {
 
 /**
  * Parse a feed address safely: accepts full URLs, scheme-less domains and
- * common defanged spellings (hxxps://, [.], (.), [dot]) without ever trusting
+ * common defanged spellings (hxxps://, hxxs://, [-], [.], (.), [dot]) without ever trusting
  * raw text as a hostname.
  */
 function hostFromFeedToken(raw) {
@@ -279,10 +279,12 @@ function hostFromFeedToken(raw) {
   if (!value) return null;
   value = value
     .replace(/^hxxps(?=[:[])/i, 'https')
+    .replace(/^hxxs(?=[:[])/i, 'https')
     .replace(/^hxxp(?=[:[])/i, 'http')
     .replace(/\[(?:\.|dot)\]/gi, '.')
     .replace(/\((?:\.|dot)\)/gi, '.')
     .replace(/\{(?:\.|dot)\}/gi, '.')
+    .replace(/\[-\]/g, '-')
     .replace(/\[:\/\/\]/g, '://')
     .replace(/\[:\]/g, ':')
     .replace(/\[\/\]/g, '/');
@@ -385,7 +387,6 @@ function hostsFromPhishingDatabase(text, limit = Infinity) {
   const hosts = [];
   const seen = new Set();
   for (const line of String(text).split(/\r?\n/)) {
-    if (hosts.length >= limit) break;
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const token = trimmed.split(/\s+/)[0];
@@ -394,7 +395,13 @@ function hostsFromPhishingDatabase(text, limit = Infinity) {
     seen.add(host);
     hosts.push(host);
   }
-  return hosts;
+  const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : Infinity;
+  if (!Number.isFinite(cap) || hosts.length <= cap) return hosts;
+  const sampled = [];
+  for (let i = 0; i < cap; i += 1) {
+    sampled.push(hosts[Math.floor((i * hosts.length) / cap)]);
+  }
+  return sampled;
 }
 
 async function fetchPhishTankHosts(options = {}) {
@@ -409,7 +416,10 @@ async function fetchPhishTankHosts(options = {}) {
 async function fetchHkmaHosts(options = {}) {
   const url = options.url || HKMA_FRAUD_SCAMS_URL;
   const fetchImpl = options.fetchImpl || fetch;
-  const pageSize = options.pageSize || DEFAULT_HKMA_PAGE_SIZE;
+  const pageSize = Math.min(
+    positiveInt(options.pageSize, DEFAULT_HKMA_PAGE_SIZE),
+    MAX_HKMA_PAGE_SIZE,
+  );
   const maxPages = options.maxPages || DEFAULT_HKMA_MAX_PAGES;
   const maxHosts = options.maxHosts || Infinity;
   const hosts = [];

@@ -19,6 +19,8 @@ const {
   mergeThreatFeeds,
   atomicWriteJson,
   updateThreatFeeds,
+  HKMA_FRAUD_SCAMS_URL,
+  PHISHING_DATABASE_URL,
 } = require('./update-threat-feeds');
 const { matchLinkScam } = require('../lib/link-rules');
 const { resetMaliciousHostsCache } = require('../lib/malicious-hosts');
@@ -59,6 +61,9 @@ describe('update-threat-feeds host parsing and safety filters', () => {
       ['https://hsbc.com@evil.com', 'evil.com'],
       ['"<golden-phish.com>"', 'golden-phish.com'],
       ['hxxp[://]bracket[.]com/x', 'bracket.com'],
+      ['hxxps://heurosas[-]eu[.]com/', 'heurosas-eu.com'],
+      ['hxxs://typo-bank.com/login', 'typo-bank.com'],
+      ['hxxs[:]//typo-bracket[.]com', 'typo-bracket.com'],
       ['javascript:alert(1)', null],
       ['mailto:help@evil.com', null],
       ['', null],
@@ -100,6 +105,19 @@ describe('update-threat-feeds host parsing and safety filters', () => {
       '3,https://com.hk/x,http://x,2026-03-01T00:00:00+00:00,yes,2026-03-01T01:00:00+00:00,yes,Other',
     ].join('\n');
     assert.deepEqual(hostsFromPhishTank(csv), ['evil-phish.com']);
+  });
+});
+
+describe('feed endpoint defaults', () => {
+  it('uses live-verified default feed URLs', () => {
+    assert.equal(
+      HKMA_FRAUD_SCAMS_URL,
+      'https://api.hkma.gov.hk/public/bank-svf-info/fraudulent-bank-scams?lang=en',
+    );
+    assert.equal(
+      PHISHING_DATABASE_URL,
+      'https://phish.co.za/latest/phishing-domains-ACTIVE.txt',
+    );
   });
 });
 
@@ -239,6 +257,38 @@ describe('HKMA Fraudulent Bank Scams API parsing', () => {
     assert.equal(hostCalls, 1);
   });
 
+  it('clamps page size to 100 and paginates past a clamped first page', async () => {
+    const requests = [];
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+      fraud_website_address: `hkma-clamp-${index}.com`,
+    }));
+    const hosts = await fetchHkmaHosts({
+      fetchImpl: async (url) => {
+        requests.push(String(url));
+        const offset = new URL(url).searchParams.get('offset');
+        if (offset === '0') {
+          return jsonResponse({
+            header: { success: true },
+            result: { records: firstPage },
+          });
+        }
+        return jsonResponse({
+          header: { success: true },
+          result: { records: [{ fraud_website_address: 'hkma-clamp-second.com' }] },
+        });
+      },
+      pageSize: 500,
+      maxPages: 5,
+    });
+    assert.equal(hosts.length, 101);
+    assert.equal(hosts[0], 'hkma-clamp-0.com');
+    assert.equal(hosts[100], 'hkma-clamp-second.com');
+    assert.deepEqual(requests, [
+      `${HKMA_FRAUD_SCAMS_URL}&offset=0&limit=100`,
+      `${HKMA_FRAUD_SCAMS_URL}&offset=100&limit=100`,
+    ]);
+  });
+
   it('rejects non-OK or missing HKMA responses', async () => {
     await assert.rejects(
       fetchHkmaHosts({
@@ -281,6 +331,23 @@ describe('Phishing.Database domain list parsing', () => {
       'victim.github.io',
     ]);
     assert.deepEqual(hostsFromPhishingDatabase(text, 1), ['evil-pd.com']);
+  });
+
+  it('uniformly stride-samples filtered hosts across the full list when capped', () => {
+    const text = Array.from(
+      { length: 26 },
+      (_, index) => `${String.fromCharCode(97 + index)}-phish.com`,
+    ).join('\n');
+    const sampled = hostsFromPhishingDatabase(text, 5);
+    assert.deepEqual(sampled, [
+      'a-phish.com',
+      'f-phish.com',
+      'k-phish.com',
+      'p-phish.com',
+      'u-phish.com',
+    ]);
+    assert.deepEqual(hostsFromPhishingDatabase(text, 5), sampled);
+    assert.deepEqual(hostsFromPhishingDatabase(text, 0), []);
   });
 });
 
