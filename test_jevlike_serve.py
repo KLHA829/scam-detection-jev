@@ -6181,5 +6181,126 @@ class PythonWorkerOptimizationParityTests(unittest.TestCase):
             server.server_close()
 
 
+
+class StartupConfigValidationTests(unittest.TestCase):
+    def test_resolve_port_accepts_blank_and_valid_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_PORT": ""}):
+            self.assertEqual(serve.resolve_port(), serve.DEFAULT_PORT)
+        with patch.dict(os.environ, {"JEVLIKE_PORT": " 9001 "}):
+            self.assertEqual(serve.resolve_port(), 9001)
+        for raw in ("not-a-port", "0", "-1", "65536", "1.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_PORT": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_port()
+                self.assertIn("JEVLIKE_PORT", str(ctx.exception))
+                self.assertIn("65535", str(ctx.exception))
+
+    def test_resolve_max_body_accepts_blank_and_positive_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": ""}):
+            self.assertEqual(serve.resolve_max_body(), serve.DEFAULT_MAX_BODY)
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": " 1234 "}):
+            self.assertEqual(serve.resolve_max_body(), 1234)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_MAX_BODY": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_body()
+                self.assertIn("JEVLIKE_MAX_BODY", str(ctx.exception))
+
+    def test_validate_mask_env_config_accepts_blank_and_known_modes(self):
+        with patch.dict(
+            os.environ,
+            {"JEVLIKE_MASK_NORMALIZATION": "", "JEVLIKE_WINDOW_FUSION": ""},
+        ):
+            serve.validate_mask_env_config()
+        for normalization in sorted(serve._BIO_NORMALIZATION_MODES):
+            for fusion in sorted(serve._BIO_WINDOW_FUSION_MODES):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_MASK_NORMALIZATION": normalization,
+                        "JEVLIKE_WINDOW_FUSION": fusion,
+                    },
+                ):
+                    serve.validate_mask_env_config()
+
+    def test_validate_mask_env_config_rejects_unknown_modes(self):
+        for key in ("JEVLIKE_MASK_NORMALIZATION", "JEVLIKE_WINDOW_FUSION"):
+            with self.subTest(key=key), patch.dict(
+                os.environ,
+                {"JEVLIKE_MASK_NORMALIZATION": "", "JEVLIKE_WINDOW_FUSION": "", key: "bogus"},
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.validate_mask_env_config()
+                self.assertIn(key, str(ctx.exception))
+                self.assertIn("bogus", str(ctx.exception))
+
+    def test_main_rejects_bad_safety_env_before_loading_runtime(self):
+        import io
+        import sys
+
+        base_env = {
+            "JEVLIKE_PORT": "",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        cases = [
+            ("JEVLIKE_PORT", "not-a-port"),
+            ("JEVLIKE_PORT", "0"),
+            ("JEVLIKE_PORT", "65536"),
+            ("JEVLIKE_MAX_BODY", "not-a-number"),
+            ("JEVLIKE_MAX_BODY", "0"),
+            ("JEVLIKE_MASK_NORMALIZATION", "bogus"),
+            ("JEVLIKE_WINDOW_FUSION", "bogus"),
+        ]
+        for var, value in cases:
+            stderr_buf = io.StringIO()
+            with (
+                self.subTest(var=var, value=value),
+                patch.dict(os.environ, {**base_env, var: value}),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "load_runtime") as mock_load,
+                patch.object(serve, "ThreadingHTTPServer") as mock_server,
+                patch.object(sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    serve.main()
+                self.assertEqual(ctx.exception.code, 1)
+                mock_load.assert_not_called()
+                mock_server.assert_not_called()
+                output = stderr_buf.getvalue()
+                self.assertIn("[ERROR]", output)
+                self.assertIn(var, output)
+                self.assertIn("必須", output)
+
+    def test_cli_reports_clear_config_error_for_bad_port(self):
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        case_env = {
+            "JEVLIKE_PORT": "not-a-port",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        for key in list(env):
+            if key in ("JEVLIKE_PORT", "JEVLIKE_MAX_BODY", "JEVLIKE_MASK_NORMALIZATION", "JEVLIKE_WINDOW_FUSION"):
+                env.pop(key, None)
+        env.update(case_env)
+        proc = subprocess.run(
+            [sys.executable, str(serve.ROOT / "jevlike_serve.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("JEVLIKE_PORT", proc.stderr)
+        self.assertIn("must be an integer", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
