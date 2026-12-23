@@ -242,7 +242,13 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
-| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline PhishTank verified-online snapshot. A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
+| `THREAT_FEED_MAX_HOSTS` | `5000` | Global cap on merged hosts written to `data/threat-feed-hosts.json`; sources are round-robin merged and deduped. |
+| `THREAT_FEED_HOSTS_OUT` | `data/threat-feed-hosts.json` | Output path override for `scripts/update-threat-feeds.js` (also accepts a CLI path argument). |
+| `PHISHTANK_CSV_URL` | PhishTank `online-valid.csv` | PhishTank feed URL override for the manual/cron refresh script. |
+| `HKMA_FRAUD_SCAMS_URL`, `HKMA_FRAUD_PAGE_SIZE`, `HKMA_FRAUD_MAX_PAGES` | HKMA API URL (`?lang=en`), `100`, `50` | HKMA Fraudulent Bank Scams API endpoint, per-request `limit` (clamped to the API maximum of `100`), and pagination safety cap for the manual/cron refresh script. |
+| `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
@@ -259,11 +265,12 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
-| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. Without a URL, review fails closed. |
+| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. With the default `LLM_REVIEW_ENABLED=true`, startup refuses to run without a valid HTTP(S) URL; set `LLM_REVIEW_ENABLED=false` to start without one (review then fails closed). |
 | `LLM_REVIEW_API_KEY`, `OPENAI_API_KEY` | Empty | First nonempty key wins; empty omits the authorization header. |
 | `LLM_REVIEW_MODEL` | `gpt-4o-mini` | Chat model name. |
 | `LLM_REVIEW_TIMEOUT_MS` | `8000` | Chat request timeout in ms. |
-| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive. |
+| `LLM_REVIEW_MAX_TOKENS` | `400` | Maximum output tokens (`max_tokens`) sent per review request; positive integer or `0`/`off` to omit `max_tokens`; invalid values fail startup. |
+| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
 | `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |

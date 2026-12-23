@@ -5,6 +5,9 @@ const { findMaskSpans } = require('./test/support/mask-spans-stub');
 
 function createStubJevlikeClient() {
   return {
+    async health() {
+      return { ok: true, model: 'stub-jevlike', pii_mask: true };
+    },
     async maskMessages(messages) {
       const list = Array.isArray(messages) ? messages : [];
       return {
