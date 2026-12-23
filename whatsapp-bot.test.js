@@ -491,7 +491,7 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
     assert.equal(sent.length, 3);
-    assert.match(sent[0], /^先停一停/);
+    assert.match(sent[0], /^🤖 先停一停/);
     assert.match(sent[1].name, /點處理/);
     assert.match(sent[2], /AI 點睇.*可能.*驗證碼/);
   });
