@@ -1759,16 +1759,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _content_length_values(self) -> list[str]:
+        return [str(value) for value in (self.headers.get_all("content-length") or [])]
+
+    def _parse_content_length(self) -> int | None:
+        values = self._content_length_values()
+        if not values:
+            return 0
+        if len(values) != 1:
+            return None
+        raw = values[0].strip()
+        if "," in raw:
+            return None
+        try:
+            length = int(raw)
+        except ValueError:
+            return None
+        if length < 0:
+            return None
+        return length
+
     def _has_unconsumed_body_headers(self) -> bool:
         transfer_encoding = self.headers.get("transfer-encoding")
-        return bool(transfer_encoding and transfer_encoding.strip()) or (
-            self.headers.get("content-length") is not None
+        return bool(transfer_encoding and transfer_encoding.strip()) or bool(
+            self._content_length_values()
         )
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path not in ("/health", "/healthz"):
             self._send(404, {"error": "not found"}, close=True)
+            return
+        if self._content_length_values() and self._parse_content_length() is None:
+            self._send(400, {"error": "bad_content_length"}, close=True)
             return
         ready = _ENCODER is not None and _MASK_HEAD is not None
         self._send(
@@ -1803,12 +1826,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(400, {"error": "unsupported_transfer_encoding"}, close=True)
             return
-        try:
-            length = int(self.headers.get("content-length") or 0)
-        except ValueError:
-            self._send(400, {"error": "bad_content_length"}, close=True)
-            return
-        if length < 0:
+        length = self._parse_content_length()
+        if length is None:
             self._send(400, {"error": "bad_content_length"}, close=True)
             return
         if length > MAX_BODY:

@@ -1229,6 +1229,60 @@ class KeepAliveBodyTests(unittest.TestCase):
         self.assertIn(b"HTTP/1.1 400", response)
         self.assertIn(b"connection: close", response.lower())
 
+    def test_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        cases = [
+            b"Content-Length: 2\r\nContent-Length: 5\r\n",
+            b"Content-Length: 2\r\nContent-Length: 2\r\n",
+            b"Content-Length: 2, 2\r\n",
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                port = server.server_address[1]
+                try:
+                    with patch.object(serve, "API_KEY", ""):
+                        response = self._exchange(
+                            port,
+                            b"POST /v1/mask HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + headers
+                            + b"\r\n"
+                            b"{}",
+                        )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                self.assertIn(b"HTTP/1.1 400", response)
+                self.assertIn(b"connection: close", response.lower())
+
+    def test_get_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
 
 class OnnxRuntimeSettingsTests(unittest.TestCase):
     def test_resolve_backend_defaults_and_validation(self):
@@ -5837,6 +5891,23 @@ class PythonWorkerOptimizationParityTests(unittest.TestCase):
             x.astype(np.float64).copy(), weight, bias, 1e-5
         )
         self.assertTrue(np.array_equal(expected_norm, actual_norm))
+
+    def test_gelu_helpers_support_scalar_and_zero_d_inputs(self):
+        import math
+
+        import numpy as np
+
+        from pii_mask_head import _gelu_numpy, _gelu_numpy_inplace
+
+        for value in (0.5, np.float64(-1.25), np.array(0.5)):
+            expected = 0.5 * float(np.asarray(value)) * (
+                1.0 + math.erf(float(np.asarray(value)) / math.sqrt(2.0))
+            )
+            with self.subTest(value=repr(value)):
+                self.assertAlmostEqual(float(_gelu_numpy(value)), expected, places=12)
+                self.assertAlmostEqual(
+                    float(_gelu_numpy_inplace(value)), expected, places=12
+                )
 
     def test_logsumexp_step_inplace_matches_reference_axes_and_nonfinite(self):
         import numpy as np

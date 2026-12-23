@@ -830,7 +830,9 @@ def _gelu_numpy(values):
     import numpy as np
 
     x = np.asarray(values, dtype=np.float64)
-    erf_values = _resolve_erf()(x / math.sqrt(2.0))
+    erf_values = np.asarray(
+        _resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64
+    )
     np.add(1.0, erf_values, out=erf_values)
     result = np.multiply(0.5, x)
     result *= erf_values
@@ -840,7 +842,11 @@ def _gelu_numpy(values):
 def _gelu_numpy_inplace(x):
     import numpy as np
 
-    erf_values = _resolve_erf()(x / math.sqrt(2.0))
+    if not isinstance(x, np.ndarray):
+        x = np.asarray(x, dtype=np.float64)
+    erf_values = np.asarray(
+        _resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64
+    )
     np.add(1.0, erf_values, out=erf_values)
     np.multiply(0.5, x, out=x)
     np.multiply(x, erf_values, out=x)
