@@ -97,11 +97,17 @@ function otpSpans(text) {
   return spans;
 }
 
+const FORMAT_CHAR_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+
 function nfkcForUrlScan(text) {
   const chunks = [];
   let idx = 0;
   for (const ch of text) {
     const end = idx + ch.length;
+    if (FORMAT_CHAR_RE.test(ch)) {
+      idx = end;
+      continue;
+    }
     const keep = ch === '\uff08' || ch === '\uff09';
     const folded = keep ? ch : ch.normalize('NFKC');
     const prev = chunks[chunks.length - 1];
@@ -118,17 +124,49 @@ function nfkcForUrlScan(text) {
     chunks.push({ start: idx, end, raw: ch, folded, keep });
     idx = end;
   }
-  let norm = '';
+  const chars = [];
   const mapStart = [];
   const mapEnd = [];
   for (const chunk of chunks) {
     for (let i = 0; i < chunk.folded.length; i += 1) {
+      chars.push(chunk.folded[i]);
       mapStart.push(chunk.start);
       mapEnd.push(chunk.end);
     }
-    norm += chunk.folded;
   }
-  return { norm, mapStart, mapEnd };
+  const rawNorm = chars.join('');
+  for (let i = 0; i + 3 < chars.length; i += 1) {
+    if (
+      chars[i].toLowerCase() === 'h' &&
+      chars[i + 1].toLowerCase() === 'x' &&
+      chars[i + 2].toLowerCase() === 'x' &&
+      chars[i + 3].toLowerCase() === 'p' &&
+      (rawNorm[i + 4] === ':' ||
+        ((rawNorm[i + 4] === 's' || rawNorm[i + 4] === 'S') && rawNorm[i + 5] === ':'))
+    ) {
+      chars[i] = 'h';
+      chars[i + 1] = 't';
+      chars[i + 2] = 't';
+      chars[i + 3] = 'p';
+      i += 3;
+    }
+  }
+  const outChars = [];
+  const outStart = [];
+  const outEnd = [];
+  for (let i = 0; i < chars.length; i += 1) {
+    if (chars[i] === '[' && chars[i + 1] === '.' && chars[i + 2] === ']') {
+      outChars.push('.');
+      outStart.push(mapStart[i]);
+      outEnd.push(mapEnd[i + 2]);
+      i += 2;
+      continue;
+    }
+    outChars.push(chars[i]);
+    outStart.push(mapStart[i]);
+    outEnd.push(mapEnd[i]);
+  }
+  return { norm: outChars.join(''), mapStart: outStart, mapEnd: outEnd };
 }
 
 function urlAuthorityBounds(raw) {

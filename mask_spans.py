@@ -117,10 +117,19 @@ def _otp_spans(text: str) -> list[dict]:
     )
 
 
+_FORMAT_CHAR_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+
+
 def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
-    """NFKC-fold full-width URL characters while preserving full-width parens as delimiters."""
+    """NFKC-fold full-width URL characters while preserving full-width parens as delimiters.
+
+    Also strips zero-width/bidi format characters and folds common defanged forms
+    (hxxp/hxxps, [.]) while mapping every output character back to its raw span.
+    """
     chunks: list[list] = []
     for idx, ch in enumerate(text):
+        if _FORMAT_CHAR_RE.fullmatch(ch):
+            continue
         folded = ch if ch in ("\uff08", "\uff09") else unicodedata.normalize("NFKC", ch)
         if chunks and ch not in ("\uff08", "\uff09") and chunks[-1][2] not in ("\uff08", "\uff09"):
             combined = unicodedata.normalize("NFKC", chunks[-1][2] + ch)
@@ -130,15 +139,47 @@ def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
                 chunks[-1][3] = combined
                 continue
         chunks.append([idx, idx + 1, ch, folded])
-    out_parts: list[str] = []
+    chars: list[str] = []
     map_start: list[int] = []
     map_end: list[int] = []
     for start, end, _raw, folded in chunks:
-        out_parts.append(folded)
-        for _ in folded:
+        for folded_char in folded:
+            chars.append(folded_char)
             map_start.append(start)
             map_end.append(end)
-    return "".join(out_parts), map_start, map_end
+    raw_norm = "".join(chars)
+    for i in range(len(chars) - 4):
+        if (
+            chars[i].lower() == "h"
+            and chars[i + 1].lower() == "x"
+            and chars[i + 2].lower() == "x"
+            and chars[i + 3].lower() == "p"
+            and (
+                raw_norm[i + 4] == ":"
+                or (
+                    raw_norm[i + 4] in ("s", "S")
+                    and i + 5 < len(raw_norm)
+                    and raw_norm[i + 5] == ":"
+                )
+            )
+        ):
+            chars[i : i + 4] = ["h", "t", "t", "p"]
+    out_chars: list[str] = []
+    out_start: list[int] = []
+    out_end: list[int] = []
+    i = 0
+    while i < len(chars):
+        if chars[i] == "[" and i + 2 < len(chars) and chars[i + 1] == "." and chars[i + 2] == "]":
+            out_chars.append(".")
+            out_start.append(map_start[i])
+            out_end.append(map_end[i + 2])
+            i += 3
+            continue
+        out_chars.append(chars[i])
+        out_start.append(map_start[i])
+        out_end.append(map_end[i])
+        i += 1
+    return "".join(out_chars), out_start, out_end
 
 
 def _normalize_for_urlparse(raw: str) -> str:

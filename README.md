@@ -115,6 +115,8 @@ Before starting the bot, set `LLM_REVIEW_API_URL` to your chosen OpenAI-compatib
 
 In WhatsApp self-chat, tap **睇檢查狀態** or type **狀態** or **status**. The reply shows the handling preference and the last successful check in Hong Kong time. A check counts only after an incoming message passes local masking and gets a usable verdict at the configured minimum confidence. Skipped, uncertain and failed reviews cannot establish readiness.
 
+In WhatsApp self-chat, type **暫停** (or **pause**) or tap **暫停自動處理** in the menu to pause all automatic archives, blocks, labels, and label clears. While paused, **狀態** / **status** shows the paused state; type **恢復** (or **resume**) or tap **恢復自動處理** to resume. The paused state persists across restarts.
+
 When masking or review fails, the bot sends one notice and reports the affected interval on the next successful check. It retries failed notices while connected. These observations stay in memory for the linked session. During quiet periods the last check can be old, and a stopped bot cannot send self-chat updates.
 
 The bridge sends a heartbeat every 20 seconds. After three missed heartbeats with no events, the bot reconnects using its last committed cursor. When events or heartbeats return and WhatsApp is ready, the same owner gets one self-chat message with the times to check for missed messages. This reports a possible gap even if replay succeeded.
@@ -242,28 +244,39 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
-| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline PhishTank verified-online snapshot. A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
+| `THREAT_FEED_MAX_HOSTS` | `5000` | Global cap on merged hosts written to `data/threat-feed-hosts.json`; sources are round-robin merged and deduped. |
+| `THREAT_FEED_HOSTS_OUT` | `data/threat-feed-hosts.json` | Output path override for `scripts/update-threat-feeds.js` (also accepts a CLI path argument). |
+| `PHISHTANK_CSV_URL` | PhishTank `online-valid.csv` | PhishTank feed URL override for the manual/cron refresh script. |
+| `HKMA_FRAUD_SCAMS_URL`, `HKMA_FRAUD_PAGE_SIZE`, `HKMA_FRAUD_MAX_PAGES` | HKMA API URL (`?lang=en`), `100`, `50` | HKMA Fraudulent Bank Scams API endpoint, per-request `limit` (clamped to the API maximum of `100`), and pagination safety cap for the manual/cron refresh script. |
+| `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
+| `PITCH_LABEL_ENABLED` | `true` | Allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later); set `false` to avoid these contact mutations. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
+| `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
+| `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
+| `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
-| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. Without a URL, review fails closed. |
+| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. With the default `LLM_REVIEW_ENABLED=true`, startup refuses to run without a valid HTTP(S) URL; set `LLM_REVIEW_ENABLED=false` to start without one (review then fails closed). |
 | `LLM_REVIEW_API_KEY`, `OPENAI_API_KEY` | Empty | First nonempty key wins; empty omits the authorization header. |
 | `LLM_REVIEW_MODEL` | `gpt-4o-mini` | Chat model name. |
 | `LLM_REVIEW_TIMEOUT_MS` | `8000` | Chat request timeout in ms. |
-| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive. |
+| `LLM_REVIEW_MAX_TOKENS` | `400` | Maximum output tokens (`max_tokens`) sent per review request; positive integer or `0`/`off` to omit `max_tokens`; invalid values fail startup. |
+| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
 | `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |

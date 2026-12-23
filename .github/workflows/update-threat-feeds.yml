@@ -37,7 +37,7 @@ jobs:
         env:
           LLM_REVIEW_COOLDOWN_MS: '0'
         run: |
-          node --require ./scripts/block-log-test-setup.js --test lib/legit-fpr.test.js lib/malicious-hosts.test.js lib/threat-feed-signal.test.js
+          node --require ./scripts/block-log-test-setup.js --test lib/legit-fpr.test.js lib/malicious-hosts.test.js lib/threat-feed-signal.test.js scripts/update-threat-feeds.test.js
           node -e "const { runLegitBenchmark } = require('./test/support/legit-fpr'); runLegitBenchmark().then((res) => { const hits = res.filter((r) => r.rule === 'threat_feed_host'); if (hits.length) { console.error('Refreshed feed matched legit messages:', hits.map((h) => h.message.id)); process.exit(1); } console.log('ok: 0 threat_feed_host hits across', res.length, 'legit-benchmark runs'); }).catch((err) => { console.error(err); process.exit(1); });"
       # Runs unconditionally so create-pull-request closes any stale PR on
       # chore/update-threat-feeds when the feed matches base again (working tree is clean).
@@ -49,11 +49,11 @@ jobs:
         with:
           branch: chore/update-threat-feeds
           delete-branch: true
-          commit-message: "chore(data): refresh offline PhishTank threat feed hosts"
-          title: "chore(data): refresh offline PhishTank threat feed hosts"
+          commit-message: "chore(data): refresh offline threat feed hosts"
+          title: "chore(data): refresh offline threat feed hosts"
           body: |
-            `data/threat-feed-hosts.json` was refreshed via `scripts/update-threat-feeds.js`.
+            `data/threat-feed-hosts.json` was refreshed via `scripts/update-threat-feeds.js` from PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT).
 
-            The refreshed host list passed `lib/legit-fpr.test.js`, `lib/malicious-hosts.test.js`, `lib/threat-feed-signal.test.js`, and produced zero `threat_feed_host` hits on `fixtures/legit-messages.json`.
+            The refreshed host list passed `lib/legit-fpr.test.js`, `lib/malicious-hosts.test.js`, `lib/threat-feed-signal.test.js`, `scripts/update-threat-feeds.test.js`, and produced zero `threat_feed_host` hits on `fixtures/legit-messages.json`.
 
             > Note: Because this PR is opened with the default `GITHUB_TOKEN`, `on: pull_request` checks (including `ci-gate`) do not run automatically—a maintainer must review the host diff and trigger/approve CI checks before merge.

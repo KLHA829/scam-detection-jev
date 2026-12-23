@@ -13,7 +13,7 @@ const { matchObviousScam } = require('./lib/link-rules');
 const { applyBlockPolicy } = require('./lib/block-policy');
 const { JevlikeClient, resolveMaskUrl } = require('./lib/jevlike-client');
 const { processIncomingMessage } = require('./lib/handle-incoming');
-const { handleWaMessage } = require('./whatsapp-bot');
+const { handleWaMessage, main, runStartupPreflight } = require('./whatsapp-bot');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createRecentContext } = require('./lib/context-llm');
 const { createOperatorState } = require('./lib/operator-mode');
@@ -465,7 +465,8 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
     assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /已封存，未封鎖/);
+    assert.match(String(sent[0]), /已收埋對話，未封鎖/);
+    assert.match(String(sent[0]), /已封存.*取消封存/);
     assert.match(sent[1], /AI 點睇.*可能.*驗證碼/);
   });
 
@@ -825,5 +826,195 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
+  });
+});
+
+
+describe('startup preflight', () => {
+  function maskStub(overrides = {}) {
+    const calls = { health: 0, mask: [] };
+    return {
+      calls,
+      baseURL: 'http://mask.test',
+      async health() {
+        calls.health += 1;
+        return { ok: true, pii_mask: true };
+      },
+      async maskMessages(messages) {
+        calls.mask.push(messages);
+        return { messages: messages.map(() => ({ spans: [] })) };
+      },
+      ...overrides,
+    };
+  }
+
+  it('passes with a ready mask worker and a configured LLM URL', async () => {
+    const maskClient = maskStub();
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'true', LLM_REVIEW_API_URL: 'http://llm.test/v1' },
+      maskClient,
+    });
+    assert.equal(maskClient.calls.health, 1);
+    assert.deepEqual(maskClient.calls.mask, [['ok']]);
+    assert.equal(out.llmUrl, 'http://llm.test/v1/chat/completions');
+  });
+
+  it('does not require an LLM URL when review is disabled', async () => {
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'false' },
+      maskClient: maskStub(),
+    });
+    assert.equal(out.llmUrl, null);
+  });
+
+  it('fails fast when the worker health does not report pii_mask', async () => {
+    for (const health of [
+      async () => ({ ok: true, pii_mask: false }),
+      async () => ({ ok: true }),
+      async () => ({ ok: false, pii_mask: true }),
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false' },
+          maskClient: maskStub({ health }),
+        }),
+        (err) => {
+          assert.equal(err.name, 'StartupPreflightError');
+          assert.equal(err.code, 'mask_not_ready');
+          assert.match(err.message, /pii_mask/);
+          assert.match(err.message, /未準備好/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('reports an unreachable worker with a bilingual error', async () => {
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ health: async () => { throw new Error('connect ECONNREFUSED'); } }),
+      }),
+      (err) => {
+        assert.equal(err.code, 'mask_not_ready');
+        assert.match(err.message, /python jevlike_serve\.py/);
+        assert.match(err.message, /JEVLIKE_BASE_URL/);
+        return true;
+      },
+    );
+  });
+
+  it('fails fast on mask API key mismatch during the smoke check', async () => {
+    const denied = Object.assign(new Error('jevlike HTTP 401: {"error":"unauthorized"}'), { status: 401 });
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ maskMessages: async () => { throw denied; } }),
+      }),
+      (err) => {
+        assert.equal(err.name, 'StartupPreflightError');
+        assert.equal(err.code, 'mask_auth_failed');
+        assert.match(err.message, /401/);
+        assert.match(err.message, /JEVLIKE_API_KEY/);
+        return true;
+      },
+    );
+  });
+
+  it('reports other smoke check failures and malformed mask replies', async () => {
+    for (const maskMessages of [
+      async () => { throw new Error('mask down'); },
+      async () => ({ ok: true }),
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false' },
+          maskClient: maskStub({ maskMessages }),
+        }),
+        (err) => err.code === 'mask_smoke_failed' && /JEVLIKE_BASE_URL/.test(err.message),
+      );
+    }
+  });
+
+  it('rejects a missing health or maskMessages method', async () => {
+    await assert.rejects(
+      runStartupPreflight({ env: { LLM_REVIEW_ENABLED: 'false' }, maskClient: {} }),
+      (err) => err.code === 'mask_health_unavailable',
+    );
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ maskMessages: undefined }),
+      }),
+      (err) => err.code === 'mask_unavailable',
+    );
+  });
+
+  it('fails fast when LLM review is enabled with a blank or invalid URL', async () => {
+    for (const env of [
+      { LLM_REVIEW_ENABLED: 'true' },
+      { LLM_REVIEW_ENABLED: 'true', OPENAI_BASE_URL: 'not a url' },
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({ env, maskClient: maskStub() }),
+        (err) => {
+          assert.equal(err.name, 'StartupPreflightError');
+          assert.equal(err.code, 'llm_url_missing');
+          assert.match(err.message, /LLM_REVIEW_API_URL/);
+          assert.match(err.message, /OPENAI_BASE_URL/);
+          assert.match(err.message, /OPENAI_API_BASE/);
+          assert.match(err.message, /LLM_REVIEW_ENABLED=false/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('rejects an out-of-range confidence at preflight', async () => {
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MIN_CONFIDENCE: '-1' },
+        maskClient: maskStub(),
+      }),
+      /LLM_REVIEW_MIN_CONFIDENCE/,
+    );
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MIN_CONFIDENCE: '5' },
+        maskClient: maskStub(),
+      }),
+      /LLM_REVIEW_MIN_CONFIDENCE/,
+    );
+  });
+
+  it('rejects invalid LLM_REVIEW_MAX_TOKENS at preflight', async () => {
+    for (const raw of ['-1', '12.5', 'nope']) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: raw },
+          maskClient: maskStub(),
+        }),
+        /LLM_REVIEW_MAX_TOKENS/,
+        raw,
+      );
+    }
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: 'off' },
+      maskClient: maskStub(),
+    });
+    assert.equal(out.llmUrl, null);
+  });
+
+  it('main refuses to initialize WhatsApp when preflight fails', async () => {
+    let initialized = false;
+    await assert.rejects(
+      main({
+        env: { LLM_REVIEW_ENABLED: 'true' },
+        maskClient: maskStub(),
+        transport: { async initialize() { initialized = true; } },
+      }),
+      (err) => err.code === 'llm_url_missing',
+    );
+    assert.equal(initialized, false);
   });
 });
