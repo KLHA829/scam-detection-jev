@@ -147,6 +147,30 @@
       "expectedHost": "evil.example",
       "mustMask": ["ｓｅｃｒｅｔ"],
       "mustKeep": ["）"]
+    },
+    {
+      "name": "zero-width inside host",
+      "text": "https://evil\u200c.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "bidi override inside host",
+      "text": "https://evil\u202e.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "defanged hxxps and bracket dot",
+      "text": "hxxps://evil[.]example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "defanged hxxp with caption",
+      "text": "睇 hxxp://evil[.]example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
     }
   ],
   "classificationCases": [
