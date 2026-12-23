@@ -220,7 +220,7 @@ async function handleWaMessage(msg, {
     from: msg.from,
   });
   if (preIgnore.ignore) {
-    log.info(`skip message (${preIgnore.reason})`, { chatId: msg.from || null });
+    log.info(`skip message (${preIgnore.reason})`, { chatId: log.redactId(msg.from || null) });
     return { ignored: true, reason: preIgnore.reason };
   }
 
@@ -397,7 +397,7 @@ async function handleWaMessage(msg, {
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
   if (!wid) {
-    log.error('guided review has no self chat', { chatId });
+    log.error('guided review has no self chat', { chatId: log.redactId(chatId) });
     return result;
   }
   try {
@@ -430,12 +430,12 @@ async function handleWaMessage(msg, {
     if (delivered?.explanation) result.explanation = delivered.explanation;
     if (delivered && delivered.deliveryError) {
       log.warn('guided card or poll failed', {
-        chatId,
+        chatId: log.redactId(chatId),
         error: delivered.deliveryError,
       });
     }
   } catch (err) {
-    log.error('guided review failed', { chatId, error: err.message });
+    log.error('guided review failed', { chatId: log.redactId(chatId), error: err.message });
   }
   return result;
 }
@@ -959,7 +959,7 @@ function attachHandlers(transport, deps) {
     const event = session();
     const { alias } = await verifiedChatAlias(event.transport, chatId);
     if (alias && event.isCurrent()) record(alias);
-    log.info('chat restored by user; model verdicts only alert from now on', { chatId });
+    log.info('chat restored by user; model verdicts only alert from now on', { chatId: log.redactId(chatId) });
   });
 
   transport.on('vote_update', async (vote) => {
