@@ -387,6 +387,21 @@ def _to_numpy_array(value):
     return np.asarray(value, dtype=np.float32)
 
 
+_FLOAT64_CACHE_MAX_BYTES = 1_000_000
+
+
+def _cached_float64_attr(owner, source_name: str, cache_name: str):
+    import numpy as np
+
+    cached = getattr(owner, cache_name, None)
+    if cached is not None:
+        return cached
+    converted = np.asarray(getattr(owner, source_name), dtype=np.float64)
+    if converted.nbytes < _FLOAT64_CACHE_MAX_BYTES:
+        setattr(owner, cache_name, converted)
+    return converted
+
+
 def typed_bio_state_from_checkpoint(state: dict) -> dict:
     """Keep typed BIO linear weights whether stored bare, linear.*, or head.linear.*."""
     if not isinstance(state, dict):
@@ -521,18 +536,28 @@ def _effective_crf_matrices(
 ):
     import numpy as np
 
+    need_default_allowed = allowed_transitions is None
+    need_default_start = allowed_start is None
+    default_o = 0
+    default_allowed = None
+    default_start = None
     if labels is not None:
-        default_allowed, default_start, default_o = bio_allowed_masks(labels)
-        if len(default_allowed) != count:
+        label_list = [str(label) for label in labels]
+        if len(label_list) != count:
+            if need_default_allowed or need_default_start:
+                default_allowed = np.ones((count, count), dtype=bool)
+                default_start = np.ones(count, dtype=bool)
+        else:
+            if "O" in label_list:
+                default_o = label_list.index("O")
+            if need_default_allowed or need_default_start:
+                default_allowed, default_start, _ = bio_allowed_masks(label_list)
+    elif need_default_allowed or need_default_start:
+        if count == len(BIO_LABELS):
+            default_allowed, default_start, _ = bio_allowed_masks(BIO_LABELS)
+        else:
             default_allowed = np.ones((count, count), dtype=bool)
             default_start = np.ones(count, dtype=bool)
-            default_o = 0
-    elif count == len(BIO_LABELS):
-        default_allowed, default_start, default_o = bio_allowed_masks(BIO_LABELS)
-    else:
-        default_allowed = np.ones((count, count), dtype=bool)
-        default_start = np.ones(count, dtype=bool)
-        default_o = 0
     if allowed_transitions is None:
         allowed_transitions = default_allowed
     else:
@@ -549,6 +574,20 @@ def _effective_crf_matrices(
     return trans_eff, start_eff, end, allowed_transitions, allowed_start, default_o
 
 
+def _logsumexp_step_inplace(buffer, axis: int, out):
+    import numpy as np
+
+    max_value = np.max(buffer, axis=axis, keepdims=True)
+    max_value = np.where(np.isfinite(max_value), max_value, 0.0)
+    np.subtract(buffer, max_value, out=buffer)
+    np.exp(buffer, out=buffer)
+    total = np.sum(buffer, axis=axis, keepdims=True)
+    np.maximum(total, 1e-300, out=total)
+    np.log(total, out=total)
+    np.add(max_value, total, out=total)
+    np.copyto(out, np.squeeze(total, axis=axis))
+
+
 def _prepare_crf_emissions(emissions, force_o_mask, o_index: int):
     import numpy as np
 
@@ -561,10 +600,72 @@ def _prepare_crf_emissions(emissions, force_o_mask, o_index: int):
             raise ValueError("force_o_mask length does not match emissions")
         if forced_mask.any():
             em = em.copy()
-            forced = np.full_like(em, CRF_FORCE_O_SCORE)
-            forced[:, o_index] = em[:, o_index]
-            em = np.where(forced_mask[:, None], forced, em)
+            rows = np.nonzero(forced_mask)[0]
+            o_values = em[rows, o_index].copy()
+            em[rows, :] = CRF_FORCE_O_SCORE
+            em[rows, o_index] = o_values
     return em
+
+
+def _crf_marginals_from_matrices(em, trans_eff, start_eff, end):
+    import numpy as np
+
+    length, count = em.shape
+    if length == 0:
+        return np.zeros((0, count), dtype=np.float64)
+    log_alpha = np.zeros((length, count), dtype=np.float64)
+    np.add(start_eff, em[0], out=log_alpha[0])
+    step = np.empty((count, count), dtype=np.float64)
+    for position in range(1, length):
+        np.add(log_alpha[position - 1][:, None], trans_eff, out=step)
+        _logsumexp_step_inplace(step, 0, log_alpha[position])
+        np.add(log_alpha[position], em[position], out=log_alpha[position])
+    log_z = float(_logsumexp_numpy(log_alpha[-1] + end, axis=0))
+    log_beta = np.zeros((length, count), dtype=np.float64)
+    log_beta[length - 1] = end
+    suffix = np.empty(count, dtype=np.float64)
+    for position in range(length - 2, -1, -1):
+        np.add(em[position + 1], log_beta[position + 1], out=suffix)
+        np.add(trans_eff, suffix[None, :], out=step)
+        _logsumexp_step_inplace(step, 1, log_beta[position])
+    np.add(log_alpha, log_beta, out=log_alpha)
+    np.subtract(log_alpha, log_z, out=log_alpha)
+    np.exp(log_alpha, out=log_alpha)
+    probs = log_alpha
+    row_sums = np.maximum(probs.sum(axis=1, keepdims=True), 1e-300)
+    probs /= row_sums
+    return probs
+
+
+def _crf_marginal_pii_from_matrices(em, trans_eff, start_eff, end, o_index: int):
+    import numpy as np
+
+    marginals = _crf_marginals_from_matrices(em, trans_eff, start_eff, end)
+    if marginals.shape[0] == 0:
+        return np.zeros(0, dtype=np.float32)
+    return (1.0 - marginals[:, o_index]).astype(np.float32)
+
+
+def _viterbi_decode_emissions(em, trans_eff, start_eff, end) -> list[int]:
+    import numpy as np
+
+    length, count = em.shape
+    dp = start_eff + em[0]
+    back = np.zeros((length, count), dtype=np.int64)
+    columns = np.arange(count)
+    candidates = np.empty((count, count), dtype=np.float64)
+    for position in range(1, length):
+        np.add(dp[:, None], trans_eff, out=candidates)
+        best_prev = np.argmax(candidates, axis=0)
+        back[position] = best_prev
+        best_scores = candidates[best_prev, columns]
+        np.add(best_scores, em[position], out=best_scores)
+        dp = best_scores
+    path = [0] * length
+    path[length - 1] = int(np.argmax(dp + end))
+    for position in range(length - 1, 0, -1):
+        path[position - 1] = int(back[position, path[position]])
+    return path
 
 
 def crf_marginals(
@@ -598,21 +699,7 @@ def crf_marginals(
         o_index = default_o
     if length == 0:
         return np.zeros((0, count), dtype=np.float64)
-    log_alpha = np.zeros((length, count), dtype=np.float64)
-    log_alpha[0] = start_eff + em[0]
-    for position in range(1, length):
-        step = log_alpha[position - 1][:, None] + trans_eff
-        log_alpha[position] = _logsumexp_numpy(step, axis=0) + em[position]
-    log_z = float(_logsumexp_numpy(log_alpha[-1] + end, axis=0))
-    log_beta = np.zeros((length, count), dtype=np.float64)
-    log_beta[length - 1] = end
-    for position in range(length - 2, -1, -1):
-        suffix = em[position + 1] + log_beta[position + 1]
-        log_beta[position] = _logsumexp_numpy(trans_eff + suffix[None, :], axis=1)
-    log_post = log_alpha + log_beta - log_z
-    probs = np.exp(log_post)
-    probs /= np.maximum(probs.sum(axis=1, keepdims=True), 1e-300)
-    return probs
+    return _crf_marginals_from_matrices(em, trans_eff, start_eff, end)
 
 
 def crf_marginal_pii_probs(
@@ -628,25 +715,29 @@ def crf_marginal_pii_probs(
 ):
     import numpy as np
 
-    marginals = crf_marginals(
-        emissions,
+    em = np.asarray(emissions, dtype=np.float64)
+    if em.ndim != 2:
+        raise ValueError("emissions must be 2-D [tokens, classes]")
+    length, count = em.shape
+    trans_eff, start_eff, end, _allowed, _allowed_start, default_o = _effective_crf_matrices(
+        count,
         transitions,
         start_transitions,
         end_transitions,
-        allowed_transitions=allowed_transitions,
-        allowed_start=allowed_start,
-        illegal_score=illegal_score,
-        labels=labels,
-        o_index=o_index,
+        allowed_transitions,
+        allowed_start,
+        illegal_score,
+        labels,
     )
     if o_index is None:
         if labels is not None:
             label_list = [str(label) for label in labels]
             o_index = label_list.index("O") if "O" in label_list else 0
         else:
-            o_index = 0
-    if marginals.shape[0] == 0:
+            o_index = default_o
+    if length == 0:
         return np.zeros(0, dtype=np.float32)
+    marginals = _crf_marginals_from_matrices(em, trans_eff, start_eff, end)
     return (1.0 - marginals[:, o_index]).astype(np.float32)
 
 
@@ -679,31 +770,6 @@ def viterbi_decode_crf(
             raise ValueError(f"invalid CRF temperature: {temperature!r}")
     if temp != 1.0:
         em = em / temp
-    if threshold is not None:
-        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-            raise ValueError(f"invalid CRF threshold: {threshold!r}")
-        threshold_value = float(threshold)
-        if not math.isfinite(threshold_value):
-            raise ValueError(f"invalid CRF threshold: {threshold!r}")
-        p_pii = crf_marginal_pii_probs(
-            em,
-            transitions,
-            start_transitions,
-            end_transitions,
-            allowed_transitions=allowed_transitions,
-            allowed_start=allowed_start,
-            illegal_score=illegal_score,
-            labels=labels,
-            o_index=o_index,
-        )
-        gated = p_pii < threshold_value
-        if force_o_mask is None:
-            force_o_mask = gated
-        else:
-            previous = np.asarray(force_o_mask, dtype=bool)
-            if previous.shape[0] != em.shape[0]:
-                raise ValueError("force_o_mask length does not match emissions")
-            force_o_mask = previous | gated
     length, count = em.shape
     trans_eff, start_eff, end, _allowed, _allowed_start, default_o = _effective_crf_matrices(
         count,
@@ -717,33 +783,68 @@ def viterbi_decode_crf(
     )
     if o_index is None:
         o_index = default_o
+    if threshold is not None:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError(f"invalid CRF threshold: {threshold!r}")
+        threshold_value = float(threshold)
+        if not math.isfinite(threshold_value):
+            raise ValueError(f"invalid CRF threshold: {threshold!r}")
+        p_pii = _crf_marginal_pii_from_matrices(
+            em,
+            trans_eff,
+            start_eff,
+            end,
+            o_index,
+        )
+        gated = p_pii < threshold_value
+        if force_o_mask is None:
+            force_o_mask = gated
+        else:
+            previous = np.asarray(force_o_mask, dtype=bool)
+            if previous.shape[0] != em.shape[0]:
+                raise ValueError("force_o_mask length does not match emissions")
+            force_o_mask = previous | gated
     if length == 0:
         return []
     em = _prepare_crf_emissions(em, force_o_mask, o_index)
-    dp = start_eff + em[0]
-    back = np.zeros((length, count), dtype=np.int64)
-    columns = np.arange(count)
-    for position in range(1, length):
-        candidates = dp[:, None] + trans_eff
-        best_prev = np.argmax(candidates, axis=0)
-        back[position] = best_prev
-        dp = candidates[best_prev, columns] + em[position]
-    path = [0] * length
-    path[length - 1] = int(np.argmax(dp + end))
-    for position in range(length - 1, 0, -1):
-        path[position - 1] = int(back[position, path[position]])
-    return path
+    return _viterbi_decode_emissions(em, trans_eff, start_eff, end)
+
+
+_ERF_FUNC = None
+
+
+def _resolve_erf():
+    global _ERF_FUNC
+    if _ERF_FUNC is None:
+        try:
+            from scipy.special import erf as scipy_erf
+        except ImportError:
+            import numpy as np
+
+            scipy_erf = np.vectorize(math.erf)
+        _ERF_FUNC = scipy_erf
+    return _ERF_FUNC
 
 
 def _gelu_numpy(values):
     import numpy as np
 
     x = np.asarray(values, dtype=np.float64)
-    try:
-        from scipy.special import erf
-    except ImportError:
-        erf = np.vectorize(math.erf)
-    return 0.5 * x * (1.0 + erf(x / math.sqrt(2.0)))
+    erf_values = _resolve_erf()(x / math.sqrt(2.0))
+    np.add(1.0, erf_values, out=erf_values)
+    result = np.multiply(0.5, x)
+    result *= erf_values
+    return result
+
+
+def _gelu_numpy_inplace(x):
+    import numpy as np
+
+    erf_values = _resolve_erf()(x / math.sqrt(2.0))
+    np.add(1.0, erf_values, out=erf_values)
+    np.multiply(0.5, x, out=x)
+    np.multiply(x, erf_values, out=x)
+    return x
 
 
 def _layernorm_numpy(values, weight, bias, eps: float):
@@ -753,8 +854,26 @@ def _layernorm_numpy(values, weight, bias, eps: float):
     mean = x.mean(axis=-1, keepdims=True)
     centered = x - mean
     variance = np.mean(centered * centered, axis=-1, keepdims=True)
-    normed = centered / np.sqrt(variance + float(eps))
-    return normed * np.asarray(weight, dtype=np.float64) + np.asarray(bias, dtype=np.float64)
+    np.add(variance, float(eps), out=variance)
+    np.sqrt(variance, out=variance)
+    centered /= variance
+    centered *= np.asarray(weight, dtype=np.float64)
+    centered += np.asarray(bias, dtype=np.float64)
+    return centered
+
+
+def _layernorm_numpy_inplace(x, weight, bias, eps: float):
+    import numpy as np
+
+    mean = x.mean(axis=-1, keepdims=True)
+    x -= mean
+    variance = np.mean(x * x, axis=-1, keepdims=True)
+    np.add(variance, float(eps), out=variance)
+    np.sqrt(variance, out=variance)
+    x /= variance
+    x *= weight
+    x += bias
+    return x
 
 
 def viterbi_decode_row(
@@ -982,6 +1101,8 @@ def decode_bio_row_per_window(
         keys: list[tuple[int, int]] = []
         weight_sums: list[float] = []
         logit_sums: list = []
+        classes = logits_array.shape[1]
+        weighted_scratch = np.empty(classes, dtype=np.float32)
         last_window = len(window_active) - 1
         for window_ordinal, active in enumerate(window_active):
             length = len(active)
@@ -1003,18 +1124,25 @@ def decode_bio_row_per_window(
                     key_slots[key] = slot
                     keys.append(key)
                     weight_sums.append(0.0)
-                    logit_sums.append(np.zeros(logits_array.shape[1], dtype=np.float32))
+                    logit_sums.append(np.zeros(classes, dtype=np.float32))
                 weight_sums[slot] += weight
-                logit_sums[slot] += logits_array[token_index] * np.float32(weight)
+                np.multiply(
+                    logits_array[token_index],
+                    np.float32(weight),
+                    out=weighted_scratch,
+                )
+                np.add(logit_sums[slot], weighted_scratch, out=logit_sums[slot])
         if keys:
             order = sorted(range(len(keys)), key=lambda index: keys[index])
-            fused_logits = np.zeros(
-                (len(order), logits_array.shape[1]), dtype=np.float32
-            )
+            fused_logits = np.zeros((len(order), classes), dtype=np.float32)
             for destination, source in enumerate(order):
                 total = weight_sums[source]
                 if total > 0.0:
-                    fused_logits[destination] = logit_sums[source] / np.float32(total)
+                    np.divide(
+                        logit_sums[source],
+                        np.float32(total),
+                        out=fused_logits[destination],
+                    )
             decoded = decode_row_logits(fused_logits)
             for source, cls in zip(order, decoded, strict=True):
                 if cls == o_idx:
@@ -1266,7 +1394,10 @@ class TypedBioLinearHead:
             mean = last.mean(axis=-1, keepdims=True)
             centered = last - mean
             variance = np.mean(centered * centered, axis=-1, keepdims=True)
-            return (centered / np.sqrt(variance + self.eps)).astype(np.float32)
+            np.add(variance, self.eps, out=variance)
+            np.sqrt(variance, out=variance)
+            centered /= variance
+            return centered.astype(np.float32, copy=False)
         expected = self.feature_layers * self.hidden_dim
         if values.ndim < 1 or int(values.shape[-1]) != expected:
             width = int(values.shape[-1]) if values.ndim >= 1 else None
@@ -1280,12 +1411,19 @@ class TypedBioLinearHead:
         mean = reshaped.mean(axis=-1, keepdims=True)
         centered = reshaped - mean
         variance = np.mean(centered * centered, axis=-1, keepdims=True)
-        normed = centered / np.sqrt(variance + self.eps)
-        return normed.reshape(*values.shape[:-1], expected).astype(np.float32)
+        np.add(variance, self.eps, out=variance)
+        np.sqrt(variance, out=variance)
+        centered /= variance
+        return centered.reshape(*values.shape[:-1], expected).astype(
+            np.float32, copy=False
+        )
 
     def logits(self, raw, mask=None):
         features = self.normalized_features(raw)
-        return (features @ self.weight.T + self.bias).astype("float32")
+        out = features @ self.weight.T
+        del features
+        out += self.bias
+        return out.astype("float32", copy=False)
 
     def apply_temperature(self, logits):
         import numpy as np
@@ -1295,7 +1433,7 @@ class TypedBioLinearHead:
             raise ValueError(
                 f"logits must have {self.num_classes} classes, got shape {values.shape}"
             )
-        return (values / self.temperature_vector).astype(np.float32)
+        return (values / self.temperature_vector).astype(np.float32, copy=False)
 
     def pii_probs(self, logits, apply_temperature: bool = True):
         import numpy as np
@@ -1308,7 +1446,7 @@ class TypedBioLinearHead:
         shifted = scaled - scaled.max(axis=-1, keepdims=True)
         exp_values = np.exp(shifted)
         probs = exp_values / exp_values.sum(axis=-1, keepdims=True)
-        return (1.0 - probs[..., self.o_index]).astype(np.float32)
+        return (1.0 - probs[..., self.o_index]).astype(np.float32, copy=False)
 
     def viterbi_decode_row(self, logits, threshold: float | None = None) -> list[int]:
         threshold_value = self.threshold if threshold is None else float(threshold)
@@ -1852,7 +1990,10 @@ class TypedBioCrfHead:
             raise ValueError(
                 f"end_transitions shape {end_array.shape} != ({self.num_classes},)"
             )
-        default_allowed, default_start, _default_o = bio_allowed_masks(label_list)
+        default_allowed = None
+        default_start = None
+        if allowed_transitions is None or allowed_start is None:
+            default_allowed, default_start, _default_o = bio_allowed_masks(label_list)
         if allowed_transitions is None:
             allowed_transitions_array = default_allowed
         else:
@@ -1896,6 +2037,23 @@ class TypedBioCrfHead:
         self.allowed_transitions = allowed_transitions_array
         self.allowed_start = allowed_start_array
         self.illegal_score = illegal_value
+        (
+            self._crf_transitions_eff,
+            self._crf_start_eff,
+            self._crf_end_eff,
+            _effective_allowed,
+            _effective_allowed_start,
+            _effective_o_index,
+        ) = _effective_crf_matrices(
+            self.num_classes,
+            transitions_array,
+            start_array,
+            end_array,
+            allowed_transitions_array,
+            allowed_start_array,
+            illegal_value,
+            label_list,
+        )
 
     @classmethod
     def from_state_dict(cls, state_dict, config=None, hidden_dim: int | None = None):
@@ -2021,9 +2179,10 @@ class TypedBioCrfHead:
             mean = last.mean(axis=-1, keepdims=True)
             centered = last - mean
             variance = np.mean(centered * centered, axis=-1, keepdims=True)
-            return (centered / np.sqrt(variance + self.feature_layer_norm_eps)).astype(
-                np.float32
-            )
+            np.add(variance, self.feature_layer_norm_eps, out=variance)
+            np.sqrt(variance, out=variance)
+            centered /= variance
+            return centered.astype(np.float32, copy=False)
         expected = self.feature_layers * self.hidden_dim
         if values.ndim < 1 or int(values.shape[-1]) != expected:
             width = int(values.shape[-1]) if values.ndim >= 1 else None
@@ -2037,45 +2196,66 @@ class TypedBioCrfHead:
         mean = reshaped.mean(axis=-1, keepdims=True)
         centered = reshaped - mean
         variance = np.mean(centered * centered, axis=-1, keepdims=True)
-        normed = centered / np.sqrt(variance + self.feature_layer_norm_eps)
-        return normed.reshape(*values.shape[:-1], expected).astype(np.float32)
+        np.add(variance, self.feature_layer_norm_eps, out=variance)
+        np.sqrt(variance, out=variance)
+        centered /= variance
+        return centered.reshape(*values.shape[:-1], expected).astype(
+            np.float32, copy=False
+        )
 
     def _emission_logits_from_features(self, features, mask=None):
         import numpy as np
 
         x = np.asarray(features, dtype=np.float64)
+        if x is features:
+            x = x.copy()
+        del features
         if self.head_arch == "linear":
-            weight = self.linear_weight.astype(np.float64)
-            bias = self.linear_bias.astype(np.float64)
-            return (x @ weight.T + bias).astype(np.float32)
-        hidden = _layernorm_numpy(
+            weight = _cached_float64_attr(self, "linear_weight", "_linear_weight_f64")
+            bias = _cached_float64_attr(self, "linear_bias", "_linear_bias_f64")
+            out = x @ weight.T
+            del x
+            out += bias
+            return out.astype(np.float32, copy=False)
+        norm_weight = _cached_float64_attr(self, "norm_weight", "_norm_weight_f64")
+        norm_bias = _cached_float64_attr(self, "norm_bias", "_norm_bias_f64")
+        hidden = _layernorm_numpy_inplace(
             x,
-            self.norm_weight,
-            self.norm_bias,
+            norm_weight,
+            norm_bias,
             self.head_layer_norm_eps,
         )
-        hidden = hidden @ self.proj_in_weight.astype(np.float64).T + self.proj_in_bias.astype(
-            np.float64
+        proj_in_weight = np.asarray(self.proj_in_weight, dtype=np.float64)
+        proj_in = hidden @ proj_in_weight.T
+        del hidden, proj_in_weight
+        proj_in_bias = _cached_float64_attr(
+            self, "proj_in_bias", "_proj_in_bias_f64"
         )
-        hidden = _gelu_numpy(hidden)
+        proj_in += proj_in_bias
+        hidden = _gelu_numpy_inplace(proj_in)
+        del proj_in
         if mask is not None:
             mask_array = np.asarray(mask, dtype=np.float64)
             if hidden.ndim == 2 and mask_array.ndim == 1:
-                hidden = hidden * mask_array[:, None]
+                hidden *= mask_array[:, None]
             elif hidden.ndim == 3 and mask_array.ndim == 2:
-                hidden = hidden * mask_array[:, :, None]
-        conv_weight = self.conv_weight.astype(np.float64)
-        conv_bias = self.conv_bias.astype(np.float64)
+                hidden *= mask_array[:, :, None]
+        conv_weight = _cached_float64_attr(self, "conv_weight", "_conv_weight_f64")
+        conv_bias = _cached_float64_attr(self, "conv_bias", "_conv_bias_f64")
         kernel = conv_weight.shape[1]
         padding = kernel // 2
         if hidden.ndim == 2:
             length = hidden.shape[0]
             padded = np.pad(hidden, ((padding, padding), (0, 0)), mode="constant")
             conv_out = np.zeros_like(hidden)
+            weight_scratch = np.empty_like(hidden)
             for offset in range(kernel):
-                conv_out += (
-                    padded[offset : offset + length, :] * conv_weight[:, offset][None, :]
+                np.multiply(
+                    padded[offset : offset + length, :],
+                    conv_weight[:, offset][None, :],
+                    out=weight_scratch,
                 )
+                conv_out += weight_scratch
             conv_out += conv_bias[None, :]
         elif hidden.ndim == 3:
             _batch, length, _dim = hidden.shape
@@ -2083,28 +2263,40 @@ class TypedBioCrfHead:
                 hidden, ((0, 0), (padding, padding), (0, 0)), mode="constant"
             )
             conv_out = np.zeros_like(hidden)
+            weight_scratch = np.empty_like(hidden)
             for offset in range(kernel):
-                conv_out += (
-                    padded[:, offset : offset + length, :]
-                    * conv_weight[:, offset][None, None, :]
+                np.multiply(
+                    padded[:, offset : offset + length, :],
+                    conv_weight[:, offset][None, None, :],
+                    out=weight_scratch,
                 )
+                conv_out += weight_scratch
             conv_out += conv_bias[None, None, :]
         else:
             raise ValueError("features must be 2-D or 3-D")
-        hidden = hidden + conv_out
+        hidden += conv_out
+        del conv_out, weight_scratch, padded
         if mask is not None:
             mask_array = np.asarray(mask, dtype=np.float64)
             if hidden.ndim == 2 and mask_array.ndim == 1:
-                hidden = hidden * mask_array[:, None]
+                hidden *= mask_array[:, None]
             elif hidden.ndim == 3 and mask_array.ndim == 2:
-                hidden = hidden * mask_array[:, :, None]
-        proj_out_weight = self.proj_out_weight.astype(np.float64)
-        proj_out_bias = self.proj_out_bias.astype(np.float64)
-        return (hidden @ proj_out_weight.T + proj_out_bias).astype(np.float32)
+                hidden *= mask_array[:, :, None]
+        proj_out_weight = _cached_float64_attr(
+            self, "proj_out_weight", "_proj_out_weight_f64"
+        )
+        proj_out_bias = _cached_float64_attr(
+            self, "proj_out_bias", "_proj_out_bias_f64"
+        )
+        out = hidden @ proj_out_weight.T
+        del hidden
+        out += proj_out_bias
+        return out.astype(np.float32, copy=False)
 
     def logits(self, raw, mask=None):
-        features = self.normalized_features(raw)
-        return self._emission_logits_from_features(features, mask=mask)
+        return self._emission_logits_from_features(
+            self.normalized_features(raw), mask=mask
+        )
 
     def apply_temperature(self, logits):
         import numpy as np
@@ -2114,7 +2306,7 @@ class TypedBioCrfHead:
             raise ValueError(
                 f"logits must have {self.num_classes} classes, got shape {values.shape}"
             )
-        return (values / self.temperature_vector).astype(np.float32)
+        return (values / self.temperature_vector).astype(np.float32, copy=False)
 
     def pii_probs(self, logits, apply_temperature: bool = True):
         import numpy as np
@@ -2126,29 +2318,21 @@ class TypedBioCrfHead:
         )
         values = np.asarray(scaled, dtype=np.float32)
         if values.ndim == 2:
-            return crf_marginal_pii_probs(
-                values,
-                self.transitions,
-                self.start_transitions,
-                self.end_transitions,
-                allowed_transitions=self.allowed_transitions,
-                allowed_start=self.allowed_start,
-                illegal_score=self.illegal_score,
-                labels=self.labels,
-                o_index=self.o_index,
+            return _crf_marginal_pii_from_matrices(
+                np.asarray(values, dtype=np.float64),
+                self._crf_transitions_eff,
+                self._crf_start_eff,
+                self._crf_end_eff,
+                self.o_index,
             )
         if values.ndim == 3:
             rows = [
-                crf_marginal_pii_probs(
-                    values[row],
-                    self.transitions,
-                    self.start_transitions,
-                    self.end_transitions,
-                    allowed_transitions=self.allowed_transitions,
-                    allowed_start=self.allowed_start,
-                    illegal_score=self.illegal_score,
-                    labels=self.labels,
-                    o_index=self.o_index,
+                _crf_marginal_pii_from_matrices(
+                    np.asarray(values[row], dtype=np.float64),
+                    self._crf_transitions_eff,
+                    self._crf_start_eff,
+                    self._crf_end_eff,
+                    self.o_index,
                 )
                 for row in range(int(values.shape[0]))
             ]
@@ -2178,32 +2362,33 @@ class TypedBioCrfHead:
                 exp_values.sum(axis=1, keepdims=True), 1e-300
             )
             p_pii = 1.0 - probabilities[:, self.o_index]
-            return viterbi_decode_crf(
-                emissions,
-                self.transitions,
-                self.start_transitions,
-                self.end_transitions,
-                allowed_transitions=self.allowed_transitions,
-                allowed_start=self.allowed_start,
-                illegal_score=self.illegal_score,
-                force_o_mask=p_pii < threshold_value,
-                o_index=self.o_index,
-                labels=self.labels,
-                temperature=1.0,
-                threshold=None,
+            force_o_mask = p_pii < threshold_value
+            gated = _prepare_crf_emissions(emissions, force_o_mask, self.o_index)
+            return _viterbi_decode_emissions(
+                gated,
+                self._crf_transitions_eff,
+                self._crf_start_eff,
+                self._crf_end_eff,
             )
-        return viterbi_decode_crf(
-            logits,
-            self.transitions,
-            self.start_transitions,
-            self.end_transitions,
-            allowed_transitions=self.allowed_transitions,
-            allowed_start=self.allowed_start,
-            illegal_score=self.illegal_score,
-            o_index=self.o_index,
-            labels=self.labels,
-            temperature=1.0,
-            threshold=threshold_value,
+        emissions = np.asarray(logits, dtype=np.float64)
+        if emissions.ndim != 2:
+            raise ValueError("emissions must be 2-D [tokens, classes]")
+        if emissions.shape[0] == 0:
+            return []
+        p_pii = _crf_marginal_pii_from_matrices(
+            emissions,
+            self._crf_transitions_eff,
+            self._crf_start_eff,
+            self._crf_end_eff,
+            self.o_index,
+        )
+        gated = p_pii < threshold_value
+        gated_emissions = _prepare_crf_emissions(emissions, gated, self.o_index)
+        return _viterbi_decode_emissions(
+            gated_emissions,
+            self._crf_transitions_eff,
+            self._crf_start_eff,
+            self._crf_end_eff,
         )
 
     def decode_row(

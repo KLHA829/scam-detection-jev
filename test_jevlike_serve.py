@@ -1168,6 +1168,68 @@ class UnloadedWorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+
+class KeepAliveBodyTests(unittest.TestCase):
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def test_get_with_content_length_closes_connection(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 200", response)
+        self.assertIn(b"connection: close", response.lower())
+
+    def test_post_with_non_chunked_transfer_encoding_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            with patch.object(serve, "API_KEY", ""):
+                response = self._exchange(
+                    port,
+                    b"POST /v1/mask HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: gzip\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"\r\n"
+                    b"\x1f\x8b\x08\x00",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
+
 class OnnxRuntimeSettingsTests(unittest.TestCase):
     def test_resolve_backend_defaults_and_validation(self):
         with patch.dict(os.environ, {"JEVLIKE_BACKEND": ""}):
@@ -5729,6 +5791,323 @@ class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
         self.assertEqual(logits.shape, (1, 4, 23))
         self.assertTrue(bool(__import__("numpy").isfinite(logits).all()))
         self.assertEqual(len(head.decode_row(logits[0])), 4)
+
+
+
+class PythonWorkerOptimizationParityTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_gelu_and_layernorm_inplace_helpers_are_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            _gelu_numpy,
+            _gelu_numpy_inplace,
+            _layernorm_numpy,
+            _layernorm_numpy_inplace,
+        )
+
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(3, 5, 17)) * 4.0
+        original = x.copy()
+        expected = _gelu_numpy(x)
+        self.assertTrue(np.array_equal(x, original))
+        actual = _gelu_numpy_inplace(x.astype(np.float64).copy())
+        self.assertTrue(np.array_equal(expected, actual))
+        edge = np.array(
+            [-np.inf, -1.0, 0.0, 1.0, np.inf, np.nan], dtype=np.float64
+        )
+        with np.errstate(invalid="ignore"):
+            self.assertTrue(
+                np.array_equal(
+                    _gelu_numpy(edge),
+                    _gelu_numpy_inplace(edge.copy()),
+                    equal_nan=True,
+                )
+            )
+
+        weight = rng.normal(size=17)
+        bias = rng.normal(size=17)
+        expected_norm = _layernorm_numpy(x, weight, bias, 1e-5)
+        actual_norm = _layernorm_numpy_inplace(
+            x.astype(np.float64).copy(), weight, bias, 1e-5
+        )
+        self.assertTrue(np.array_equal(expected_norm, actual_norm))
+
+    def test_logsumexp_step_inplace_matches_reference_axes_and_nonfinite(self):
+        import numpy as np
+
+        from pii_mask_head import _logsumexp_numpy, _logsumexp_step_inplace
+
+        rng = np.random.default_rng(11)
+        base = rng.normal(size=(7, 7)) * 3.0
+        for axis in (0, 1):
+            expected = _logsumexp_numpy(base, axis=axis)
+            buffer = base.copy()
+            out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(buffer, axis, out)
+            self.assertTrue(np.array_equal(expected, out))
+
+            edge = base.copy()
+            edge[0, 0] = np.nan
+            edge[1, 2] = np.inf
+            edge[2, 1] = -np.inf
+            expected_edge = _logsumexp_numpy(edge, axis=axis)
+            edge_buffer = edge.copy()
+            edge_out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(edge_buffer, axis, edge_out)
+            self.assertTrue(
+                np.array_equal(expected_edge, edge_out, equal_nan=True)
+            )
+
+    def test_crf_head_cached_matrices_match_public_crf_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            _effective_crf_matrices,
+            bio_allowed_masks,
+            crf_marginal_pii_probs,
+            viterbi_decode_crf,
+        )
+
+        labels = ["O", "B-X", "I-X", "B-Y", "I-Y"]
+        count = len(labels)
+        allowed, start_allowed, o_index = bio_allowed_masks(labels)
+        allowed = allowed.copy()
+        allowed[1, 4] = True
+        rng = np.random.default_rng(19)
+        transitions = (rng.normal(size=(count, count)) * 0.4).astype(np.float32)
+        start = (rng.normal(size=count) * 0.2).astype(np.float32)
+        end = (rng.normal(size=count) * 0.2).astype(np.float32)
+        weight = (rng.normal(size=(count, 2)) * 0.3).astype(np.float32)
+        bias = (rng.normal(size=count) * 0.1).astype(np.float32)
+        emissions = (rng.normal(size=(6, count)) * 2.0).astype(np.float32)
+
+        def make_head(semantics):
+            return TypedBioCrfHead(
+                {"arch": "linear", "weight": weight, "bias": bias},
+                transitions,
+                start,
+                end,
+                labels,
+                feature_mode="last",
+                feature_layers=1,
+                hidden_dim=2,
+                threshold=0.45,
+                threshold_semantics=semantics,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+                illegal_score=-10000.0,
+            )
+
+        head = make_head("force_o_below_crf_marginal")
+        expected_matrices = _effective_crf_matrices(
+            count,
+            transitions,
+            start,
+            end,
+            allowed,
+            start_allowed,
+            -10000.0,
+            labels,
+        )
+        self.assertTrue(
+            np.array_equal(head._crf_transitions_eff, expected_matrices[0])
+        )
+        self.assertTrue(np.array_equal(head._crf_start_eff, expected_matrices[1]))
+        self.assertTrue(np.array_equal(head._crf_end_eff, expected_matrices[2]))
+
+        for semantics in (
+            "force_o_below_crf_marginal",
+            "crf_marginal",
+            "force_o_below",
+        ):
+            head = make_head(semantics)
+            snapshot = emissions.copy()
+            actual = head.decode_scaled_row(emissions)
+            self.assertTrue(np.array_equal(emissions, snapshot))
+            if semantics == "force_o_below":
+                values = np.asarray(emissions, dtype=np.float64)
+                shifted = values - values.max(axis=1, keepdims=True)
+                exp_values = np.exp(shifted)
+                probabilities = exp_values / np.maximum(
+                    exp_values.sum(axis=1, keepdims=True), 1e-300
+                )
+                p_pii_force = 1.0 - probabilities[:, o_index]
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    force_o_mask=p_pii_force < 0.45,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=None,
+                )
+            else:
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=0.45,
+                )
+            self.assertEqual(actual, expected)
+
+        public_probs = crf_marginal_pii_probs(
+            emissions,
+            transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            illegal_score=-10000.0,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertTrue(
+            np.array_equal(
+                head.pii_probs(emissions, apply_temperature=False),
+                public_probs,
+            )
+        )
+        batched = np.stack([emissions, emissions[::-1]], axis=0)
+        batched_probs = head.pii_probs(batched, apply_temperature=False)
+        self.assertTrue(
+            np.array_equal(batched_probs[0], public_probs)
+        )
+        self.assertTrue(
+            np.array_equal(
+                batched_probs[1],
+                crf_marginal_pii_probs(
+                    emissions[::-1],
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    labels=labels,
+                    o_index=o_index,
+                ),
+            )
+        )
+
+    def test_normalize_text_sanitized_helper_parity_and_single_sanitize(self):
+        import pii_mask_norm
+        from pii_mask_norm import (
+            _normalize_text_with_map_sanitized,
+            normalize_text_with_map,
+            sanitize_surrogates,
+        )
+
+        texts = (
+            "a\ud800b😀電話 ９１２３４５６７",
+            "",
+            "我 個 手 機\u200b係",
+            "ｱｲｳ ＡＢＣ！",
+        )
+        for mode in ("none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"):
+            for text in texts:
+                safe = sanitize_surrogates(text)
+                expected = normalize_text_with_map(safe, mode)
+                self.assertEqual(
+                    _normalize_text_with_map_sanitized(safe, mode), expected
+                )
+                if mode != "none":
+                    self.assertEqual(
+                        normalize_text_with_map(text, mode), expected
+                    )
+
+        with patch.object(
+            pii_mask_norm,
+            "sanitize_surrogates",
+            wraps=pii_mask_norm.sanitize_surrogates,
+        ) as spy:
+            safe_text, normalized, mapping = serve._bio_normalize_text(
+                "電話\ud800😀", "nfkc_zw_ws_emoji"
+            )
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(safe_text, "電話\ufffd😀")
+        self.assertEqual(
+            (normalized, mapping),
+            normalize_text_with_map(safe_text, "nfkc_zw_ws_emoji"),
+        )
+
+    def test_mask_span_folded_helpers_and_regexes_match_public_paths(self):
+        from mask_spans import (
+            _WIDTH_FOLD,
+            _find_high_precision_spans_folded,
+            _obfuscated_tld,
+            _snap_atomic_span_boundaries_folded,
+            find_high_precision_spans,
+            snap_atomic_span_boundaries,
+        )
+
+        sample = "電話 ９１２３４５６７ 我係陳大文 生日1990年1月2日 郵件a＠b.com"
+        folded = sample.translate(_WIDTH_FOLD)
+        self.assertEqual(
+            _find_high_precision_spans_folded(folded),
+            find_high_precision_spans(sample),
+        )
+        model_spans = [{"start": 3, "end": 11, "label": "model"}]
+        self.assertEqual(
+            _snap_atomic_span_boundaries_folded(folded, model_spans),
+            snap_atomic_span_boundaries(sample, model_spans),
+        )
+        self.assertEqual(
+            _obfuscated_tld("a(AT)b[dot]example[DOT]com  "), "com"
+        )
+        self.assertEqual(_obfuscated_tld("ExampleCOM "), "examplecom")
+        self.assertEqual(_obfuscated_tld("Example[dot]COM "), "com")
+
+    def test_trim_malloc_only_after_multi_window_batches(self):
+        with patch.object(serve, "_trim_malloc") as trim:
+            serve._trim_malloc_after_batch(0)
+            serve._trim_malloc_after_batch(1)
+            serve._trim_malloc_after_batch(4)
+            trim.assert_not_called()
+            serve._trim_malloc_after_batch(5)
+            trim.assert_called_once_with()
+
+    def test_http11_keepalive_and_daemon_threads(self):
+        import http.client
+        import threading
+
+        self.assertTrue(serve.ThreadingHTTPServer.daemon_threads)
+        self.assertEqual(serve.Handler.protocol_version, "HTTP/1.1")
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            for _ in range(2):
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.version, 11)
+                self.assertFalse(body["ok"])
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
