@@ -107,7 +107,7 @@ async function main() {
         assert.match(sent[1].name, /陳生（85261110001）/);
         assert.equal(recovered.findOpenUnblock().length, 1);
       } else {
-        assert.match(sent[0], archiveFails ? /未能確認：收埋對話/ : /^未能封鎖，已收埋對話/);
+        assert.match(sent[0], archiveFails ? /未能確認：收埋對話/ : /^🤖 未能封鎖，已收埋對話/);
         assert.equal(recovered.findOpenUnblock().length, 0);
       }
     }
