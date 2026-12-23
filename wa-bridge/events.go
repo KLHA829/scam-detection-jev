@@ -47,12 +47,53 @@ type BridgeEvent struct {
 	Superseded bool   `json:"superseded,omitempty"`
 }
 
+// eventRing keeps the most recent replayable events in a fixed-capacity buffer
+// with O(1) append and eviction instead of shifting the whole slice on publish.
+type eventRing struct {
+	buf   []BridgeEvent
+	head  int
+	count int
+}
+
+func (r *eventRing) clear() {
+	clear(r.buf)
+	r.buf = nil
+	r.head = 0
+	r.count = 0
+}
+
+func (r *eventRing) push(evt BridgeEvent) (evictedSeq uint64, evicted bool) {
+	if len(r.buf) == 0 {
+		r.buf = make([]BridgeEvent, maxReplayEvents)
+	}
+	if r.count < len(r.buf) {
+		r.buf[(r.head+r.count)%len(r.buf)] = evt
+		r.count++
+		return 0, false
+	}
+	evictedSeq = r.buf[r.head].Seq
+	r.buf[r.head] = evt
+	r.head = (r.head + 1) % len(r.buf)
+	return evictedSeq, true
+}
+
+func (r *eventRing) at(i int) BridgeEvent {
+	return r.buf[(r.head+i)%len(r.buf)]
+}
+
+func (r *eventRing) appendTo(dst []BridgeEvent) []BridgeEvent {
+	for i := 0; i < r.count; i++ {
+		dst = append(dst, r.at(i))
+	}
+	return dst
+}
+
 type EventHub struct {
 	mu      sync.Mutex
 	epoch   string
 	subs    map[chan BridgeEvent]*eventSubscriber
 	nextSeq uint64
-	history []BridgeEvent
+	history eventRing
 	lastQR  string
 	ready   *BridgeEvent
 	owner   string
@@ -120,7 +161,7 @@ func (h *EventHub) ResetForNewSession(ctx context.Context) error {
 func (h *EventHub) resetSession(ctx context.Context) error {
 	h.epoch = newHubEpoch()
 	h.nextSeq = 0
-	h.history = nil
+	h.history.clear()
 	h.evictedThrough = 0
 	h.lastQR = ""
 	h.ready = nil
@@ -237,13 +278,8 @@ func (h *EventHub) Publish(evt BridgeEvent) {
 		}
 	}
 	if evt.Type != "qr" && (evt.Type != "ready" || h.ready != nil) {
-		h.history = append(h.history, evt)
-		if len(h.history) > maxReplayEvents {
-			evicted := len(h.history) - maxReplayEvents
-			h.evictedThrough = h.history[evicted-1].Seq
-			copy(h.history, h.history[evicted:])
-			clear(h.history[maxReplayEvents:])
-			h.history = h.history[:maxReplayEvents]
+		if evictedSeq, evicted := h.history.push(evt); evicted {
+			h.evictedThrough = evictedSeq
 		}
 	}
 
@@ -310,10 +346,10 @@ func (h *EventHub) unknownPosition() []BridgeEvent {
 
 func (h *EventHub) readyAndHistory() []BridgeEvent {
 	var replay []BridgeEvent
-	if h.ready != nil && (len(h.history) == 0 || h.ready.Seq < h.history[0].Seq) {
+	if h.ready != nil && (h.history.count == 0 || h.ready.Seq < h.history.at(0).Seq) {
 		replay = append(replay, *h.ready)
 	}
-	return append(replay, h.history...)
+	return h.history.appendTo(replay)
 }
 
 // replayFrom returns the events a subscriber resuming from cursor has not seen, in
@@ -332,7 +368,8 @@ func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 		if h.journalFailed {
 			replay = append(replay, replayGap("journal_write", false))
 		}
-		for _, evt := range h.history {
+		for i := 0; i < h.history.count; i++ {
+			evt := h.history.at(i)
 			if evt.Seq > seq {
 				replay = append(replay, evt)
 			}
@@ -363,10 +400,10 @@ func (h *EventHub) replayFrom(cursor string) (replay []BridgeEvent, ok bool) {
 	if reason == "restarted" {
 		current = append(current, h.readyAndHistory()...)
 	} else {
-		if h.ready != nil && h.ready.Seq > seq && (len(h.history) == 0 || h.ready.Seq < h.history[0].Seq) {
+		if h.ready != nil && h.ready.Seq > seq && (h.history.count == 0 || h.ready.Seq < h.history.at(0).Seq) {
 			current = append(current, *h.ready)
 		}
-		current = append(current, h.history...)
+		current = h.history.appendTo(current)
 	}
 	sort.SliceStable(current, func(i, j int) bool { return current[i].Seq < current[j].Seq })
 	return append(replay, current...), true

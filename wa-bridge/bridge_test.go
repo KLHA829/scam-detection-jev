@@ -3236,6 +3236,7 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) Health() HealthStatus { return f.health }
+func (f *fakeBackend) StoreID() string      { return f.health.StoreID }
 func (f *fakeBackend) Events() *EventHub    { return f.hub }
 func (f *fakeBackend) GetContact(_ context.Context, rawID string) (*ContactResponse, error) {
 	f.lastCall = "contact:" + rawID
@@ -4294,16 +4295,25 @@ func TestEventHubHistoryBackingStoreBoundedAndCleared(t *testing.T) {
 	for i := 0; i < maxReplayEvents+50; i++ {
 		hub.Publish(BridgeEvent{Type: "test", Data: "chat@c.us"})
 	}
-	if got := len(hub.history); got != maxReplayEvents {
-		t.Fatalf("history length = %d, want %d", got, maxReplayEvents)
+	if hub.history.count != maxReplayEvents || len(hub.history.buf) != maxReplayEvents {
+		t.Fatalf("history size = %d buffer = %d, want %d", hub.history.count, len(hub.history.buf), maxReplayEvents)
 	}
-	if got := cap(hub.history); got > maxReplayEvents*2 {
-		t.Fatalf("history capacity = %d, want bounded near %d", got, maxReplayEvents)
+	if got := hub.evictedThrough; got != 50 {
+		t.Fatalf("evictedThrough = %d, want 50", got)
 	}
-	backing := hub.history[:cap(hub.history)]
-	for i := maxReplayEvents; i < len(backing); i++ {
+	if oldest, newest := hub.history.at(0), hub.history.at(maxReplayEvents-1); oldest.Seq != 51 || newest.Seq != uint64(maxReplayEvents+50) {
+		t.Fatalf("ring order oldest=%d newest=%d", oldest.Seq, newest.Seq)
+	}
+	backing := hub.history.buf
+	if err := hub.ResetForNewSession(context.Background()); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if hub.history.buf != nil || hub.history.count != 0 || hub.history.head != 0 || hub.evictedThrough != 0 {
+		t.Fatalf("history was not reset: %+v evicted=%d", hub.history, hub.evictedThrough)
+	}
+	for i := range backing {
 		if backing[i].Type != "" || backing[i].Data != nil {
-			t.Fatalf("evicted backing slot %d was not cleared: %#v", i, backing[i])
+			t.Fatalf("cleared backing slot %d retained data: %#v", i, backing[i])
 		}
 	}
 }

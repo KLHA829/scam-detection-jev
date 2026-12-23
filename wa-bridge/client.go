@@ -231,16 +231,54 @@ func chmodSQLiteSidecars(dbPath string) {
 	_ = os.Chmod(dbPath+"-shm", 0o600)
 }
 
+func sqliteBridgeDSN(dbPath string) string {
+	pragmas := []string{
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"busy_timeout(5000)",
+		"cache_size(-1024)",
+		"mmap_size(0)",
+		"journal_size_limit(4194304)",
+		"temp_store(FILE)",
+		"synchronous(FULL)",
+	}
+	base := dbPath
+	fragment := ""
+	if i := strings.IndexByte(dbPath, '#'); i >= 0 {
+		base = dbPath[:i]
+		fragment = dbPath[i:]
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+		if strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&") {
+			sep = ""
+		}
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	b.WriteString(sep)
+	for i, pragma := range pragmas {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString("_pragma=")
+		b.WriteString(pragma)
+	}
+	b.WriteString(fragment)
+	return b.String()
+}
+
 func openBridgeSQLite(ctx context.Context, dbPath string) (*sql.DB, error) {
 	if err := ensurePrivateSQLiteFile(dbPath); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqliteBridgeDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE;`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE; PRAGMA synchronous = FULL;`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
@@ -792,10 +830,14 @@ func (b *WhatsmeowBridge) Close() error {
 		journalErr = b.hub.CloseJournal(ctx)
 		cancel()
 	}
-	if b.db != nil {
-		return errors.Join(journalErr, b.db.Close())
+	var storeErr error
+	if b.store != nil {
+		storeErr = b.store.Close()
 	}
-	return journalErr
+	if b.db != nil {
+		return errors.Join(journalErr, storeErr, b.db.Close())
+	}
+	return errors.Join(journalErr, storeErr)
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -921,6 +963,13 @@ func clientJIDs(cli *whatsmeow.Client) (string, string) {
 		return "", ""
 	}
 	return canonicalJID(cli.Store.GetJID()), canonicalJID(cli.Store.GetLID())
+}
+
+func (b *WhatsmeowBridge) StoreID() string {
+	b.mu.RLock()
+	storeID := b.storeID
+	b.mu.RUnlock()
+	return storeID
 }
 
 func (b *WhatsmeowBridge) Health() HealthStatus {
@@ -1197,11 +1246,16 @@ func (b *WhatsmeowBridge) reconcileBulkContactSync(ctx context.Context, contacts
 	if b.store == nil || len(contacts) == 0 {
 		return
 	}
+	jids := make([]string, 0, len(contacts))
 	for _, entry := range contacts {
 		if targetID := entry.JID.ToNonAD().String(); targetID != "" {
-			_ = b.store.ClearUnreconciledContact(ctx, targetID)
+			jids = append(jids, targetID)
 		}
 	}
+	if len(jids) == 0 {
+		return
+	}
+	_ = b.store.ClearUnreconciledContacts(ctx, jids)
 }
 
 func (b *WhatsmeowBridge) ensureContactWritesWrapped() {
