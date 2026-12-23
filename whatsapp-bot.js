@@ -36,6 +36,7 @@ const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = re
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
 const { serializedId, messageIdOf } = require('./lib/self-chat');
+const { sendBotText, sendBotPoll, prefixBotMessage } = require('./lib/bot-message');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const { createImageShadow } = require('./lib/image-shadow');
 const {
@@ -451,12 +452,13 @@ async function handleWaMessage(msg, {
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
       sendText: async (text) => {
-        const sent = await transport.sendText(wid, text);
-        if (text.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
+        const body = prefixBotMessage(text);
+        const sent = await transport.sendText(wid, body);
+        if (body.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
         return sent;
       },
       sendPoll: async (name, options) => {
-        const sent = await transport.sendPoll(wid, { name, options, allowMultipleAnswers: false });
+        const sent = await sendBotPoll(transport, wid, { name, options, allowMultipleAnswers: false });
         inbound?.noteReview(messageIdOf(sent));
         return sent;
       },
@@ -679,7 +681,7 @@ function attachHandlers(transport, deps) {
       inbound.finish(result, isCurrent());
       if (!inbound.writable && accountId && event.isCurrent() && result && !result.ignored) {
         const status = session();
-        await deps.pacer.exclusive(() => status.transport.sendText(accountId,
+        await deps.pacer.exclusive(() => sendBotText(status.transport, accountId,
           '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
       }
       if (isCurrent()) await screening.flush();
