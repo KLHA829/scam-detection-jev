@@ -242,7 +242,13 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
-| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline PhishTank verified-online snapshot. A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
+| `THREAT_FEED_MAX_HOSTS` | `5000` | Global cap on merged hosts written to `data/threat-feed-hosts.json`; sources are round-robin merged and deduped. |
+| `THREAT_FEED_HOSTS_OUT` | `data/threat-feed-hosts.json` | Output path override for `scripts/update-threat-feeds.js` (also accepts a CLI path argument). |
+| `PHISHTANK_CSV_URL` | PhishTank `online-valid.csv` | PhishTank feed URL override for the manual/cron refresh script. |
+| `HKMA_FRAUD_SCAMS_URL`, `HKMA_FRAUD_PAGE_SIZE`, `HKMA_FRAUD_MAX_PAGES` | HKMA API URL, `100`, `50` | HKMA Fraudulent Bank Scams API endpoint, per-request `limit`, and pagination safety cap for the manual/cron refresh script. |
+| `PHISHING_DATABASE_URL` | Phishing.Database `phishing-domains-ACTIVE.txt` | Phishing.Database MIT feed URL override for the manual/cron refresh script. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
