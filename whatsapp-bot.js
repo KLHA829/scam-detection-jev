@@ -259,6 +259,7 @@ async function handleWaMessage(msg, {
   }
   const restored = () => Boolean(userRestoredChats &&
     (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const restoredDegraded = () => Boolean(userRestoredChats && userRestoredChats.isDegraded?.());
   const listName = chatListName(uncertain ? contact : sender || contact, msg);
   if (inbound) {
     inbound.listName = listName;
@@ -286,6 +287,7 @@ async function handleWaMessage(msg, {
       chatId,
       savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
       userRestored: restored(),
+      userRestoredDegraded: restoredDegraded(),
       messageId: incomingMessageId(msg),
     },
     {
@@ -318,6 +320,7 @@ async function handleWaMessage(msg, {
         operatorMode: operator ? operator.mode() : 'auto',
         holdBlock: operator ? operator.awaitingChoice() : false,
         userRestored: restored(),
+        userRestoredDegraded: restoredDegraded(),
       }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
