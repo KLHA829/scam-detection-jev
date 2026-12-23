@@ -117,7 +117,7 @@ def _otp_spans(text: str) -> list[dict]:
     )
 
 
-_FORMAT_CHAR_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_FORMAT_CHAR_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 
 
 def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
@@ -148,7 +148,7 @@ def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
             map_start.append(start)
             map_end.append(end)
     raw_norm = "".join(chars)
-    for i in range(len(chars) - 3):
+    for i in range(len(chars) - 4):
         if (
             chars[i].lower() == "h"
             and chars[i + 1].lower() == "x"

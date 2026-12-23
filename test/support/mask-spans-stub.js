@@ -97,7 +97,7 @@ function otpSpans(text) {
   return spans;
 }
 
-const FORMAT_CHAR_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/;
+const FORMAT_CHAR_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
 
 function nfkcForUrlScan(text) {
   const chunks = [];
