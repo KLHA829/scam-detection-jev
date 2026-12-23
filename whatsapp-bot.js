@@ -29,6 +29,7 @@ const { deliverInboundRecovery } = require('./lib/inbound-recovery');
 const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
+const { createCaregiverAlert } = require('./lib/caregiver-alert');
 const { createScreeningStatus } = require('./lib/screening-status');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
@@ -99,6 +100,7 @@ const {
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
  * @property {any} [userRestoredChats]
+ * @property {any} [caregiverAlert]
  * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
@@ -186,6 +188,35 @@ async function loadMessageContact(msg) {
 }
 
 /**
+ * Critical operational alerts only: mask worker failures and LLM outages.
+ * Detail is a fixed code-like token, never chat content or identifiers.
+ * @param {any} caregiverAlert
+ * @param {any} result
+ */
+function notifyOperationalResult(caregiverAlert, result) {
+  if (!caregiverAlert || !result || result.ignored) return;
+  const skipped = result.llmTrigger?.skipped;
+  if (skipped === 'mask_failed' || skipped === 'mask_unavailable') {
+    try {
+      void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', skipped)).catch(() => {});
+    } catch {}
+    return;
+  }
+  if (result.llmTrigger?.trigger && result.llmReview && result.llmReview.ok === false) {
+    const reason = typeof result.llmReview.reason === 'string' ? result.llmReview.reason : 'llm_error';
+    if (reason === 'mask_failed' || reason === 'mask_unavailable') {
+      try {
+        void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', reason)).catch(() => {});
+      } catch {}
+    } else {
+      try {
+        void Promise.resolve(caregiverAlert.notify?.('llm_outage', reason)).catch(() => {});
+      } catch {}
+    }
+  }
+}
+
+/**
  * @param {WhatsAppMessage} msg
  * @param {BotDeps & {transport: BotTransport, heldFor?: (pollId: string) => string | undefined}} options
  * @returns {Promise<any>}
@@ -200,6 +231,7 @@ async function handleWaMessage(msg, {
   contextLlm,
   env,
   operator,
+  caregiverAlert,
   reviewQueue,
   llmCooldownStore,
   botContactNames,
@@ -315,9 +347,11 @@ async function handleWaMessage(msg, {
       refreshContact: refreshSender,
       exclusive: (fn) => pacer.exclusive(fn),
       operatorMode: operator ? operator.mode() : 'auto',
+      paused: operator ? Boolean(operator.paused?.()) : false,
       holdBlock: operator ? operator.awaitingChoice() : false,
       liveState: () => ({
         operatorMode: operator ? operator.mode() : 'auto',
+        paused: operator ? Boolean(operator.paused?.()) : false,
         holdBlock: operator ? operator.awaitingChoice() : false,
         userRestored: restored(),
         userRestoredDegraded: restoredDegraded(),
@@ -376,6 +410,7 @@ async function handleWaMessage(msg, {
         }),
     },
   ).finally(releaseTurn);
+  notifyOperationalResult(caregiverAlert, result);
   if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
   if (isCurrent()) finishCheck?.(result);
   // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
@@ -453,8 +488,14 @@ const PRE_READY_HOLD_MAX = 200;
  * @returns {void}
  */
 function attachHandlers(transport, deps) {
+  const caregiverAlert = deps.caregiverAlert || createCaregiverAlert({ env: deps.env || process.env });
   const screening = createScreeningStatus(transport, deps);
-  deps = { ...deps, screening };
+  deps = { ...deps, screening, caregiverAlert };
+  const sendAlert = (event, detail) => {
+    try {
+      void Promise.resolve(caregiverAlert.notify?.(event, detail)).catch(() => {});
+    } catch {}
+  };
   const observeImage = createImageShadow(deps.env || process.env);
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
   const recovering = new Set();
@@ -758,6 +799,9 @@ function attachHandlers(transport, deps) {
 
   let connected = false;
   let activeSessionId = transport.getSessionId?.();
+  caregiverAlert.startHeartbeat?.({
+    isHealthy: () => connected && screening.healthy(),
+  });
 
   /** @param {{ reviewCardsReleased?: boolean }} [options] */
   function runOperatorSetup({ reviewCardsReleased } = {}) {
@@ -802,6 +846,7 @@ function attachHandlers(transport, deps) {
   transport.on('qr', (qr) => {
     connected = false;
     clearSessionContextOnLogout();
+    sendAlert('wa_logged_out', 'qr_login_required');
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
   });
@@ -811,7 +856,15 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('auth_failure', (m) => {
+    const reason = String(m && typeof m === 'object' && m.message ? m.message : m || '');
+    if (reason === 'bridge_auth_failure' || /(?:^|wa-bridge\s+(?:SSE\s+)?)HTTP\s+(?:401|403)\b/i.test(reason)) {
+      screening.disconnect();
+      sendAlert('bridge_auth_failure', 'bridge_token_rejected');
+      log.error('wa-bridge authentication rejected', m);
+      return;
+    }
     screening.disconnect();
+    sendAlert('wa_logged_out', 'auth_failure');
     log.error('auth failure', m);
   });
 
@@ -978,9 +1031,11 @@ function attachHandlers(transport, deps) {
   transport.on('disconnected', (reason, lastActivityAt) => {
     if (isLogoutDisconnectReason(reason)) {
       clearSessionContextOnLogout();
+      sendAlert('wa_logged_out', 'logout_disconnect');
     } else {
       generation++;
       screening.disconnect(false, lastActivityAt);
+      sendAlert('wa_disconnected', 'transport_disconnected');
     }
     connected = false;
     log.warn('disconnected', { reason });
@@ -1122,6 +1177,7 @@ async function main(options = {}) {
     filePath: defaultUserRestoredChatsPath(env),
   });
   const transport = options.transport || createWhatsAppTransport({ env });
+  const caregiverAlert = createCaregiverAlert({ env });
 
   try {
     const hosts = loadMaliciousHosts();
@@ -1150,7 +1206,10 @@ async function main(options = {}) {
     contextLlmEnabled: contextOn,
     contextLlmMessages: contextOn ? contextMessages : 0,
     operatorMode: operator.mode(),
+    operatorPaused: Boolean(operator.paused?.()),
     operatorSetup: operator.needsSetup(),
+    caregiverWebhook: caregiverAlert.config.webhookEnabled,
+    heartbeat: caregiverAlert.config.heartbeatEnabled,
   });
 
   attachHandlers(transport, {
@@ -1164,6 +1223,7 @@ async function main(options = {}) {
     llmCooldownStore,
     botContactNames,
     userRestoredChats,
+    caregiverAlert,
   });
   await transport.initialize();
 }
