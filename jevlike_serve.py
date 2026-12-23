@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
+DEFAULT_MAX_BODY = 65536
 
 
 def env_str(name: str, default: str) -> str:
@@ -67,6 +68,47 @@ def env_int(name: str, default: int) -> int:
     if raw is None or str(raw).strip() == "":
         return default
     return int(str(raw).strip())
+
+
+def _initial_env_int(name: str, default: int) -> int:
+    try:
+        return env_int(name, default)
+    except ValueError:
+        return default
+
+
+def resolve_port() -> int:
+    raw = env_str("JEVLIKE_PORT", str(DEFAULT_PORT))
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_PORT 必須係 1 至 65535 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_PORT must be an integer between 1 and 65535 (got {raw!r})."
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"JEVLIKE_PORT 必須係 1 至 65535 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_PORT must be an integer between 1 and 65535 (got {raw!r})."
+        )
+    return port
+
+
+def resolve_max_body() -> int:
+    raw = env_str("JEVLIKE_MAX_BODY", str(DEFAULT_MAX_BODY))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_MAX_BODY 必須係正整數位元組（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_BODY must be a positive integer number of bytes (got {raw!r})."
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"JEVLIKE_MAX_BODY 必須係正整數位元組（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_BODY must be a positive integer number of bytes (got {raw!r})."
+        )
+    return value
 
 
 def unloaded_env_file_keys(env_file: Path = ROOT / ".env") -> list[str]:
@@ -90,9 +132,9 @@ ENCODER_DOWNLOAD_NOTE = (
 
 DEVICE = os.environ.get("JEVLIKE_DEVICE", "cpu")
 HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
-PORT = env_int("JEVLIKE_PORT", DEFAULT_PORT)
+PORT = _initial_env_int("JEVLIKE_PORT", DEFAULT_PORT)
 API_KEY = env_str("JEVLIKE_API_KEY", "")
-MAX_BODY = env_int("JEVLIKE_MAX_BODY", 65536)
+MAX_BODY = _initial_env_int("JEVLIKE_MAX_BODY", DEFAULT_MAX_BODY)
 
 _ENCODER = None
 _TOKENIZER = None
@@ -1076,6 +1118,23 @@ def resolve_bio_window_fusion(head=None) -> str:
     return mode
 
 
+def validate_mask_env_config() -> None:
+    normalization = env_str("JEVLIKE_MASK_NORMALIZATION", "")
+    if normalization and normalization not in _BIO_NORMALIZATION_MODES:
+        allowed = ", ".join(sorted(_BIO_NORMALIZATION_MODES))
+        raise ValueError(
+            f"JEVLIKE_MASK_NORMALIZATION 必須係 {allowed} 之一（收到 {normalization!r}）。\n"
+            f"JEVLIKE_MASK_NORMALIZATION must be one of {allowed} (got {normalization!r})."
+        )
+    window_fusion = env_str("JEVLIKE_WINDOW_FUSION", "")
+    if window_fusion and window_fusion not in _BIO_WINDOW_FUSION_MODES:
+        allowed = ", ".join(sorted(_BIO_WINDOW_FUSION_MODES))
+        raise ValueError(
+            f"JEVLIKE_WINDOW_FUSION 必須係 {allowed} 之一（收到 {window_fusion!r}）。\n"
+            f"JEVLIKE_WINDOW_FUSION must be one of {allowed} (got {window_fusion!r})."
+        )
+
+
 def _bio_normalize_text(text, normalization: str):
     from pii_mask_norm import (
         _normalize_text_with_map_sanitized,
@@ -1889,8 +1948,12 @@ def validate_bind_auth(host: str, api_key: str | None = None) -> None:
 
 
 def main() -> None:
+    global PORT, MAX_BODY
     try:
         validate_bind_auth(HOST)
+        port = resolve_port()
+        max_body = resolve_max_body()
+        validate_mask_env_config()
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1) from exc
@@ -1933,6 +1996,8 @@ def main() -> None:
             flush=True,
         )
         raise
+    PORT = port
+    MAX_BODY = max_body
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(
         f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",

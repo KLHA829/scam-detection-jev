@@ -12,7 +12,7 @@ const {
   recordOutgoingMessage,
 } = require('./lib/handle-incoming');
 const { resolveRealNumber, phoneLookupId, verifiedChatAlias, isLidId } = require('./lib/lid');
-const { createLlmReviewConfig } = require('./lib/llm-review');
+const { createLlmReviewConfig, resolveChatCompletionsUrl } = require('./lib/llm-review');
 const {
   contextLlmEnabled,
   contextLlmMessageLimit,
@@ -252,7 +252,7 @@ async function handleWaMessage(msg, {
     from: msg.from,
   });
   if (preIgnore.ignore) {
-    log.info(`skip message (${preIgnore.reason})`, { chatId: msg.from || null });
+    log.info(`skip message (${preIgnore.reason})`, { chatId: log.redactId(msg.from || null) });
     return { ignored: true, reason: preIgnore.reason };
   }
 
@@ -291,6 +291,7 @@ async function handleWaMessage(msg, {
   }
   const restored = () => Boolean(userRestoredChats &&
     (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const restoredDegraded = () => Boolean(userRestoredChats && userRestoredChats.isDegraded?.());
   const listName = chatListName(uncertain ? contact : sender || contact, msg);
   if (inbound) {
     inbound.listName = listName;
@@ -318,6 +319,7 @@ async function handleWaMessage(msg, {
       chatId,
       savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
       userRestored: restored(),
+      userRestoredDegraded: restoredDegraded(),
       messageId: incomingMessageId(msg),
     },
     {
@@ -352,6 +354,7 @@ async function handleWaMessage(msg, {
         paused: operator ? Boolean(operator.paused?.()) : false,
         holdBlock: operator ? operator.awaitingChoice() : false,
         userRestored: restored(),
+        userRestoredDegraded: restoredDegraded(),
       }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
@@ -432,7 +435,7 @@ async function handleWaMessage(msg, {
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
   if (!wid) {
-    log.error('guided review has no self chat', { chatId });
+    log.error('guided review has no self chat', { chatId: log.redactId(chatId) });
     return result;
   }
   try {
@@ -465,12 +468,12 @@ async function handleWaMessage(msg, {
     if (delivered?.explanation) result.explanation = delivered.explanation;
     if (delivered && delivered.deliveryError) {
       log.warn('guided card or poll failed', {
-        chatId,
+        chatId: log.redactId(chatId),
         error: delivered.deliveryError,
       });
     }
   } catch (err) {
-    log.error('guided review failed', { chatId, error: err.message });
+    log.error('guided review failed', { chatId: log.redactId(chatId), error: err.message });
   }
   return result;
 }
@@ -1012,7 +1015,7 @@ function attachHandlers(transport, deps) {
     const event = session();
     const { alias } = await verifiedChatAlias(event.transport, chatId);
     if (alias && event.isCurrent()) record(alias);
-    log.info('chat restored by user; model verdicts only alert from now on', { chatId });
+    log.info('chat restored by user; model verdicts only alert from now on', { chatId: log.redactId(chatId) });
   });
 
   transport.on('vote_update', async (vote) => {
@@ -1039,34 +1042,142 @@ function attachHandlers(transport, deps) {
   });
 }
 
+class StartupPreflightError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} zh
+   * @param {string} en
+   * @param {unknown} [cause]
+   */
+  constructor(code, zh, en, cause) {
+    super(`[ERROR] ${zh}\n${en}`);
+    this.name = 'StartupPreflightError';
+    this.code = code;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+function isMaskAuthError(err, detail) {
+  return Boolean(err && err.status === 401) || /\b401\b|unauthori[sz]ed/i.test(detail);
+}
+
 /**
+ * Fail fast before WhatsApp connects: the mask worker must be loaded and accept
+ * the configured key, and review needs a real endpoint when enabled.
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any}} [options]
+ */
+async function runStartupPreflight({ env = process.env, maskClient, llmReview } = {}) {
+  if (!maskClient || typeof maskClient.health !== 'function') {
+    throw new StartupPreflightError(
+      'mask_health_unavailable',
+      '本機遮罩服務缺少健康檢查（health()），所以助手唔會啟動。請設定 JEVLIKE_BASE_URL 指向 python jevlike_serve.py。',
+      'Local PII mask worker health check is unavailable, so the bot will not start. Set JEVLIKE_BASE_URL to python jevlike_serve.py.',
+    );
+  }
+  let health;
+  try {
+    health = await maskClient.health();
+  } catch (err) {
+    const detail = err && err.message ? err.message : String(err);
+    if (isMaskAuthError(err, detail)) {
+      throw new StartupPreflightError(
+        'mask_auth_failed',
+        `本機遮罩服務驗證失敗（401）：JEVLIKE_API_KEY 可能同 worker 唔一致。請檢查 JEVLIKE_API_KEY 同 JEVLIKE_BASE_URL：${detail}`,
+        `Local PII mask worker authentication failed (401); JEVLIKE_API_KEY likely does not match the worker. Check JEVLIKE_API_KEY and JEVLIKE_BASE_URL: ${detail}`,
+        err,
+      );
+    }
+    throw new StartupPreflightError(
+      'mask_not_ready',
+      `本機遮罩服務未準備好（GET /health 未回報 ok=true 同 pii_mask=true）：${detail}\n請先啟動 python jevlike_serve.py 並檢查 JEVLIKE_BASE_URL。`,
+      `Local PII mask worker is not ready (GET /health did not report ok=true and pii_mask=true): ${detail}\nStart python jevlike_serve.py and check JEVLIKE_BASE_URL.`,
+      err,
+    );
+  }
+  if (!health || health.ok !== true || health.pii_mask !== true) {
+    throw new StartupPreflightError(
+      'mask_not_ready',
+      '本機遮罩服務未準備好（GET /health 未回報 ok=true 同 pii_mask=true）。請先啟動 python jevlike_serve.py 並載入遮罩模型。',
+      'Local PII mask worker is not ready (GET /health did not report ok=true and pii_mask=true). Start python jevlike_serve.py and load the PII mask model.',
+    );
+  }
+  if (typeof maskClient.maskMessages !== 'function') {
+    throw new StartupPreflightError(
+      'mask_unavailable',
+      '本機遮罩客戶端缺少 maskMessages()，所以助手唔會啟動。',
+      'Local PII mask client has no maskMessages(), so the bot will not start.',
+    );
+  }
+  try {
+    const smoke = await maskClient.maskMessages(['ok']);
+    if (!smoke || !Array.isArray(smoke.messages)) {
+      throw new Error('incomplete mask');
+    }
+  } catch (err) {
+    const detail = err && err.message ? err.message : String(err);
+    if (isMaskAuthError(err, detail)) {
+      throw new StartupPreflightError(
+        'mask_auth_failed',
+        `本機遮罩服務驗證失敗（401）：JEVLIKE_API_KEY 可能同 worker 唔一致。請設定同 worker 一樣嘅 JEVLIKE_API_KEY：${detail}`,
+        `Local PII mask worker authentication failed (401); JEVLIKE_API_KEY likely does not match the worker. Set the same JEVLIKE_API_KEY as the worker: ${detail}`,
+        err,
+      );
+    }
+    throw new StartupPreflightError(
+      'mask_smoke_failed',
+      `本機遮罩服務快速驗證失敗，未能遮罩測試訊息：${detail}\n請檢查 JEVLIKE_BASE_URL、JEVLIKE_API_KEY 同 worker 日誌。`,
+      `Local PII mask worker smoke check failed while masking a test message: ${detail}\nCheck JEVLIKE_BASE_URL, JEVLIKE_API_KEY and the worker log.`,
+      err,
+    );
+  }
+
+  const config = llmReview || createLlmReviewConfig(env);
+  let llmUrl = '';
+  if (config.enabled) {
+    llmUrl = resolveChatCompletionsUrl(config.apiUrl);
+    if (!llmUrl) {
+      throw new StartupPreflightError(
+        'llm_url_missing',
+        '已開啟 AI 檢查（LLM_REVIEW_ENABLED），但未設定有效嘅 LLM_REVIEW_API_URL、OPENAI_BASE_URL 或 OPENAI_API_BASE。請設定 HTTP(S) 端點，或設 LLM_REVIEW_ENABLED=false。',
+        'LLM review is enabled (LLM_REVIEW_ENABLED) but LLM_REVIEW_API_URL / OPENAI_BASE_URL / OPENAI_API_BASE is not configured. Set a valid HTTP(S) endpoint or set LLM_REVIEW_ENABLED=false.',
+      );
+    }
+  }
+  return { health, llmUrl: llmUrl || null };
+}
+
+/**
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, preflight?: Function, transport?: BotTransport}} [options]
  * @returns {Promise<void>}
  */
-async function main() {
-  const maskClient = createMaskClient();
-  const llmReview = createLlmReviewConfig();
-  const contextOn = contextLlmEnabled();
-  const pacer = createActionPacer();
-  const contextMessages = contextLlmMessageLimit();
+async function main(options = {}) {
+  const env = options.env || process.env;
+  const maskClient = options.maskClient || createMaskClient(env);
+  const llmReview = options.llmReview || createLlmReviewConfig(env);
+  const preflight = options.preflight || runStartupPreflight;
+  await preflight({ env, maskClient, llmReview });
+  const contextOn = contextLlmEnabled(env);
+  const pacer = createActionPacer({ env });
+  const contextMessages = contextLlmMessageLimit(env);
   const recentContext = createRecentContext({
     limit: contextMessages,
-    receiptLimit: receiptContextTurnsFromEnv(),
-    filePath: defaultRecentContextPath(process.env),
+    receiptLimit: receiptContextTurnsFromEnv(env),
+    filePath: defaultRecentContextPath(env),
   });
-  const operator = createOperatorState();
+  const operator = createOperatorState({ env });
   const reviewQueue = createReviewQueue();
   const llmCooldownStore = createLlmReviewCooldownStore({
-    filePath: defaultLlmReviewCooldownPath(process.env),
-    env: process.env,
+    filePath: defaultLlmReviewCooldownPath(env),
+    env,
   });
   const botContactNames = createBotContactNames({
-    filePath: defaultBotContactNamesPath(process.env),
+    filePath: defaultBotContactNamesPath(env),
   });
   const userRestoredChats = createUserRestoredChats({
-    filePath: defaultUserRestoredChatsPath(process.env),
+    filePath: defaultUserRestoredChatsPath(env),
   });
-  const transport = createWhatsAppTransport({ env: process.env });
-  const caregiverAlert = createCaregiverAlert({ env: process.env });
+  const transport = options.transport || createWhatsAppTransport({ env });
+  const caregiverAlert = createCaregiverAlert({ env });
 
   try {
     const hosts = loadMaliciousHosts();
@@ -1102,6 +1213,7 @@ async function main() {
   });
 
   attachHandlers(transport, {
+    env,
     maskClient,
     llmReview,
     pacer,
@@ -1119,6 +1231,8 @@ async function main() {
 module.exports = {
   createMaskClient,
   createWhatsAppTransport,
+  StartupPreflightError,
+  runStartupPreflight,
   handleWaMessage,
   attachHandlers,
   main,
@@ -1126,7 +1240,11 @@ module.exports = {
 
 if (require.main === module) {
   main().catch((err) => {
-    log.error('fatal', { error: err.message });
+    if (err && (err.name === 'StartupPreflightError' || /^\[ERROR\]/.test(String(err.message || '')))) {
+      console.error(err.message);
+    } else {
+      log.error('fatal', { error: err.message });
+    }
     process.exit(1);
   });
 }
