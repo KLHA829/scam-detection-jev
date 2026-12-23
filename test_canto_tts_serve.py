@@ -154,3 +154,16 @@ class WavSynthesizerTest(unittest.TestCase):
             self.assertIn("JyutVoice Cantonese text preparation failed on Linux aarch64", stderr.getvalue())
             prepare_text.assert_called_once_with("你好。")
             server.assert_not_called()
+
+    def test_main_defaults_to_port_8768(self):
+        fake_server = Mock()
+        fake_server.__enter__ = Mock(return_value=fake_server)
+        fake_server.__exit__ = Mock(return_value=False)
+        with (
+            patch.dict(os.environ, {"OPERATOR_TTS_ENABLED": "1"}, clear=False),
+            patch("canto_tts_serve.wav_synthesizer", return_value=lambda text: b""),
+            patch("canto_tts_serve.make_server", return_value=fake_server) as make_srv,
+        ):
+            main()
+        self.assertEqual(make_srv.call_args.args[0], 8768)
+        fake_server.serve_forever.assert_called_once()

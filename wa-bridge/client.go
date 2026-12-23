@@ -156,6 +156,8 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 }
 
 type WhatsmeowBridge struct {
+	voiceNoteMu           sync.Mutex
+	voiceNoteFFmpeg       string
 	images                *imageService
 	db                    *sql.DB
 	container             *sqlstore.Container

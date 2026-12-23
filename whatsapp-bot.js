@@ -66,6 +66,7 @@ const {
  *   getSelfWid: () => string|null,
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
+ *   sendVoiceNote?: (to: string, wav: Buffer) => Promise<any>,
  *   sendPoll: (to: string, poll: any) => Promise<any>,
  *   forwardMessage?: (messageId: string|null, targetChatId: string) => Promise<any>,
  *   getChat: (id: string) => Promise<any>,
