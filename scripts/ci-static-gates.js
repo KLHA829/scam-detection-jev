@@ -205,7 +205,7 @@ const NETWORK_MODULES = /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|d
 const NETWORK_CALLS = /\bfetch(?:Impl)?\s*\(|\bnew\s+(?:EventSource|WebSocket|XMLHttpRequest)\b/;
 const EGRESS = {
   modules: ['lib/mini-whatsapp.js', 'lib/mini-whatsapp-util.js', 'lib/wa-transport/whatsmeow.js'],
-  calls: ['lib/jevlike-client.js', 'lib/llm-review.js', 'lib/wa-transport/whatsmeow.js', 'lib/mini-whatsapp-ui.js'],
+  calls: ['lib/jevlike-client.js', 'lib/llm-review.js', 'lib/wa-transport/whatsmeow.js', 'lib/mini-whatsapp-ui.js', 'lib/canto-tts-client.js'],
 };
 const PY_NETWORK = /^\s*(?:import|from)\s+(?:requests|httpx|aiohttp|socket|urllib\.request|http\.client)\b/m;
 
@@ -223,17 +223,17 @@ function gateEgress() {
       bad += 1;
     }
     if (NETWORK_CALLS.test(text) && !EGRESS.calls.includes(rel)) {
-      fail(`${rel} must not make network calls (only the mask worker, LLM and wa-bridge clients may: ${EGRESS.calls.join(', ')})`);
+      fail(`${rel} must not make network calls (allowed: ${EGRESS.calls.join(', ')})`);
       bad += 1;
     }
   }
-  for (const rel of ['jevlike_serve.py', 'mask_spans.py']) {
+  for (const rel of ['jevlike_serve.py', 'mask_spans.py', 'canto_tts_serve.py']) {
     if (PY_NETWORK.test(readRepo(rel))) {
       fail(`${rel} must not import network client modules`);
       bad += 1;
     }
   }
-  if (!bad) pass('live code reaches the network only via mask worker, LLM and wa-bridge clients');
+  if (!bad) pass('network calls are restricted to designated clients');
 }
 
 function gateNoCircularRequires() {

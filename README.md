@@ -153,6 +153,43 @@ Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored);
 
 </details>
 
+### Optional offline Cantonese TTS worker
+
+The worker generates mono WAV audio on CPU with [JyutVoice ONNX](https://huggingface.co/hon9kon9ize/JyutVoice). It is **off by default** and does not send WhatsApp messages. The self-trained acoustic weights are [research-only](https://huggingface.co/hon9kon9ize/JyutVoice/blob/ac21b3874bd8abac0986080c71ffdb8adbfc56ae/LICENSE); **commercial and other non-research use require prior written permission** from the author. The upstream runtime and CosyVoice2 components use Apache 2.0; the bundled `yue-high-1` reference clip is from Mozilla Common Voice Cantonese (CC0).
+
+In a dedicated Python 3.11 virtual environment, download the pinned runtime and about 430 MiB of ONNX weights once, then install the runtime dependencies. Neither CI nor worker startup downloads a model.
+
+```bash
+python -m pip install huggingface_hub
+OPERATOR_TTS_PYTHON=python bash scripts/download_canto_tts_model.sh
+python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r models/jyutvoice/runtime/api/requirements.txt
+python -m pip install https://github.com/indiejoseph/WeTextProcessing/archive/ae36e7c2781ff79373610d0158f195e25690c4b0.zip
+python -m nltk.downloader cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng
+OPERATOR_TTS_ENABLED=1 python canto_tts_serve.py
+# In another terminal:
+curl http://127.0.0.1:8767/health
+curl --fail http://127.0.0.1:8767/v1/synthesize \
+  -H 'Content-Type: application/json' -d '{"text":"請用 18222 核實。"}' -o sample.wav
+```
+
+Export these settings in the worker shell; the worker does not read `.env`. The JS factory `createCantoTtsClient(env)` returns `null` when disabled, otherwise a `synthesize(text)` client returning a WAV `Buffer`. The service accepts only local HTTP requests and has no cloud fallback. It reads ASCII and full-width digits individually, rejects oversized text and serves one synthesis at a time (HTTP 503 when busy). Don't expose the port via a proxy. See [`.env.example`](.env.example) for the port, model directory, CPU threads, request and generation limits, and timeout settings. Use a gitignored model directory or keep weights outside the checkout.
+
+The worker is tested on x86-64 Linux. The bundled PyDIPS Cantonese segmenter has native binaries for x86-64 Linux and arm64 macOS (macOS is not verified here). It does not ship binaries for ARM Linux, including Raspberry Pi, or for Windows. The worker checks Cantonese text preparation before opening its health endpoint and exits if it cannot load the segmenter.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `OPERATOR_TTS_ENABLED` | `0` | Set to `1` to opt in to both the worker and the client. |
+| `OPERATOR_TTS_PORT` | `8767` | Loopback port for both the worker and the client. |
+| `OPERATOR_TTS_MODEL_DIR` | `models/jyutvoice` | Local runtime and model directory (relative to the repository root or absolute). |
+| `OPERATOR_TTS_THREADS` | `4` | ONNX CPU thread count. |
+| `OPERATOR_TTS_MAX_CHARS` | `160` | Maximum Unicode code points before number expansion. |
+| `OPERATOR_TTS_MAX_BODY_BYTES` | `4096` | Maximum HTTP JSON body size. |
+| `OPERATOR_TTS_MAX_FRAMES` | `1500` | 20 ms acoustic frames (30 seconds); at or above the limit returns HTTP 422 before decoding instead of partial audio. |
+| `OPERATOR_TTS_READ_TIMEOUT_SECONDS` | `5` | Worker socket timeout. |
+| `OPERATOR_TTS_TIMEOUT_MS` | `60000` | JS client timeout in milliseconds for the request and WAV body. |
+| `OPERATOR_TTS_PYTHON` | `python3` | Python executable for the one-time download. |
+
 <details>
 <summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
 
