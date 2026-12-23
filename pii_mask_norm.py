@@ -8,24 +8,14 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_left
+from functools import lru_cache
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _NON_BMP = re.compile(r"[\U00010000-\U0010ffff]")
 _ZERO_WIDTH = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}
 ZERO_WIDTH_CHARS = frozenset(_ZERO_WIDTH)
 
-_EMOJI_NOISE_RANGES = (
-    (0x1F000, 0x1FAFF),  # mahjong/domino/cards/pictographs/flags/skin tones
-    (0x2300, 0x23FF),  # miscellaneous technical emoji
-    (0x2600, 0x27BF),  # miscellaneous symbols and dingbats
-    (0x2B00, 0x2BFF),  # miscellaneous symbols and arrows
-    (0x20E3, 0x20E3),  # keycap combining mark
-    (0x3030, 0x3030),
-    (0x303D, 0x303D),
-    (0x3297, 0x3297),
-    (0x3299, 0x3299),
-    (0xFE00, 0xFE0F),  # variation selectors (incl. emoji presentation FE0E/FE0F)
-)
+_EMOJI_NOISE_SINGLETONS = frozenset({0x20E3, 0x3030, 0x303D, 0x3297, 0x3299})
 _CJK_PUNCTUATION = frozenset(
     "，。、！？：；（）「」『』《》【】〈〉〔〕〖〗…—·～〜"
 )
@@ -36,14 +26,37 @@ def sanitize_surrogates(text: str) -> str:
     """Replace lone UTF-16 surrogates 1:1 with U+FFFD (runtime semantics)."""
     if not text:
         return ""
+    if _SURROGATE.search(text) is None:
+        return text
     return _SURROGATE.sub("\ufffd", text)
+
+
+def _is_emoji_noise_codepoint(codepoint: int) -> bool:
+    return (
+        0x1F000 <= codepoint <= 0x1FAFF
+        or 0x2300 <= codepoint <= 0x23FF
+        or 0x2600 <= codepoint <= 0x27BF
+        or 0x2B00 <= codepoint <= 0x2BFF
+        or codepoint in _EMOJI_NOISE_SINGLETONS
+        or 0xFE00 <= codepoint <= 0xFE0F
+    )
+
+
+@lru_cache(maxsize=4096)
+def _char_fold_info(char: str) -> tuple[bool, str]:
+    if not char:
+        return False, ""
+    codepoint = ord(char)
+    return (
+        _is_emoji_noise_codepoint(codepoint),
+        unicodedata.normalize("NFKC", char),
+    )
 
 
 def _is_emoji_noise_char(char: str) -> bool:
     if not char:
         return False
-    codepoint = ord(char)
-    return any(start <= codepoint <= end for start, end in _EMOJI_NOISE_RANGES)
+    return _char_fold_info(char)[0]
 
 
 def is_stripped_noise_char(char: str) -> bool:
@@ -104,6 +117,55 @@ def _drop_cjk_inner_whitespace(
     return out_chars, out_map
 
 
+def _normalize_text_with_map_sanitized(
+    safe: str, mode: str
+) -> tuple[str, list[tuple[int, int]]]:
+    if mode == "none":
+        return safe, [(index, index + 1) for index in range(len(safe))]
+    if mode not in _NORMALIZATION_MODES:
+        raise ValueError(f"unknown normalization mode: {mode}")
+    strip_emoji = mode == "nfkc_zw_ws_emoji"
+    chars: list[str] = []
+    mapping: list[tuple[int, int]] = []
+    in_whitespace_run = False
+    for index, char in enumerate(safe):
+        if char in _ZERO_WIDTH:
+            continue
+        is_noise, folded = _char_fold_info(char)
+        if strip_emoji and is_noise:
+            continue
+        if char.isspace():
+            if in_whitespace_run and mapping:
+                run_start, _run_end = mapping[-1]
+                mapping[-1] = (run_start, index + 1)
+            else:
+                chars.append(" ")
+                mapping.append((index, index + 1))
+                in_whitespace_run = True
+            continue
+        in_whitespace_run = False
+        if not folded:
+            continue
+        if strip_emoji:
+            if len(folded) == 1:
+                if _is_emoji_noise_char(folded):
+                    continue
+            else:
+                folded = "".join(
+                    folded_char
+                    for folded_char in folded
+                    if not _is_emoji_noise_char(folded_char)
+                )
+                if not folded:
+                    continue
+        for folded_char in folded:
+            chars.append(folded_char)
+            mapping.append((index, index + 1))
+    if strip_emoji:
+        chars, mapping = _drop_cjk_inner_whitespace(chars, mapping, safe)
+    return "".join(chars), mapping
+
+
 def normalize_text_with_map(
     text: str, mode: str = "nfkc_zw_ws"
 ) -> tuple[str, list[tuple[int, int]]]:
@@ -116,42 +178,7 @@ def normalize_text_with_map(
         return text, [(index, index + 1) for index in range(len(text))]
     if mode not in _NORMALIZATION_MODES:
         raise ValueError(f"unknown normalization mode: {mode}")
-
-    strip_emoji = mode == "nfkc_zw_ws_emoji"
-    safe = sanitize_surrogates(text)
-    chars: list[str] = []
-    mapping: list[tuple[int, int]] = []
-    in_whitespace_run = False
-    for index, char in enumerate(safe):
-        if char in _ZERO_WIDTH or (strip_emoji and _is_emoji_noise_char(char)):
-            continue
-        if char.isspace():
-            if in_whitespace_run and mapping:
-                run_start, _run_end = mapping[-1]
-                mapping[-1] = (run_start, index + 1)
-            else:
-                chars.append(" ")
-                mapping.append((index, index + 1))
-                in_whitespace_run = True
-            continue
-        in_whitespace_run = False
-        folded = unicodedata.normalize("NFKC", char)
-        if not folded:
-            continue
-        if strip_emoji:
-            folded = "".join(
-                folded_char
-                for folded_char in folded
-                if not _is_emoji_noise_char(folded_char)
-            )
-            if not folded:
-                continue
-        for folded_char in folded:
-            chars.append(folded_char)
-            mapping.append((index, index + 1))
-    if strip_emoji:
-        chars, mapping = _drop_cjk_inner_whitespace(chars, mapping, safe)
-    return "".join(chars), mapping
+    return _normalize_text_with_map_sanitized(sanitize_surrogates(text), mode)
 
 
 def bridge_stripped_flags(

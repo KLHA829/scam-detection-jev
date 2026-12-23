@@ -258,6 +258,7 @@ _ORDER_CONTEXT_RE = re.compile(
     r"\s*[:：#]?\s*$",
     re.I,
 )
+_ORDER_COVERED_RE = re.compile(r"[0-9\s-]+")
 
 
 def _drop_order_reference_spans(text: str, spans: list[dict]) -> list[dict]:
@@ -266,7 +267,7 @@ def _drop_order_reference_spans(text: str, spans: list[dict]) -> list[dict]:
     for span in spans:
         covered = text[span["start"] : span["end"]]
         prefix = text[max(0, span["start"] - 24) : span["start"]]
-        if re.fullmatch(r"[0-9\s-]+", covered) and _ORDER_CONTEXT_RE.search(prefix):
+        if _ORDER_COVERED_RE.fullmatch(covered) and _ORDER_CONTEXT_RE.search(prefix):
             continue
         filtered.append(span)
     return filtered
@@ -548,17 +549,22 @@ def _add_span(spans: list[dict], start: int, end: int, label: str) -> None:
         spans.append({"start": start, "end": end, "label": label})
 
 
+_OBF_DOT_SPLIT_RE = re.compile(
+    r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*",
+    re.I,
+)
+
+
 def _obfuscated_tld(text: str) -> str:
-    tail = re.split(r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*", text, flags=re.I)[-1]
-    return tail.strip().lower()
+    last_end = 0
+    for match in _OBF_DOT_SPLIT_RE.finditer(text):
+        last_end = match.end()
+    return text[last_end:].strip().lower()
 
 
-def find_high_precision_spans(text: str) -> list[dict]:
-    """Find structurally unambiguous PII checked by math or explicit cues."""
-    body = "" if text is None else str(text)
-    if not body:
+def _find_high_precision_spans_folded(folded: str) -> list[dict]:
+    if not folded:
         return []
-    folded = body.translate(_WIDTH_FOLD)
     spans: list[dict] = []
 
     for match in _HKID_CANDIDATE_RE.finditer(folded):
@@ -601,6 +607,14 @@ def find_high_precision_spans(text: str) -> list[dict]:
         _add_span(spans, start, end, "card")
 
     return merge_mask_spans(spans)
+
+
+def find_high_precision_spans(text: str) -> list[dict]:
+    """Find structurally unambiguous PII checked by math or explicit cues."""
+    body = "" if text is None else str(text)
+    if not body:
+        return []
+    return _find_high_precision_spans_folded(body.translate(_WIDTH_FOLD))
 
 
 # --- Atomic boundary snapping ------------------------------------------------
@@ -697,12 +711,9 @@ def _apply_lure_guard(text: str, spans: list[dict]) -> list[dict]:
     return out
 
 
-def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
-    """Expand model spans clipping an atomic identifier/date/email token."""
-    body = "" if text is None else str(text)
-    if not body or not spans:
+def _snap_atomic_span_boundaries_folded(folded: str, spans: list[dict]) -> list[dict]:
+    if not folded or not spans:
         return []
-    folded = body.translate(_WIDTH_FOLD)
     email_tokens = _token_spans(folded, (_EMAIL_STRICT_RE, _OBFUSCATED_EMAIL_RE))
     date_tokens = _token_spans(folded, (_CN_DATE_TOKEN_RE, _NUMERIC_DATE_TOKEN_RE, _EN_DATE_TOKEN_RE))
     handle_tokens = _token_spans(folded, (_HANDLE_TOKEN_RE,))
@@ -735,6 +746,15 @@ def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
     return _drop_order_reference_spans(folded, snapped)
 
 
+def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
+    """Expand model spans clipping an atomic identifier/date/email token."""
+    body = "" if text is None else str(text)
+    if not body or not spans:
+        return []
+    folded = body.translate(_WIDTH_FOLD)
+    return _snap_atomic_span_boundaries_folded(folded, spans)
+
+
 # Fold full-width ASCII 1:1 so offsets stay valid; keep U+FF0C (，) as a clause
 # delimiter so dates like "1952-09-08，18歲" do not trigger the decimal guard.
 _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 0xFF0C}
@@ -743,15 +763,15 @@ _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 
 def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:
     """Union explicit fields with successful head output before converting offsets."""
     folded = text.translate(_WIDTH_FOLD)
-    spans = snap_atomic_span_boundaries(folded, model_spans or [])
-    spans.extend(find_high_precision_spans(folded))
+    spans = _snap_atomic_span_boundaries_folded(folded, model_spans or [])
+    spans.extend(_find_high_precision_spans_folded(folded))
     extra = []
     for label, pattern in _FIELD_RULES:
         extra.extend(_spans_from_regex(folded, pattern, label, 1))
     spans.extend(extra)
     spans = merge_mask_spans(spans)
     spans = _drop_order_reference_spans(folded, spans)
-    return _to_utf16_spans(text, merge_mask_spans(spans))
+    return _to_utf16_spans(text, spans)
 
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
