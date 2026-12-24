@@ -229,6 +229,8 @@ npm start
 
 ## Deep-Dive Documentation & Configuration
 
+- **[PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md)** — Bilingual (Traditional Cantonese + English) household guide to masking limits, external LLM data handling, unofficial WhatsApp client / ToS risk, local PII locations, and `npm run wipe-data`.
+- **[LICENSE](LICENSE)** / **[NOTICE](NOTICE)** — MIT license for original code (MPL-2.0 headers under `wa-bridge/` retained) and third-party software/data/model attribution.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
 - **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
 - **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
@@ -266,6 +268,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
+| `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune `blocks.jsonl` records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
 | `PITCH_LABEL_ENABLED` | `true` | Allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later); set `false` to avoid these contact mutations. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
@@ -281,6 +284,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
+| `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
@@ -327,7 +331,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 
 ## Disclaimer
 
-Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.
+Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name. Local masking reduces risk but is not a zero-PII guarantee, and masked transcripts are sent to your configured LLM provider. Read [PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md) before deploying, and use `npm run wipe-data -- --confirm` to remove local runtime/PII files.
 
 ### Known Limits & Unverified Areas
 
