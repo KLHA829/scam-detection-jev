@@ -13,7 +13,14 @@ const { matchObviousScam } = require('./lib/link-rules');
 const { applyBlockPolicy } = require('./lib/block-policy');
 const { JevlikeClient, resolveMaskUrl } = require('./lib/jevlike-client');
 const { processIncomingMessage } = require('./lib/handle-incoming');
-const { handleWaMessage, main, runStartupPreflight } = require('./whatsapp-bot');
+const {
+  handleWaMessage,
+  main,
+  runStartupPreflight,
+  resolveInboundMaxConcurrency,
+  createConcurrencyLimiter,
+  DEFAULT_INBOUND_MAX_CONCURRENCY,
+} = require('./whatsapp-bot');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createRecentContext } = require('./lib/context-llm');
 const { createOperatorState } = require('./lib/operator-mode');
@@ -881,6 +888,232 @@ describe('attachHandlers cross-account re-pair isolation', () => {
   });
 });
 
+
+describe('INBOUND_MAX_CONCURRENCY', () => {
+  it('defaults and validates a positive integer', () => {
+    assert.equal(resolveInboundMaxConcurrency({}), DEFAULT_INBOUND_MAX_CONCURRENCY);
+    assert.equal(resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: '' }), 4);
+    assert.equal(resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: ' 2 ' }), 2);
+    for (const raw of ['0', '-1', '1.5', 'abc', '99999999999999999999999']) {
+      assert.throws(
+        () => resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: raw }),
+        /INBOUND_MAX_CONCURRENCY/,
+        raw,
+      );
+    }
+  });
+
+  it('rejects an invalid value during startup before connecting', async () => {
+    let initialized = false;
+    await assert.rejects(
+      main({
+        env: { LLM_REVIEW_ENABLED: 'false', INBOUND_MAX_CONCURRENCY: '0' },
+        maskClient: {
+          async health() { return { ok: true, pii_mask: true }; },
+          async maskMessages() { return { messages: [{ spans: [] }] }; },
+        },
+        transport: { async initialize() { initialized = true; } },
+      }),
+      /INBOUND_MAX_CONCURRENCY/,
+    );
+    assert.equal(initialized, false);
+  });
+
+  it('limits active tasks in FIFO order and releases on failure', async () => {
+    const limiter = createConcurrencyLimiter(2);
+    assert.throws(() => createConcurrencyLimiter(0), /positive integer/);
+    const releases = [];
+    const started = [];
+    const task = (name) => limiter.run(async () => {
+      started.push(name);
+      await new Promise((resolve) => releases.push(resolve));
+      if (name === 'second') throw new Error('boom');
+      return name;
+    });
+    const first = task('first');
+    const second = task('second');
+    const third = task('third');
+    await Promise.resolve();
+    assert.deepEqual(started, ['first', 'second']);
+    assert.equal(limiter.active, 2);
+    assert.equal(limiter.pending, 1);
+    releases.shift()();
+    await first;
+    await Promise.resolve();
+    assert.deepEqual(started, ['first', 'second', 'third']);
+    releases.shift()();
+    await assert.rejects(second, /boom/);
+    await Promise.resolve();
+    releases.shift()();
+    assert.equal(await third, 'third');
+    assert.equal(limiter.active, 0);
+    assert.equal(limiter.pending, 0);
+  });
+
+  function makeInboundHarness() {
+    const handlers = new Map();
+    const pending = [];
+    const transport = {
+      name: 'test',
+      getSelfWid: () => '85211111111@c.us',
+      getSessionId: () => 'session-1',
+      on(event, fn) {
+        const list = handlers.get(event) || [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of handlers.get(event) || []) {
+          const value = fn(...args);
+          if (event === 'message') pending.push(Promise.resolve(value));
+        }
+      },
+      async sendText() { return { id: 'text-1' }; },
+      async sendPoll() { return { id: 'poll-1' }; },
+    };
+    return { transport, pending };
+  }
+
+  function inboundMessage(chatId, body, id) {
+    const chat = { id: chatId, isGroup: false };
+    const contact = {
+      id: chatId,
+      number: chatId.split('@')[0],
+      isMyContact: true,
+      isMe: false,
+      pushname: 'Saved',
+      name: 'Saved',
+    };
+    return {
+      id,
+      from: chatId,
+      chatId,
+      type: 'chat',
+      body,
+      getChat: async () => chat,
+      getContact: async () => contact,
+    };
+  }
+
+  function inboundDeps(env, maskMessages) {
+    return {
+      env: {
+        LLM_REVIEW_ENABLED: 'true',
+        LLM_REVIEW_API_URL: 'http://llm.test/v1',
+        LLM_REVIEW_COOLDOWN_MS: '0',
+        LLM_REVIEW_MIN_CONFIDENCE: '0.7',
+        CONTEXT_LLM_ENABLED: 'false',
+        ...env,
+      },
+      maskClient: { maskMessages },
+      llmReview: {
+        enabled: true,
+        apiUrl: 'http://llm.test/v1',
+        fetchImpl: llmChatResponse({ action: 'no_action', confidence: 0.99 }),
+      },
+      pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
+      recentContext: createRecentContext({ limit: 6 }),
+    };
+  }
+
+  it('caps concurrent inbound reviews across chats', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '2' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    for (let i = 0; i < 6; i += 1) {
+      transport.emit('message', inboundMessage(`8526000000${i}@c.us`, `hello ${i}`, `m-${i}`));
+    }
+    await Promise.all(pending);
+    assert.equal(maxActive, 2);
+  });
+
+  it('does not let one chat backlog occupy concurrency slots from other chats', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    let releaseA;
+    const aGate = new Promise((resolve) => { releaseA = resolve; });
+    let timedOut = false;
+    let timer;
+    const aReleased = Promise.race([
+      aGate,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 300);
+      }),
+    ]);
+    let bStarted = false;
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '2' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (messages.some((text) => text.startsWith('b-'))) {
+          bStarted = true;
+          releaseA();
+        } else {
+          await aReleased;
+        }
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    const chatA = '85260001000@c.us';
+    const chatB = '85260002000@c.us';
+    for (let i = 0; i < 4; i += 1) {
+      transport.emit('message', inboundMessage(chatA, `a-${i}`, `a-msg-${i}`));
+    }
+    transport.emit('message', inboundMessage(chatB, 'b-0', 'b-msg-0'));
+    try {
+      await Promise.all(pending);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.equal(timedOut, false);
+    assert.equal(bStarted, true);
+    assert.equal(maxActive, 2);
+  });
+
+  it('preserves per-chat review order while bounded', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    const seen = [];
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '3' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      seen.push(messages.join('|'));
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    const chatId = '85260009999@c.us';
+    transport.emit('message', inboundMessage(chatId, 'first', 'same-1'));
+    transport.emit('message', inboundMessage(chatId, 'second', 'same-2'));
+    transport.emit('message', inboundMessage(chatId, 'third', 'same-3'));
+    await Promise.all(pending);
+    assert.deepEqual(seen, ['first', 'second', 'third']);
+    assert.equal(maxActive, 1);
+  });
+});
 
 describe('startup preflight', () => {
   function maskStub(overrides = {}) {

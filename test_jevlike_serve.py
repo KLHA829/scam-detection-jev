@@ -1074,6 +1074,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             bad = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"not-json",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1097,6 +1098,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             not_object = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"[]",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1106,6 +1108,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             text_mask = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=json.dumps({"text": "電話91234567"}).encode(),
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1136,7 +1139,10 @@ class UnloadedWorkerTests(unittest.TestCase):
                     f"http://127.0.0.1:{port}/v1/mask",
                     method="POST",
                     data=json.dumps({"messages": ["hi"]}).encode(),
-                    headers={"Authorization": "Bearer secret"},
+                    headers={
+                        "Authorization": "Bearer secret",
+                        "content-type": "application/json",
+                    },
                 )
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(valid_key)
@@ -6436,6 +6442,22 @@ class StartupConfigValidationTests(unittest.TestCase):
                     serve.resolve_max_body()
                 self.assertIn("JEVLIKE_MAX_BODY", str(ctx.exception))
 
+    def test_resolve_max_concurrent_requests_accepts_blank_and_positive_and_rejects_bad(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": ""}):
+            self.assertEqual(
+                serve.resolve_max_concurrent_requests(),
+                serve.DEFAULT_MAX_CONCURRENT_REQUESTS,
+            )
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": " 3 "}):
+            self.assertEqual(serve.resolve_max_concurrent_requests(), 3)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": raw}
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_concurrent_requests()
+                self.assertIn("JEVLIKE_MAX_CONCURRENT_REQUESTS", str(ctx.exception))
+
     def test_validate_mask_env_config_accepts_blank_and_known_modes(self):
         with patch.dict(
             os.environ,
@@ -6471,6 +6493,7 @@ class StartupConfigValidationTests(unittest.TestCase):
         base_env = {
             "JEVLIKE_PORT": "",
             "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
             "JEVLIKE_MASK_NORMALIZATION": "",
             "JEVLIKE_WINDOW_FUSION": "",
         }
@@ -6480,6 +6503,8 @@ class StartupConfigValidationTests(unittest.TestCase):
             ("JEVLIKE_PORT", "65536"),
             ("JEVLIKE_MAX_BODY", "not-a-number"),
             ("JEVLIKE_MAX_BODY", "0"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "not-a-number"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "0"),
             ("JEVLIKE_MASK_NORMALIZATION", "bogus"),
             ("JEVLIKE_WINDOW_FUSION", "bogus"),
         ]
@@ -6512,11 +6537,18 @@ class StartupConfigValidationTests(unittest.TestCase):
         case_env = {
             "JEVLIKE_PORT": "not-a-port",
             "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
             "JEVLIKE_MASK_NORMALIZATION": "",
             "JEVLIKE_WINDOW_FUSION": "",
         }
         for key in list(env):
-            if key in ("JEVLIKE_PORT", "JEVLIKE_MAX_BODY", "JEVLIKE_MASK_NORMALIZATION", "JEVLIKE_WINDOW_FUSION"):
+            if key in (
+                "JEVLIKE_PORT",
+                "JEVLIKE_MAX_BODY",
+                "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+                "JEVLIKE_MASK_NORMALIZATION",
+                "JEVLIKE_WINDOW_FUSION",
+            ):
                 env.pop(key, None)
         env.update(case_env)
         proc = subprocess.run(
@@ -6530,6 +6562,336 @@ class StartupConfigValidationTests(unittest.TestCase):
         self.assertIn("JEVLIKE_PORT", proc.stderr)
         self.assertIn("must be an integer", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
+
+
+class WorkerHardeningTests(unittest.TestCase):
+    def _start_server(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def _stop_server(self, server):
+        server.shutdown()
+        server.server_close()
+
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _parse_response(self, raw):
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split(b" ", 2)[1])
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(b":")
+            headers[name.decode().strip().lower()] = value.decode().strip()
+        return status, headers, body
+
+    def _request(self, port, method, path, *, headers=None, body=b""):
+        lines = [f"{method} {path} HTTP/1.1", "Connection: close"]
+        merged = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+        for name, value in merged.items():
+            lines.append(f"{name}: {value}")
+        if body:
+            lines.append(f"Content-Length: {len(body)}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        return self._parse_response(self._exchange(port, raw))
+
+    def test_rejects_bad_host_browser_origin_and_non_json_content_type(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "127.0.0.1"}
+                )
+                self.assertEqual(status, 200)
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.example"}
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": "https://evil.example"},
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(status, 200)
+                body = b'{"messages":["hi"]}'
+                json_headers = {"Content-Type": "application/json"}
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Origin": "https://evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Host": "evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "text/plain"},
+                    body=body,
+                )
+                self.assertEqual(status, 415)
+                status, _, _ = self._request(port, "POST", "/v1/mask", body=body)
+                self.assertEqual(status, 415)
+        finally:
+            self._stop_server(server)
+
+    def test_allows_docker_bridge_host_header_but_rejects_evil_host(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Host": "host.docker.internal:8766"},
+                )
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["ok"])
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.com"}
+                )
+                self.assertEqual(status, 403)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_drain_waits_for_in_flight_request(self):
+        import threading
+        import time
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        def request():
+            result["response"] = self._request(
+                port,
+                "POST",
+                "/v1/mask",
+                headers={"Content-Type": "application/json"},
+                body=b'{"messages":["hi"]}',
+            )
+
+        def drain():
+            result["drained"] = serve._ACTIVE_REQUESTS.wait_idle(5)
+            result["drained_event"].set()
+
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                result["drained_event"] = threading.Event()
+                request_thread = threading.Thread(target=request, daemon=True)
+                request_thread.start()
+                self.assertTrue(started.wait(5))
+                server.shutdown()
+                drain_thread = threading.Thread(target=drain, daemon=True)
+                drain_thread.start()
+                time.sleep(0.1)
+                self.assertFalse(result["drained_event"].is_set())
+                release.set()
+                request_thread.join(5)
+                drain_thread.join(5)
+                self.assertTrue(result["drained_event"].is_set())
+                self.assertTrue(result["drained"])
+                self.assertEqual(result["response"][0], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_health_redacts_paths_for_unauthenticated_and_shows_full_when_authenticated(self):
+        server, port = self._start_server()
+        try:
+            secret_path = Path("/secret/private/model-checkpoint.pt")
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload["ok"])
+                self.assertTrue(payload["pii_mask"])
+                self.assertNotIn("pii_mask_checkpoint", payload)
+                self.assertNotIn("encoder", payload)
+                self.assertNotIn(b"/secret/private", body)
+                self.assertNotIn(b"secret/encoder-id", body)
+
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", "secret"),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"/secret/private", body)
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Authorization": "Bearer secret"},
+                )
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertEqual(payload["pii_mask_checkpoint"], str(secret_path))
+                self.assertEqual(payload["encoder"], "secret/encoder-id")
+                self.assertEqual(payload["backend"], "onnx")
+        finally:
+            self._stop_server(server)
+
+    def test_returns_503_with_retry_after_when_semaphore_saturated(self):
+        import threading
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        first_result = {}
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(1)),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                def first_request():
+                    status, _headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/mask",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"messages":["hi"]}',
+                    )
+                    first_result["status"] = status
+                    first_result["body"] = body
+
+                thread = threading.Thread(target=first_request, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(5))
+                status, headers, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"messages":["hi"]}',
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("retry-after"), "2")
+                self.assertEqual(json.loads(body), {"error": "mask worker busy"})
+                release.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(first_result["status"], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_shutdown_handlers_call_server_shutdown_in_helper_thread(self):
+        import threading
+        import time
+
+        called = threading.Event()
+        threads = []
+
+        class FakeServer:
+            def shutdown(self):
+                threads.append(threading.current_thread().name)
+                called.set()
+
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return lambda *_args: None
+
+        with patch.object(serve.signal, "signal", side_effect=fake_signal):
+            restore = serve._install_shutdown_handlers(FakeServer())
+            installed[serve.signal.SIGTERM](serve.signal.SIGTERM, None)
+            self.assertTrue(called.wait(2))
+            self.assertEqual(len(threads), 1)
+            self.assertNotEqual(threads[0], threading.current_thread().name)
+            installed[serve.signal.SIGINT](serve.signal.SIGINT, None)
+            time.sleep(0.05)
+            self.assertEqual(len(threads), 1)
+            restore()
 
 
 if __name__ == "__main__":

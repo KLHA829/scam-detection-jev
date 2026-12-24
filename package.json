@@ -2,11 +2,13 @@
   "name": "scam-detection-jev",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Local WhatsApp Web scam-risk bot: PII mask (jevlike worker) + OpenAI-compatible LLM judgment; malicious-host auto-block only.",
   "main": "whatsapp-bot.js",
   "scripts": {
     "lint": "eslint whatsapp-bot.js whatsapp-bot.test.js lib scripts test stub-jevlike.js .cursor/skills/verify-scam-bot/bin/*.js",
     "start": "node whatsapp-bot.js",
+    "wipe-data": "node scripts/wipe-data.js",
     "mini-wa": "node scripts/mini-whatsapp.js",
     "wa-bridge:build": "node scripts/build-wa-bridge.js",
     "test": "node scripts/run-tests.js",
@@ -16,6 +18,7 @@
     "test:e2e:mini-wa": "node scripts/mini-wa-smoke.js",
     "test:e2e:boot": "node scripts/e2e-boot-qr.js",
     "test:e2e:boot:whatsmeow": "node scripts/e2e-boot-qr.js",
+    "eval:hk-scam": "node scripts/review-eval.js --fixture fixtures/hk-scam-eval.json --mode all --llm live",
     "stub": "node stub-jevlike.js",
     "jevlike": "python jevlike_serve.py",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.strict.json"
