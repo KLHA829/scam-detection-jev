@@ -210,7 +210,7 @@ function notifyOperationalResult(caregiverAlert, result) {
       try {
         void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', reason)).catch(() => {});
       } catch {}
-    } else {
+    } else if (reason !== 'daily_budget_exceeded') {
       try {
         void Promise.resolve(caregiverAlert.notify?.('llm_outage', reason)).catch(() => {});
       } catch {}
