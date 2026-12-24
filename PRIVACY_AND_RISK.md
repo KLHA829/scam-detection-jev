@@ -32,7 +32,7 @@ It is a plain-language summary, not legal advice. / 本頁畀喺屋企自己部�
 - `review-queue.json`, `operator-mode.json`, `llm-review-cooldown.json`, `bot-contact-names.json`, `user-restored-chats.json` — operator choices, pending cards, bot labels and chat state.
 - `.bak` / `.corrupt.*` backups and any saved QR image/text file.
 
-Retention helps: `RECENT_CONTEXT_TTL_MS` (default 14 days; `0` disables) prunes old recent-context turns on load/push, and `BLOCK_LOG_RETENTION_DAYS` (default 90 days; `0` keeps all) prunes old `blocks.jsonl` records.
+Retention helps: `RECENT_CONTEXT_TTL_MS` (default 14 days; `0` disables) prunes old recent-context turns on load/push and removes chats whose turns all expire, and `BLOCK_LOG_RETENTION_DAYS` (default 90 days; `0` keeps all) prunes old `blocks.jsonl` records while keeping the latest active block per chat so a false block can still be unblocked.
 
 **To wipe completely:** stop the bot and `wa-bridge` first. From the repo, preview then delete all recognized runtime/PII files:
 
@@ -52,7 +52,7 @@ The wipe tool only touches the listed runtime files (and their backups) in the t
 - `review-queue.json`、`operator-mode.json`、`llm-review-cooldown.json`、`bot-contact-names.json`、`user-restored-chats.json` — 操作選擇、待答卡片、機械人標籤同對話狀態。
 - `.bak` / `.corrupt.*` 備份，以及任何儲存咗嘅 QR 圖/文字檔。
 
-保留期限有幫助：`RECENT_CONTEXT_TTL_MS`（預設 14 日；`0` 關閉）會喺載入/寫入時清走過期 `recent-context.json` 訊息；`BLOCK_LOG_RETENTION_DAYS`（預設 90 日；`0` 全部保留）會清走過期 `blocks.jsonl` 紀錄。
+保留期限有幫助：`RECENT_CONTEXT_TTL_MS`（預設 14 日；`0` 關閉）會喺載入/寫入時清走過期 `recent-context.json` 訊息，訊息全部過期嘅對話亦會移除；`BLOCK_LOG_RETENTION_DAYS`（預設 90 日；`0` 全部保留）會清走過期 `blocks.jsonl` 紀錄，但會保留每個對話最新嘅生效封鎖，方便長者仍然可以解除錯誤封鎖。
 
 **想徹底清除：** 先停咗機械人同 `wa-bridge`。喺專案目錄先預覽，再刪除所有認得嘅執行/個人資料檔案：
 
