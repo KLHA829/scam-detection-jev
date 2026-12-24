@@ -107,6 +107,7 @@ const {
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
  * @property {() => boolean} [isEdited]
+ * @property {() => boolean} [isRevoked]
  * @property {() => Promise<unknown>} [waitTurn]
  * @property {() => void} [releaseTurn]
  */
@@ -242,6 +243,7 @@ async function handleWaMessage(msg, {
   editedFrom = null,
   isCurrent = () => true,
   isEdited = () => false,
+  isRevoked = () => false,
   heldFor,
   waitTurn = async () => {},
   releaseTurn = () => {},
@@ -443,6 +445,7 @@ async function handleWaMessage(msg, {
     const delivered = await deliverGuidedReview({
       isCurrent,
       isEdited,
+      isRevoked,
       heldFor,
       result: { ...result, listName },
       maskClient,
@@ -665,6 +668,7 @@ function attachHandlers(transport, deps) {
       inFlight.set(source, revision);
       activeRevisions.set(inbound.key, event.isCurrent);
     }
+    const isRevoked = () => revision.revoked;
     const isEdited = () => revision.revoked || revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
     const isCurrent = () => event.isCurrent() && !isEdited();
     const chatKey = JSON.stringify([accountId, key]);
@@ -676,7 +680,7 @@ function attachHandlers(transport, deps) {
     arrivals.set(chatKey, queued);
     let explanation;
     try {
-      revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, isRevoked, waitTurn: () => before, releaseTurn });
       const result = await revision.pending;
       explanation = result?.explanation;
       inbound.finish(result, isCurrent());
@@ -959,7 +963,7 @@ function attachHandlers(transport, deps) {
 
   function voidEditedReview(id, inProgress) {
     const invalidated = deps.reviewQueue
-      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'edited')
       : 0;
     let hadVoid = false;
     if (deps.reviewQueue) {
@@ -979,7 +983,7 @@ function attachHandlers(transport, deps) {
 
   function voidRevokedReview(id) {
     const invalidated = deps.reviewQueue
-      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'revoked')
       : 0;
     let hadVoid = false;
     if (deps.reviewQueue) {
