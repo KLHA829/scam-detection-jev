@@ -1,7 +1,7 @@
 {
   "version": 1,
   "split": "hk_scam_eval",
-  "_about": "Curated Hong Kong Cantonese scam and tricky-legit evaluation corpus. All names, phone numbers, account numbers, OTPs, order numbers, and domains are synthetic (made up for offline evaluation). Run with: npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05",
+  "_about": "Curated Hong Kong Cantonese scam and tricky-legit evaluation corpus. Personal identifiers, phone numbers, account numbers, and OTPs are synthetic (made up for offline evaluation); legitimate test cases intentionally reference real public HK official domains and public hotlines (18222). Run with: npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05",
   "cases": [
     {
       "id": "sf-customs-001",

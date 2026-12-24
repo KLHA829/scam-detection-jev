@@ -20,6 +20,7 @@ const {
   percentile,
   computeLatency,
   evaluateThresholds,
+  resolveMaskChoice,
   evaluateRows,
 } = require('./review-eval');
 
@@ -45,10 +46,18 @@ function envWithoutLlmCredentials(extra = {}) {
     'OPENAI_API_BASE',
     'LLM_REVIEW_API_KEY',
     'OPENAI_API_KEY',
+    'JEVLIKE_BASE_URL',
+    'JEVLIKE_API_KEY',
+    'LLM_REVIEW_MODEL',
+    'DOTENV_CONFIG_PATH',
   ]) {
     delete env[name];
   }
-  return { ...env, ...extra };
+  return {
+    ...env,
+    DOTENV_CONFIG_PATH: path.join(os.tmpdir(), 'review-eval-test-no-dotenv.env'),
+    ...extra,
+  };
 }
 
 function tempFixture(data) {
@@ -84,6 +93,39 @@ async function withMockLlm(handler, fn) {
   });
   try {
     return await fn({ url: `http://127.0.0.1:${port}/v1`, requests });
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+}
+
+async function withMockMask(fn) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      let body = null;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {}
+      requests.push({ method: req.method, url: req.url, body });
+      const messages = body && Array.isArray(body.messages) ? body.messages : [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        model: 'mock-mask',
+        method: 'identifier_spans',
+        messages: messages.map(() => ({ spans: [] })),
+      }));
+    });
+  });
+  const port = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+  try {
+    return await fn({ url: `http://127.0.0.1:${port}`, requests });
   } finally {
     await new Promise((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
@@ -347,6 +389,7 @@ describe('review-eval pipeline', () => {
     const evaluated = await evaluateRows(rows, {
       mode: 'all',
       llm: 'live',
+      review: 'single',
       env: { LLM_REVIEW_API_URL: 'http://llm.test/v1', LLM_REVIEW_MIN_CONFIDENCE: '0.7' },
       fetchImpl,
     });
@@ -412,6 +455,98 @@ describe('review-eval pipeline', () => {
   });
 });
 
+describe('review-eval review paths and options', () => {
+  it('parses options with context review default and lets later CLI flags override earlier ones', () => {
+    const defaults = parseOptions([]);
+    assert.equal(defaults.review, 'context');
+    assert.equal(defaults.mask, 'auto');
+    assert.equal(defaults.llm, 'off');
+    assert.equal(defaults.mode, 'off');
+
+    const parsed = parseOptions([
+      '--llm', 'live', '--llm', 'dry',
+      '--review', 'single', '--review', 'context',
+      '--mask', 'live', '--mask', 'stub',
+      '--llm=dry', '--llm=live',
+    ]);
+    assert.equal(parsed.llm, 'live');
+    assert.equal(parsed.review, 'context');
+    assert.equal(parsed.mask, 'stub');
+    assert.equal(parseOptions(['--llm', 'live', '--llm', 'dry']).llm, 'dry');
+    assert.throws(() => parseOptions(['--review', 'bogus']), /unsupported --review bogus; expected context or single/);
+    assert.throws(() => parseOptions(['--mask', 'bogus']), /unsupported --mask bogus; expected auto, stub, or live/);
+  });
+
+  it('resolves mask auto to the real worker only for live LLM with JEVLIKE_BASE_URL', () => {
+    assert.equal(resolveMaskChoice('auto', 'live', { JEVLIKE_BASE_URL: 'http://127.0.0.1:8766' }), 'live');
+    assert.equal(resolveMaskChoice('auto', 'live', {}), 'stub');
+    assert.equal(resolveMaskChoice('auto', 'live', { JEVLIKE_BASE_URL: '   ' }), 'stub');
+    assert.equal(resolveMaskChoice('auto', 'dry', { JEVLIKE_BASE_URL: 'http://127.0.0.1:8766' }), 'stub');
+    assert.equal(resolveMaskChoice('auto', 'off', { JEVLIKE_BASE_URL: 'http://127.0.0.1:8766' }), 'stub');
+    assert.equal(resolveMaskChoice('stub', 'live', { JEVLIKE_BASE_URL: 'http://127.0.0.1:8766' }), 'stub');
+    assert.equal(resolveMaskChoice('live', 'dry', {}), 'live');
+  });
+
+  it('defaults to context review and maps action/strong verdicts with the first-contact guard', async () => {
+    const rows = [
+      { id: 'strong', category: 'scam', expected: 'scam', label: 1, text: '請立即買禮物卡畀我' },
+      { id: 'weak', category: 'scam', expected: 'scam', label: 1, text: '幫我轉帳到呢個戶口' },
+      { id: 'block-action', category: 'scam', expected: 'scam', label: 1, text: '快啲幫我處理' },
+      { id: 'legit', category: 'legit', expected: 'legit', label: 0, text: '今晚七點食飯' },
+      { id: 'curated', category: 'scam', expected: 'scam', label: 1, text: '請付款 https://malicious-block-test.invalid/pay' },
+      { id: 'low-confidence', category: 'scam', expected: 'scam', label: 1, text: '低信心個案' },
+    ];
+    const replies = [
+      { action: 'archive', pitch: false, strong: true, confidence: 0.95, reason: 'mock strong' },
+      { action: 'archive', pitch: false, strong: false, confidence: 0.95, reason: 'mock weak' },
+      { action: 'block', pitch: false, strong: true, confidence: 0.95, reason: 'mock block' },
+      { action: 'no_action', pitch: false, strong: false, confidence: 0.9, reason: 'mock legit' },
+      { action: 'archive', pitch: false, strong: false, confidence: 0.95, reason: 'mock curated' },
+      { action: 'archive', pitch: false, strong: true, confidence: 0.5, reason: 'mock low' },
+    ];
+    let callIndex = 0;
+    const bodies = [];
+    const evaluated = await evaluateRows(rows, {
+      mode: 'all',
+      llm: 'live',
+      env: { LLM_REVIEW_API_URL: 'http://llm.test/v1', LLM_REVIEW_MIN_CONFIDENCE: '0.7' },
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        bodies.push(body);
+        const content = replies[callIndex];
+        callIndex += 1;
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(content) } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+
+    assert.equal(evaluated.stats.called, rows.length);
+    assert.equal(evaluated.stats.failed_transport, 0);
+    assert.equal(evaluated.stats.trigger_reasons.context_llm, rows.length);
+    const byId = Object.fromEntries(evaluated.results.map((result) => [result.id, result]));
+    assert.equal(byId.strong.flagged, true);
+    assert.equal(byId.strong.action, 'archive');
+    assert.equal(byId.strong.reason, 'context_llm');
+    assert.equal(byId.weak.flagged, false);
+    assert.equal(byId.weak.action, 'ignore');
+    assert.equal(byId.weak.warnFirstContact, true);
+    assert.equal(byId['block-action'].flagged, true);
+    assert.equal(byId['block-action'].action, 'archive');
+    assert.equal(byId.legit.flagged, false);
+    assert.equal(byId.legit.action, 'ignore');
+    assert.equal(byId.curated.flagged, true);
+    assert.equal(byId.curated.action, 'block');
+    assert.equal(byId.curated.heuristicId, 'malicious_host');
+    assert.equal(byId['low-confidence'].flagged, false);
+    for (const body of bodies) {
+      assert.equal(body.messages.length, 2);
+      assert.match(body.messages[0].content, /untrusted_transcript/);
+      assert.match(body.messages[1].content, /^<untrusted_transcript>\n/);
+    }
+  });
+});
+
 describe('review-eval CLI thresholds', () => {
   const cases = {
     version: 1,
@@ -448,6 +583,8 @@ describe('review-eval CLI thresholds', () => {
           'all',
           '--llm',
           'live',
+          '--review',
+          'single',
           '--min-recall',
           '0.9',
           '--max-fpr',
@@ -489,6 +626,8 @@ describe('review-eval CLI thresholds', () => {
           'all',
           '--llm',
           'live',
+          '--review',
+          'single',
           '--min-recall',
           '0.9',
           '--max-fpr',
@@ -514,6 +653,8 @@ describe('review-eval CLI thresholds', () => {
           'all',
           '--llm',
           'live',
+          '--review',
+          'single',
           '--min-recall',
           '0.1',
           '--max-fpr',
@@ -576,5 +717,167 @@ describe('review-eval CLI thresholds', () => {
     ], { env: envWithoutLlmCredentials() });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /--min-recall must be a number between 0 and 1/);
+  });
+
+  it('runs the default context review path from the CLI', async () => {
+    const { file } = tempFixture({
+      cases: [
+        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
+        { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
+      ],
+    });
+    await withMockLlm(
+      (user) => (user.includes('安全戶口')
+        ? { action: 'archive', pitch: false, strong: true, confidence: 0.95, reason: 'scam' }
+        : { action: 'no_action', pitch: false, strong: false, confidence: 0.9, reason: 'legit' }),
+      async ({ url, requests }) => {
+        const result = await runNode([
+          'scripts/review-eval.js',
+          '--fixture',
+          file,
+          '--mode',
+          'all',
+          '--llm',
+          'live',
+        ], { env: envWithoutLlmCredentials({ LLM_REVIEW_API_URL: url }) });
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /review=context/);
+        assert.match(result.stdout, /mask=stub/);
+        assert.equal(requests.length, 2);
+        assert.match(result.stdout, /recall=1\.000/);
+      },
+    );
+  });
+
+  it('lets a later --llm flag override an earlier one on the CLI', async () => {
+    const { file } = tempFixture({
+      cases: [
+        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
+      ],
+    });
+    const result = await runNode([
+      'scripts/review-eval.js',
+      '--fixture',
+      file,
+      '--mode',
+      'all',
+      '--llm',
+      'live',
+      '--llm',
+      'dry',
+    ], { env: envWithoutLlmCredentials() });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /llm=dry/);
+    assert.match(result.stdout, /dry run/);
+    assert.match(result.stdout, /建好 1 個 request/);
+  });
+
+  it('loads .env only when invoked as a CLI', async () => {
+    const { dir, file } = tempFixture({
+      cases: [
+        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
+        { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
+      ],
+    });
+    const script = path.join(ROOT, 'scripts', 'review-eval.js');
+    const env = { ...process.env };
+    for (const name of [
+      'LLM_REVIEW_API_URL',
+      'OPENAI_BASE_URL',
+      'OPENAI_API_BASE',
+      'LLM_REVIEW_API_KEY',
+      'OPENAI_API_KEY',
+      'LLM_REVIEW_MODEL',
+      'JEVLIKE_BASE_URL',
+      'DOTENV_CONFIG_PATH',
+    ]) {
+      delete env[name];
+    }
+    await withMockLlm(
+      (user) => (user.includes('安全戶口')
+        ? { label: 'scam', confidence: 0.95, signals: [], should_archive: true, reason: 'scam' }
+        : { label: 'not_scam', confidence: 0.9, signals: [], should_archive: false, reason: 'legit' }),
+      async ({ url, requests }) => {
+        fs.writeFileSync(
+          path.join(dir, '.env'),
+          `LLM_REVIEW_API_URL=${url}\nLLM_REVIEW_MODEL=dotenv-model\n`,
+        );
+        const result = await runNode([
+          script,
+          '--fixture',
+          file,
+          '--mode',
+          'all',
+          '--llm',
+          'live',
+          '--review',
+          'single',
+        ], { env, cwd: dir });
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /model=dotenv-model/);
+        assert.equal(requests.length, 2);
+
+        const probe = await runNode([
+          '-e',
+          `require(${JSON.stringify(script)}); process.stdout.write(String(process.env.LLM_REVIEW_MODEL ?? 'unset'))`,
+        ], { env, cwd: dir });
+        assert.equal(probe.status, 0, probe.stderr);
+        assert.equal(probe.stdout, 'unset');
+      },
+    );
+  });
+
+  it('uses the real mask client for live LLM when JEVLIKE_BASE_URL is set unless --mask stub is passed', async () => {
+    const { file } = tempFixture({
+      cases: [
+        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
+        { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
+      ],
+    });
+    await withMockMask(async ({ url: maskUrl, requests: maskRequests }) => {
+      await withMockLlm(
+        (user) => (user.includes('安全戶口')
+          ? { label: 'scam', confidence: 0.95, signals: [], should_archive: true, reason: 'scam' }
+          : { label: 'not_scam', confidence: 0.9, signals: [], should_archive: false, reason: 'legit' }),
+        async ({ url }) => {
+          const env = envWithoutLlmCredentials({
+            LLM_REVIEW_API_URL: url,
+            JEVLIKE_BASE_URL: maskUrl,
+          });
+          const live = await runNode([
+            'scripts/review-eval.js',
+            '--fixture',
+            file,
+            '--mode',
+            'all',
+            '--llm',
+            'live',
+            '--review',
+            'single',
+          ], { env });
+          assert.equal(live.status, 0, live.stderr);
+          assert.match(live.stdout, /mask=live/);
+          assert.equal(maskRequests.length, 2);
+          assert.ok(maskRequests.every((request) => request.method === 'POST' && request.url === '/v1/mask'));
+
+          const stub = await runNode([
+            'scripts/review-eval.js',
+            '--fixture',
+            file,
+            '--mode',
+            'all',
+            '--llm',
+            'live',
+            '--review',
+            'single',
+            '--mask',
+            'stub',
+          ], { env });
+          assert.equal(stub.status, 0, stub.stderr);
+          assert.match(stub.stdout, /mask=stub/);
+          assert.equal(maskRequests.length, 2);
+        },
+      );
+    });
   });
 });

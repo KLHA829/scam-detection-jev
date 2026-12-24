@@ -112,7 +112,7 @@ Before prompt or model releases, configure `LLM_REVIEW_API_URL` and `LLM_REVIEW_
 npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
 ```
 
-`scripts/review-eval.js` reports **Recall**, **Precision**, **FPR**, **F1**, a per-category breakdown, and p50/p95 LLM latency. With `--llm live`, it exits non-zero when `--min-recall` or `--max-fpr` is missed; `--llm dry` and `--llm off` never enforce thresholds, so the offline CI payload check stays green. All fixture phone numbers, accounts, OTPs, names, and links are synthetic.
+`scripts/review-eval.js` reports **Recall**, **Precision**, **FPR**, **F1**, a per-category breakdown, and p50/p95 LLM latency. With `--llm live`, it exits non-zero when `--min-recall` or `--max-fpr` is missed; `--llm dry` and `--llm off` never enforce thresholds, so the offline CI payload check stays green. All personal identifiers, phone numbers, account numbers, and OTPs are synthetic; legitimate test cases intentionally reference real public HK official domains and public hotlines (`18222`).
 
 </details>
 

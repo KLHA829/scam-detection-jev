@@ -9,6 +9,7 @@
  *   node scripts/review-eval.js --from-run ../jevlike-lab/runs/r1_head_only.json --split real_test \
  *        [--mode off|all] [--llm off|dry|live] [--sample 3]
  *   node scripts/review-eval.js --fixture fixtures/hk-scam-eval.json --mode all --llm live \
+ *        [--review context|single] [--mask auto|stub|live] \
  *        [--min-recall 0.9] [--max-fpr 0.05] [--out report.json]
  *
  *   --fixture / --from-run  JSON file with either a `cases` array (new corpus format,
@@ -16,12 +17,22 @@
  *                           whose rows have label/context
  *   --split                 split name for legacy files (default ci_smoke)
  *   --mode  off (default: no LLM), all (review every DM except direct blocklist archives)
+ *   --review context (default) = mask -> context transcript review (reviewOpeningMessages /
+ *                   applyContextLlmDecision) with the first-contact strong guard
+ *            single   = mask -> single-message fallback review (reviewRedactedMessage /
+ *                   mergeLlmDecision)
+ *   --mask  auto (default) = use the real POST /v1/mask worker when --llm live and
+ *                   JEVLIKE_BASE_URL is set; otherwise use the offline stub
+ *           stub    = always use the offline stub
+ *           live    = always use createMaskClient (POST /v1/mask)
  *   --llm   off   = no call, merge is skipped        (numbers are meaningful)
  *           dry   = mask with the offline stub, capture the payload, DO NOT send, treat LLM as
  *                   unknown so every number stays honest ("what would have been asked");
  *                   needs no credentials, and exits 1 if any call fails to build a request
- *           live  = with --mode all, POST to LLM_REVIEW_API_URL using the offline stub mask;
+ *           live  = with --mode all, POST to LLM_REVIEW_API_URL (uses the real mask worker when
+ *                   JEVLIKE_BASE_URL is set unless --mask stub is passed);
  *                   use only data safe to share (needs LLM_REVIEW_API_KEY or OPENAI_API_KEY)
+ *   Later CLI flags override earlier ones (e.g. `--llm live --llm dry` runs dry).
  *   --min-recall / --max-fpr  when running --llm live, exit 1 if the measured metric misses
  *                             the threshold. Ignored for --llm dry/off so CI stays green.
  */
@@ -37,7 +48,13 @@ const {
   shortLinkHitInText,
 } = require('../lib/link-rules');
 const { applyBlockPolicy } = require('../lib/block-policy');
-const { maskMessagesForLlm } = require('../lib/context-llm');
+const {
+  applyContextLlmDecision,
+  buildChatTranscript,
+  maskMessagesForLlm,
+  reviewOpeningMessages,
+} = require('../lib/context-llm');
+const { createMaskClient } = require('../lib/jevlike-client');
 const { createStubJevlikeClient } = require('../stub-jevlike');
 const {
   createLlmReviewConfig,
@@ -59,15 +76,18 @@ const EXPECTED_LABELS = new Map([
 ]);
 
 function optionValue(argv, name, fallback) {
+  let value = fallback;
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === `--${name}`) {
       const next = argv[i + 1];
-      return next !== undefined && !next.startsWith('--') ? next : fallback;
+      value = next !== undefined && !next.startsWith('--') ? next : fallback;
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    } else if (token.startsWith(`--${name}=`)) {
+      value = token.slice(name.length + 3);
     }
-    if (token.startsWith(`--${name}=`)) return token.slice(name.length + 3);
   }
-  return fallback;
+  return value;
 }
 
 function thresholdNumber(name, raw) {
@@ -84,11 +104,16 @@ function parseOptions(argv) {
     optionValue(argv, 'fixture', null) ||
     optionValue(argv, 'from-run', null) ||
     DEFAULT_FIXTURE;
+  const review = optionValue(argv, 'review', 'context');
+  const mask = optionValue(argv, 'mask', 'auto');
+  validateReviewAndMask(review, mask);
   return {
     fixture,
     split: optionValue(argv, 'split', 'ci_smoke'),
     mode: optionValue(argv, 'mode', 'off'),
     llm: optionValue(argv, 'llm', 'off'),
+    review,
+    mask,
     sample: Number(optionValue(argv, 'sample', '3')),
     outPath: optionValue(argv, 'out', null),
     thresholds: {
@@ -339,7 +364,13 @@ function dryTransport(sink) {
       status: 200,
       text: async () =>
         JSON.stringify({
-          choices: [{ message: { content: '{"label":"unknown","reason":"dry-run"}' } }],
+          choices: [{
+            message: {
+              content:
+                '{"label":"unknown","action":"no_action","pitch":false,"strong":false,' +
+                '"confidence":0.5,"reason":"dry-run"}',
+            },
+          }],
         }),
     };
   };
@@ -354,15 +385,67 @@ function validateModeAndLlm(mode, llm) {
   }
 }
 
+function validateReviewAndMask(review, mask) {
+  if (review !== 'context' && review !== 'single') {
+    throw new Error(`unsupported --review ${review}; expected context or single`);
+  }
+  if (mask !== 'auto' && mask !== 'stub' && mask !== 'live') {
+    throw new Error(`unsupported --mask ${mask}; expected auto, stub, or live`);
+  }
+}
+
+function resolveMaskChoice(mask, llm, env = {}) {
+  validateReviewAndMask('context', mask);
+  if (mask === 'stub') return 'stub';
+  if (mask === 'live') return 'live';
+  const configured = typeof env.JEVLIKE_BASE_URL === 'string' && env.JEVLIKE_BASE_URL.trim() !== '';
+  return llm === 'live' && configured ? 'live' : 'stub';
+}
+
+function createMaskTracker(client) {
+  let spans = 0;
+  return {
+    client: {
+      async health() {
+        return typeof client.health === 'function' ? client.health() : { ok: true };
+      },
+      async maskMessages(messages) {
+        const result = await client.maskMessages(messages);
+        spans = Array.isArray(result && result.messages)
+          ? result.messages.reduce(
+            (sum, message) => sum + (Array.isArray(message && message.spans) ? message.spans.length : 0),
+            0,
+          )
+          : 0;
+        return result;
+      },
+    },
+    reset() {
+      spans = 0;
+    },
+    spanCount() {
+      return spans;
+    },
+  };
+}
+
 async function evaluateRows(rows, options = {}) {
   const mode = options.mode || 'off';
   const llm = options.llm || 'off';
+  const review = options.review || 'context';
+  const mask = options.mask || 'stub';
   validateModeAndLlm(mode, llm);
+  validateReviewAndMask(review, mask);
   const env = options.env || process.env;
   const sample = Number.isFinite(options.sample) ? options.sample : 3;
   const cfg = createLlmReviewConfig(env);
   const requests = [];
   const transport = llm === 'dry' ? dryTransport(requests) : options.fetchImpl;
+  const maskClient = options.maskClient || (mask === 'live'
+    ? createMaskClient(env, options.maskFetchImpl ? { fetchImpl: options.maskFetchImpl } : {})
+    : createStubJevlikeClient());
+  const maskTracker = createMaskTracker(maskClient);
+  const firstContact = options.firstContact !== false;
 
   const stats = {
     rows: 0, scam: 0, innocent: 0,
@@ -383,7 +466,7 @@ async function evaluateRows(rows, options = {}) {
 
   for (const r of rows) {
     const label = r.label === 1 ? 1 : 0;
-    const text = r.context || '';
+    const text = r.context || r.text || '';
     const category = typeof r.category === 'string' && r.category.trim()
       ? r.category.trim()
       : 'uncategorized';
@@ -400,25 +483,17 @@ async function evaluateRows(rows, options = {}) {
     });
     if (trig.trigger) {
       stats.triggered += 1;
-      for (const reason of trig.reasons) {
+      const reasons = review === 'context' ? ['context_llm'] : trig.reasons;
+      for (const reason of reasons) {
         stats.trigger_reasons[reason] = (stats.trigger_reasons[reason] || 0) + 1;
       }
     }
 
-    /** @type {import('../lib/types').LlmReviewResult | null} */
+    /** @type {import('../lib/types').LlmReviewResult | import('../lib/types').ContextLlmResult | null} */
     let llmReview = null;
     /** @type {number | null} */
     let latencyMs = null;
     if (trig.trigger && llm !== 'off') {
-      const maskResult = await createStubJevlikeClient().maskMessages([text]);
-      const redacted = maskMessagesForLlm([text], maskResult)[0];
-      const spanCount = (maskResult.messages[0] && maskResult.messages[0].spans.length) || 0;
-      if (redacted !== text) {
-        stats.redacted_rows += 1;
-        if (samples.redacted.length < sample * 2) {
-          samples.redacted.push({ before: text, after: redacted, kept_local: spanCount });
-        }
-      }
       stats.called += 1;
       let feedHit = false;
       let shortLinkHit = false;
@@ -434,8 +509,7 @@ async function evaluateRows(rows, options = {}) {
           shortLinkHit = false;
         }
       }
-      const startedAt = performance.now();
-      llmReview = await reviewRedactedMessage(redacted, {
+      const llmOptions = {
         ...cfg,
         env,
         enabled: true,
@@ -446,12 +520,71 @@ async function evaluateRows(rows, options = {}) {
         ...(llm === 'dry' && !resolveChatCompletionsUrl(cfg.apiUrl)
           ? { apiUrl: DRY_RUN_API_URL }
           : {}),
-      });
+      };
+      const startedAt = performance.now();
+      if (review === 'context') {
+        maskTracker.reset();
+        const turns = [{ fromMe: false, body: text }];
+        const reviewed = await reviewOpeningMessages({
+          turns,
+          maskClient: maskTracker.client,
+          llmOptions,
+          heuristic,
+          feedHit,
+          env,
+        });
+        llmReview = reviewed.llmReview;
+        const baseline = buildChatTranscript(turns, [text]);
+        if (reviewed.redacted !== null && reviewed.redacted !== baseline) {
+          stats.redacted_rows += 1;
+          if (samples.redacted.length < sample * 2) {
+            const after = reviewed.redacted.startsWith('[1] other: ')
+              ? reviewed.redacted.slice('[1] other: '.length)
+              : reviewed.redacted;
+            samples.redacted.push({ before: text, after, kept_local: maskTracker.spanCount() });
+          }
+        }
+      } else {
+        maskTracker.reset();
+        let redacted = null;
+        try {
+          const maskResult = await maskTracker.client.maskMessages([text]);
+          redacted = maskMessagesForLlm([text], maskResult)[0];
+        } catch (err) {
+          llmReview = {
+            ok: false,
+            label: 'unknown',
+            confidence: 0,
+            signals: [],
+            should_archive: false,
+            reason: 'mask_failed',
+            error: err && err.message ? err.message : String(err),
+          };
+        }
+        if (redacted !== null) {
+          if (redacted !== text) {
+            stats.redacted_rows += 1;
+            if (samples.redacted.length < sample * 2) {
+              samples.redacted.push({ before: text, after: redacted, kept_local: maskTracker.spanCount() });
+            }
+          }
+          llmReview = await reviewRedactedMessage(redacted, llmOptions);
+        }
+      }
       latencyMs = performance.now() - startedAt;
-      if (!llmReview.ok) stats.failed_transport += 1;
+      if (llmReview && !llmReview.ok) stats.failed_transport += 1;
     }
 
-    const merged = llmReview ? mergeLlmDecision(decision, llmReview, { env }) : decision;
+    const merged = review === 'context'
+      ? applyContextLlmDecision(decision, llmReview, {
+        savedContact: false,
+        firstContact,
+        heuristic,
+        env,
+      })
+      : llmReview
+        ? mergeLlmDecision(decision, llmReview, { env })
+        : decision;
     const finalDecision = applyBlockPolicy(merged, {
       savedContact: false,
       heuristic,
@@ -486,6 +619,7 @@ async function evaluateRows(rows, options = {}) {
       action: finalDecision.action,
       heuristicId: heuristic && heuristic.hit ? heuristic.id : null,
       reason: finalDecision.archiveReason || finalDecision.blockReason || null,
+      warnFirstContact: Boolean(finalDecision.warnFirstContact),
       latencyMs,
     });
   }
@@ -501,7 +635,8 @@ function printReport(out, samples, requests) {
   const { stats, metrics, categories, latency, thresholds } = out;
   const line = (k, v) => console.log(`${k.padEnd(34)} ${v}`);
   console.log(
-    `\n=== ${out.head} | ${out.split} | stage2=${out.mode} | llm=${out.llm} | model=${out.model} ===`,
+    `\n=== ${out.head} | ${out.split} | stage2=${out.mode} | llm=${out.llm} | ` +
+    `review=${out.review} | mask=${out.mask} | model=${out.model} ===`,
   );
   line('rows / scam / innocent', `${stats.rows} / ${stats.scam} / ${stats.innocent}`);
   line('stage2 triggered', `${stats.triggered} (${((100 * stats.triggered) / stats.rows).toFixed(1)}%)`);
@@ -582,11 +717,15 @@ async function runCli(argv = process.argv.slice(2), deps = {}) {
   validateModeAndLlm(options.mode, options.llm);
   const { rows, split } = loadFixture(options.fixture, options.split);
   const env = deps.env || process.env;
+  const mask = resolveMaskChoice(options.mask, options.llm, env);
   const evaluated = await evaluateRows(rows, {
     mode: options.mode,
     llm: options.llm,
+    review: options.review,
+    mask,
     env,
     fetchImpl: deps.fetchImpl,
+    maskClient: deps.maskClient,
     sample: options.sample,
   });
   const { cfg, stats, requests, samples, results } = evaluated;
@@ -606,6 +745,8 @@ async function runCli(argv = process.argv.slice(2), deps = {}) {
     split,
     mode: options.mode,
     llm: options.llm,
+    review: options.review,
+    mask,
     model: cfg.model,
     api_url_set: Boolean(cfg.apiUrl),
     stats,
@@ -642,6 +783,9 @@ async function main() {
 }
 
 if (require.main === module) {
+  const dotenvOptions = { quiet: true };
+  if (process.env.DOTENV_CONFIG_PATH) dotenvOptions.path = process.env.DOTENV_CONFIG_PATH;
+  require('dotenv').config(dotenvOptions);
   main().catch((err) => {
     console.error(err);
     process.exit(1);
@@ -666,6 +810,9 @@ module.exports = {
   evaluateThresholds,
   dryTransport,
   validateModeAndLlm,
+  validateReviewAndMask,
+  resolveMaskChoice,
+  createMaskTracker,
   evaluateRows,
   runCli,
   main,
