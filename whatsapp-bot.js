@@ -1167,7 +1167,7 @@ async function main(options = {}) {
     filePath: defaultRecentContextPath(env),
   });
   const operator = createOperatorState({ env });
-  const reviewQueue = createReviewQueue();
+  const reviewQueue = createReviewQueue({ env });
   const llmCooldownStore = createLlmReviewCooldownStore({
     filePath: defaultLlmReviewCooldownPath(env),
     env,
