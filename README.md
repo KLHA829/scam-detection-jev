@@ -185,6 +185,8 @@ docker run --rm -it \
 
 Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
 
+The worker accepts `Host: host.docker.internal` (with optional port) in addition to loopback hosts, so the Docker bot can reach a host-side worker out of the box. On Linux, `host.docker.internal` resolves to the host gateway only if you add `--add-host=host.docker.internal:host-gateway`; start the host worker with `JEVLIKE_HOST=0.0.0.0` and a shared `JEVLIKE_API_KEY` (required for non-loopback binds) and pass the same key to the bot with `-e JEVLIKE_API_KEY=...`.
+
 </details>
 
 <details>
@@ -243,10 +245,11 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_BASE_URL` | `http://127.0.0.1:8766` | Bot's local worker URL. |
-| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth. |
+| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth, but is rejected when `JEVLIKE_HOST` is non-loopback. |
 | `JEVLIKE_TIMEOUT_MS` | `30000` | Bot's worker request timeout in ms. |
-| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Avoid an open bind without auth. |
+| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Non-loopback binds require `JEVLIKE_API_KEY`; loopback binds accept `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` in the `Host` header. |
 | `JEVLIKE_MAX_BODY` | `65536` | Maximum worker HTTP body bytes; larger requests return 413. |
+| `JEVLIKE_MAX_CONCURRENT_REQUESTS` | `8` | Maximum concurrent worker `POST /v1/mask` requests; excess requests return 503 with `Retry-After: 2`. |
 | `JEVLIKE_DEVICE` | `cpu` | Worker device. Only exactly `cuda` checks CUDA availability and falls back to CPU when unavailable; `cuda:0` and other device strings bypass that check. |
 | `JEVLIKE_ENCODER`, `JEVLIKE_HF_MODEL` | Checkpoint `hf_model`, then `hfl/chinese-roberta-wwm-ext` | Encoder overrides, in that precedence order. |
 | `JEVLIKE_MASK_CKPT` | `models/jevlike_hf_pii_mask.pt` | Required PII mask head; a missing or invalid checkpoint stops `jevlike_serve.py` startup before listening. |
@@ -289,6 +292,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
 | `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
+| `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
 | `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. With the default `LLM_REVIEW_ENABLED=true`, startup refuses to run without a valid HTTP(S) URL; set `LLM_REVIEW_ENABLED=false` to start without one (review then fails closed). |
