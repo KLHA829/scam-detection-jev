@@ -232,6 +232,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `JEVLIKE_TIMEOUT_MS` | `30000` | Bot's worker request timeout in ms. |
 | `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Avoid an open bind without auth. |
 | `JEVLIKE_MAX_BODY` | `65536` | Maximum worker HTTP body bytes; larger requests return 413. |
+| `JEVLIKE_MAX_CONCURRENT_REQUESTS` | `8` | Maximum concurrent worker `POST /v1/mask` requests; excess requests return 503 with `Retry-After: 2`. |
 | `JEVLIKE_DEVICE` | `cpu` | Worker device. Only exactly `cuda` checks CUDA availability and falls back to CPU when unavailable; `cuda:0` and other device strings bypass that check. |
 | `JEVLIKE_ENCODER`, `JEVLIKE_HF_MODEL` | Checkpoint `hf_model`, then `hfl/chinese-roberta-wwm-ext` | Encoder overrides, in that precedence order. |
 | `JEVLIKE_MASK_CKPT` | `models/jevlike_hf_pii_mask.pt` | Required PII mask head; a missing or invalid checkpoint stops `jevlike_serve.py` startup before listening. |
@@ -269,6 +270,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
+| `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
 | `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. With the default `LLM_REVIEW_ENABLED=true`, startup refuses to run without a valid HTTP(S) URL; set `LLM_REVIEW_ENABLED=false` to start without one (review then fails closed). |

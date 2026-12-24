@@ -25,6 +25,7 @@ import json
 import math
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import threading
@@ -32,6 +33,7 @@ import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     _NAME_TOKEN,
@@ -53,6 +55,7 @@ DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 DEFAULT_MAX_BODY = 65536
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
 
 
 def env_str(name: str, default: str) -> str:
@@ -111,6 +114,37 @@ def resolve_max_body() -> int:
     return value
 
 
+def resolve_max_concurrent_requests() -> int:
+    raw = env_str(
+        "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+        str(DEFAULT_MAX_CONCURRENT_REQUESTS),
+    )
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS 必須係正整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS must be a positive integer (got {raw!r})."
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS 必須係正整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS must be a positive integer (got {raw!r})."
+        )
+    return value
+
+
+def _initial_max_concurrent_requests() -> int:
+    try:
+        value = env_int(
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        )
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return value if value > 0 else DEFAULT_MAX_CONCURRENT_REQUESTS
+
+
 def unloaded_env_file_keys(env_file: Path = ROOT / ".env") -> list[str]:
     """JEVLIKE_* keys set in .env but absent from the environment (this worker never reads .env)."""
     if not env_file.is_file():
@@ -135,6 +169,8 @@ HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
 PORT = _initial_env_int("JEVLIKE_PORT", DEFAULT_PORT)
 API_KEY = env_str("JEVLIKE_API_KEY", "")
 MAX_BODY = _initial_env_int("JEVLIKE_MAX_BODY", DEFAULT_MAX_BODY)
+MAX_CONCURRENT_REQUESTS = _initial_max_concurrent_requests()
+_MASK_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
 
 _ENCODER = None
 _TOKENIZER = None
@@ -1797,6 +1833,82 @@ def authorized(handler: BaseHTTPRequestHandler) -> bool:
     )
 
 
+def _host_header_hostname(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        return raw[1:end]
+    host, sep, port = raw.rpartition(":")
+    if sep and port.isdigit():
+        return host
+    return raw
+
+
+def _host_header_port(value: str) -> int | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        rest = raw[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return int(rest[1:])
+        return None
+    _, sep, port = raw.rpartition(":")
+    if sep and port.isdigit():
+        return int(port)
+    return None
+
+
+def _host_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    if not is_loopback_host(HOST):
+        return True
+    value = handler.headers.get("Host") or ""
+    return is_loopback_host(_host_header_hostname(value))
+
+
+def _origin_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    origin = handler.headers.get("Origin")
+    if origin is None or not str(origin).strip():
+        return True
+    raw = str(origin).strip()
+    if raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if not is_loopback_host(parsed.hostname):
+        return False
+    host_header = str(handler.headers.get("Host") or "").strip().lower()
+    if parsed.netloc.lower() == host_header:
+        return True
+    host_name = _host_header_hostname(host_header).lower()
+    host_port = _host_header_port(host_header)
+    if origin_port is None:
+        origin_port = 443 if scheme == "https" else 80
+    return parsed.hostname.lower() == host_name and (
+        host_port is None or origin_port == host_port
+    )
+
+
+def _is_json_content_type(handler: BaseHTTPRequestHandler) -> bool:
+    content_type = handler.headers.get("Content-Type") or ""
+    if not isinstance(content_type, str):
+        return False
+    return content_type.split(";", 1)[0].strip().lower() == "application/json"
+
+
 ThreadingHTTPServer.daemon_threads = True
 
 
@@ -1807,16 +1919,55 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("[INFO] " + (fmt % args) + "\n")
 
-    def _send(self, status: int, payload: dict | list, *, close: bool = False) -> None:
+    def _send(
+        self,
+        status: int,
+        payload: dict | list,
+        *,
+        close: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         if close:
             self.close_connection = True
             self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _reject_forbidden_request(self) -> bool:
+        if not _host_header_allowed(self):
+            self._send(403, {"error": "forbidden host"}, close=True)
+            return True
+        if not _origin_header_allowed(self):
+            self._send(403, {"error": "forbidden origin"}, close=True)
+            return True
+        return False
+
+    def _health_payload(self) -> dict:
+        ready = _ENCODER is not None and _MASK_HEAD is not None
+        payload = {
+            "ok": ready,
+            "model": "jevlike",
+            "pii_mask": _MASK_HEAD is not None,
+            "pii_mask_threshold": _MASK_THRESHOLD if _MASK_HEAD is not None else None,
+            "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
+        }
+        if API_KEY.strip() and authorized(self):
+            payload.update(
+                {
+                    "encoder": _ENCODER_ID,
+                    "device": None if _DEVICE is None else str(_DEVICE),
+                    "context_tokens": None if _MASK_CFG is None else _MASK_CFG.get("context_tokens"),
+                    "pii_mask_checkpoint": None if _MASK_PATH is None else str(_MASK_PATH),
+                    "backend": _BACKEND,
+                }
+            )
+        return payload
 
     def _content_length_values(self) -> list[str]:
         return [str(value) for value in (self.headers.get_all("content-length") or [])]
@@ -1845,6 +1996,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_GET(self) -> None:
+        if self._reject_forbidden_request():
+            return
         path = self.path.split("?", 1)[0]
         if path not in ("/health", "/healthz"):
             self._send(404, {"error": "not found"}, close=True)
@@ -1852,25 +2005,15 @@ class Handler(BaseHTTPRequestHandler):
         if self._content_length_values() and self._parse_content_length() is None:
             self._send(400, {"error": "bad_content_length"}, close=True)
             return
-        ready = _ENCODER is not None and _MASK_HEAD is not None
         self._send(
             200,
-            {
-                "ok": ready,
-                "model": "jevlike",
-                "encoder": _ENCODER_ID,
-                "device": None if _DEVICE is None else str(_DEVICE),
-                "context_tokens": None if _MASK_CFG is None else _MASK_CFG.get("context_tokens"),
-                "pii_mask": _MASK_HEAD is not None,
-                "pii_mask_checkpoint": None if _MASK_PATH is None else str(_MASK_PATH),
-                "pii_mask_threshold": _MASK_THRESHOLD if _MASK_HEAD is not None else None,
-                "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
-                "backend": _BACKEND,
-            },
+            self._health_payload(),
             close=self._has_unconsumed_body_headers(),
         )
 
     def do_POST(self) -> None:
+        if self._reject_forbidden_request():
+            return
         if not authorized(self):
             self._send(401, {"error": "unauthorized"}, close=True)
             return
@@ -1892,30 +2035,48 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             self._send(413, {"error": "payload_too_large"}, close=True)
             return
-        raw = self.rfile.read(length) if length else b"{}"
+        if not _is_json_content_type(self):
+            self._send(
+                415,
+                {"error": "unsupported media type"},
+                close=self._has_unconsumed_body_headers(),
+            )
+            return
+        if not _MASK_SEMAPHORE.acquire(blocking=False):
+            self._send(
+                503,
+                {"error": "mask worker busy"},
+                headers={"Retry-After": "2"},
+                close=self._has_unconsumed_body_headers(),
+            )
+            return
         try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            self._send(422, {"error": "invalid json"})
-            return
-        if not isinstance(payload, dict):
-            self._send(422, {"error": "body must be an object"})
-            return
-        messages = payload.get("messages")
-        if messages is None and isinstance(payload.get("text"), str):
-            messages = [payload["text"]]
-        if not isinstance(messages, list):
-            self._send(422, {"error": "messages must be a list"})
-            return
-        try:
-            self._send(200, mask_payload(messages))
-        except ValueError as exc:
-            self._send(422, {"error": str(exc)})
-        except RuntimeError:
-            self._send(503, {"error": "pii mask head is not loaded"})
-        except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
-            traceback.print_exc()
-            self._send(500, {"error": "mask failed"})
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(422, {"error": "invalid json"})
+                return
+            if not isinstance(payload, dict):
+                self._send(422, {"error": "body must be an object"})
+                return
+            messages = payload.get("messages")
+            if messages is None and isinstance(payload.get("text"), str):
+                messages = [payload["text"]]
+            if not isinstance(messages, list):
+                self._send(422, {"error": "messages must be a list"})
+                return
+            try:
+                self._send(200, mask_payload(messages))
+            except ValueError as exc:
+                self._send(422, {"error": str(exc)})
+            except RuntimeError:
+                self._send(503, {"error": "pii mask head is not loaded"})
+            except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
+                traceback.print_exc()
+                self._send(500, {"error": "mask failed"})
+        finally:
+            _MASK_SEMAPHORE.release()
 
 
 def _normalize_bind_host(host: str) -> str:
@@ -1947,12 +2108,43 @@ def validate_bind_auth(host: str, api_key: str | None = None) -> None:
     )
 
 
+def _install_shutdown_handlers(server):
+    stopping = threading.Event()
+
+    def request_shutdown(_signum, _frame) -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        threading.Thread(
+            target=server.shutdown,
+            name="jevlike-shutdown",
+            daemon=True,
+        ).start()
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, request_shutdown)
+        except (ValueError, OSError):
+            pass
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    return restore
+
+
 def main() -> None:
-    global PORT, MAX_BODY
+    global PORT, MAX_BODY, MAX_CONCURRENT_REQUESTS, _MASK_SEMAPHORE
     try:
         validate_bind_auth(HOST)
         port = resolve_port()
         max_body = resolve_max_body()
+        max_concurrent = resolve_max_concurrent_requests()
         validate_mask_env_config()
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
@@ -1998,12 +2190,19 @@ def main() -> None:
         raise
     PORT = port
     MAX_BODY = max_body
+    MAX_CONCURRENT_REQUESTS = max_concurrent
+    _MASK_SEMAPHORE = threading.BoundedSemaphore(max_concurrent)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    restore_signals = _install_shutdown_handlers(server)
     print(
         f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",
         flush=True,
     )
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        restore_signals()
 
 
 if __name__ == "__main__":
