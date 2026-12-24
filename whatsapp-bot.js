@@ -758,9 +758,12 @@ function attachHandlers(transport, deps) {
     arrivals.set(chatKey, queued);
     let explanation;
     try {
-      revision.pending = inboundLimit.run(() =>
-        handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn }),
-      );
+      revision.pending = (async () => {
+        await before;
+        return inboundLimit.run(() =>
+          handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn }),
+        );
+      })();
       const result = await revision.pending;
       explanation = result?.explanation;
       inbound.finish(result, isCurrent());

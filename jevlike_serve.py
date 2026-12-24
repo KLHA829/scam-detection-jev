@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +57,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 DEFAULT_MAX_BODY = 65536
 DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 10.0
+HOST_HEADER_ALIASES = frozenset({"host.docker.internal"})
 
 
 def env_str(name: str, default: str) -> str:
@@ -171,6 +174,41 @@ API_KEY = env_str("JEVLIKE_API_KEY", "")
 MAX_BODY = _initial_env_int("JEVLIKE_MAX_BODY", DEFAULT_MAX_BODY)
 MAX_CONCURRENT_REQUESTS = _initial_max_concurrent_requests()
 _MASK_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+
+
+class ActiveRequestTracker:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._active = 0
+
+    def begin(self) -> None:
+        with self._condition:
+            self._active += 1
+
+    def end(self) -> None:
+        with self._condition:
+            self._active -= 1
+            if self._active <= 0:
+                self._active = 0
+                self._condition.notify_all()
+
+    @property
+    def active(self) -> int:
+        with self._condition:
+            return self._active
+
+    def wait_idle(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._condition:
+            while self._active > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+
+_ACTIVE_REQUESTS = ActiveRequestTracker()
 
 _ENCODER = None
 _TOKENIZER = None
@@ -1870,7 +1908,8 @@ def _host_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
     if not is_loopback_host(HOST):
         return True
     value = handler.headers.get("Host") or ""
-    return is_loopback_host(_host_header_hostname(value))
+    hostname = _host_header_hostname(value).lower()
+    return is_loopback_host(hostname) or hostname in HOST_HEADER_ALIASES
 
 
 def _origin_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
@@ -1996,6 +2035,13 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_GET(self) -> None:
+        _ACTIVE_REQUESTS.begin()
+        try:
+            self._handle_get()
+        finally:
+            _ACTIVE_REQUESTS.end()
+
+    def _handle_get(self) -> None:
         if self._reject_forbidden_request():
             return
         path = self.path.split("?", 1)[0]
@@ -2012,6 +2058,13 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
+        _ACTIVE_REQUESTS.begin()
+        try:
+            self._handle_post()
+        finally:
+            _ACTIVE_REQUESTS.end()
+
+    def _handle_post(self) -> None:
         if self._reject_forbidden_request():
             return
         if not authorized(self):
@@ -2202,6 +2255,13 @@ def main() -> None:
         server.serve_forever()
     finally:
         server.server_close()
+        if not _ACTIVE_REQUESTS.wait_idle(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS):
+            print(
+                "[WARN] shutdown drain timeout: in-flight requests did not finish within "
+                f"{DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:g}s",
+                file=sys.stderr,
+                flush=True,
+            )
         restore_signals()
 
 

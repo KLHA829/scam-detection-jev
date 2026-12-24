@@ -6443,6 +6443,87 @@ class WorkerHardeningTests(unittest.TestCase):
         finally:
             self._stop_server(server)
 
+    def test_allows_docker_bridge_host_header_but_rejects_evil_host(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Host": "host.docker.internal:8766"},
+                )
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["ok"])
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.com"}
+                )
+                self.assertEqual(status, 403)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_drain_waits_for_in_flight_request(self):
+        import threading
+        import time
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        def request():
+            result["response"] = self._request(
+                port,
+                "POST",
+                "/v1/mask",
+                headers={"Content-Type": "application/json"},
+                body=b'{"messages":["hi"]}',
+            )
+
+        def drain():
+            result["drained"] = serve._ACTIVE_REQUESTS.wait_idle(5)
+            result["drained_event"].set()
+
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                result["drained_event"] = threading.Event()
+                request_thread = threading.Thread(target=request, daemon=True)
+                request_thread.start()
+                self.assertTrue(started.wait(5))
+                server.shutdown()
+                drain_thread = threading.Thread(target=drain, daemon=True)
+                drain_thread.start()
+                time.sleep(0.1)
+                self.assertFalse(result["drained_event"].is_set())
+                release.set()
+                request_thread.join(5)
+                drain_thread.join(5)
+                self.assertTrue(result["drained_event"].is_set())
+                self.assertTrue(result["drained"])
+                self.assertEqual(result["response"][0], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
     def test_health_redacts_paths_for_unauthenticated_and_shows_full_when_authenticated(self):
         server, port = self._start_server()
         try:

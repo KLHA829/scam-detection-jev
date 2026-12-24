@@ -986,6 +986,56 @@ describe('INBOUND_MAX_CONCURRENCY', () => {
     assert.equal(maxActive, 2);
   });
 
+  it('does not let one chat backlog occupy concurrency slots from other chats', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    let releaseA;
+    const aGate = new Promise((resolve) => { releaseA = resolve; });
+    let timedOut = false;
+    let timer;
+    const aReleased = Promise.race([
+      aGate,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 300);
+      }),
+    ]);
+    let bStarted = false;
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '2' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (messages.some((text) => text.startsWith('b-'))) {
+          bStarted = true;
+          releaseA();
+        } else {
+          await aReleased;
+        }
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    const chatA = '85260001000@c.us';
+    const chatB = '85260002000@c.us';
+    for (let i = 0; i < 4; i += 1) {
+      transport.emit('message', inboundMessage(chatA, `a-${i}`, `a-msg-${i}`));
+    }
+    transport.emit('message', inboundMessage(chatB, 'b-0', 'b-msg-0'));
+    try {
+      await Promise.all(pending);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.equal(timedOut, false);
+    assert.equal(bStarted, true);
+    assert.equal(maxActive, 2);
+  });
+
   it('preserves per-chat review order while bounded', async () => {
     const { attachHandlers } = require('./whatsapp-bot');
     const { transport, pending } = makeInboundHarness();

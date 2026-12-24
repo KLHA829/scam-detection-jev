@@ -172,6 +172,8 @@ docker run --rm -it \
 
 Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
 
+The worker accepts `Host: host.docker.internal` (with optional port) in addition to loopback hosts, so the Docker bot can reach a host-side worker out of the box. On Linux, `host.docker.internal` resolves to the host gateway only if you add `--add-host=host.docker.internal:host-gateway`; start the host worker with `JEVLIKE_HOST=0.0.0.0` and a shared `JEVLIKE_API_KEY` (required for non-loopback binds) and pass the same key to the bot with `-e JEVLIKE_API_KEY=...`.
+
 </details>
 
 <details>
@@ -228,9 +230,9 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_BASE_URL` | `http://127.0.0.1:8766` | Bot's local worker URL. |
-| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth. |
+| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth, but is rejected when `JEVLIKE_HOST` is non-loopback. |
 | `JEVLIKE_TIMEOUT_MS` | `30000` | Bot's worker request timeout in ms. |
-| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Avoid an open bind without auth. |
+| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Non-loopback binds require `JEVLIKE_API_KEY`; loopback binds accept `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` in the `Host` header. |
 | `JEVLIKE_MAX_BODY` | `65536` | Maximum worker HTTP body bytes; larger requests return 413. |
 | `JEVLIKE_MAX_CONCURRENT_REQUESTS` | `8` | Maximum concurrent worker `POST /v1/mask` requests; excess requests return 503 with `Retry-After: 2`. |
 | `JEVLIKE_DEVICE` | `cpu` | Worker device. Only exactly `cuda` checks CUDA availability and falls back to CPU when unavailable; `cuda:0` and other device strings bypass that check. |
