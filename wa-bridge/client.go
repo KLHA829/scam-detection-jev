@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -180,8 +181,13 @@ type WhatsmeowBridge struct {
 	syncRetryWake         chan struct{}
 	pairingOpMu           sync.RWMutex
 	pairingWG             sync.WaitGroup
+	syncWG                sync.WaitGroup
+	closeOnce             sync.Once
+	closeErr              error
 
 	mu                  sync.RWMutex
+	lifecycleStop       func() bool
+	closing             bool
 	connected           bool
 	loggedIn            bool
 	readyEmitted        bool
@@ -780,7 +786,41 @@ func (b *WhatsmeowBridge) runPairingLoop(
 	}
 }
 
+func (b *WhatsmeowBridge) connectionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		base := b.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		return base, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if base := b.ctx; base != nil && base != parent {
+		context.AfterFunc(base, cancel)
+	}
+	return ctx, cancel
+}
+
+func (b *WhatsmeowBridge) bindLifecycleContext(ctx context.Context) {
+	if ctx == nil || b.cancel == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		b.cancel()
+		return
+	}
+	stop := context.AfterFunc(ctx, b.cancel)
+	b.mu.Lock()
+	prior := b.lifecycleStop
+	b.lifecycleStop = stop
+	b.mu.Unlock()
+	if prior != nil {
+		prior()
+	}
+}
+
 func (b *WhatsmeowBridge) Start(ctx context.Context) error {
+	b.bindLifecycleContext(ctx)
 	cli := b.currentClient()
 	if cli == nil || cli.Store == nil {
 		return errNotReady
@@ -804,17 +844,30 @@ func (b *WhatsmeowBridge) Start(ctx context.Context) error {
 		go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, qrChan, false, false)
 		return nil
 	}
-	connectCtx := b.ctx
-	if connectCtx == nil {
-		connectCtx = context.Background()
-	}
+	connectCtx, cancelConnect := b.connectionContext(ctx)
 	if err := cli.ConnectContext(connectCtx); err != nil {
+		cancelConnect()
 		return fmt.Errorf("connect whatsmeow: %w", err)
 	}
 	return nil
 }
 
 func (b *WhatsmeowBridge) Close() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.closeInternal()
+	})
+	return b.closeErr
+}
+
+func (b *WhatsmeowBridge) closeInternal() error {
+	b.mu.Lock()
+	b.closing = true
+	stopLifecycle := b.lifecycleStop
+	b.lifecycleStop = nil
+	b.mu.Unlock()
+	if stopLifecycle != nil {
+		stopLifecycle()
+	}
 	if b.cancel != nil {
 		b.cancel()
 	}
@@ -824,11 +877,13 @@ func (b *WhatsmeowBridge) Close() error {
 		cli.Disconnect()
 	}
 	b.pairingWG.Wait()
+	b.syncWG.Wait()
 	var journalErr error
 	if b.hub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
 		journalErr = b.hub.CloseJournal(ctx)
 		cancel()
+		b.hub.Close()
 	}
 	var storeErr error
 	if b.store != nil {
@@ -838,6 +893,20 @@ func (b *WhatsmeowBridge) Close() error {
 		return errors.Join(journalErr, storeErr, b.db.Close())
 	}
 	return errors.Join(journalErr, storeErr)
+}
+
+func (b *WhatsmeowBridge) startSyncContacts(ctx context.Context, gen uint64) {
+	b.mu.Lock()
+	if b.closing {
+		b.mu.Unlock()
+		return
+	}
+	b.syncWG.Add(1)
+	b.mu.Unlock()
+	go func() {
+		defer b.syncWG.Done()
+		b.syncContacts(ctx, gen)
+	}()
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -1002,6 +1071,13 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 }
 
 func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
+	defer func() {
+		if r := recover(); r != nil {
+			if b.log != nil {
+				b.log.Errorf("recovered panic handling event %T: %v\n%s", rawEvt, r, debug.Stack())
+			}
+		}
+	}()
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		b.ensureContactWritesWrapped()
@@ -1026,7 +1102,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		b.mu.Unlock()
 
 		if isLoggedIn {
-			go b.syncContacts(b.ctx, gen)
+			b.startSyncContacts(b.ctx, gen)
 		}
 
 		if shouldEmitReady {
@@ -1100,7 +1176,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 			}
 			b.mu.Unlock()
 			if retryGen != 0 {
-				go b.syncContacts(b.ctx, retryGen)
+				b.startSyncContacts(b.ctx, retryGen)
 			}
 		}
 
@@ -1223,7 +1299,7 @@ func (b *WhatsmeowBridge) invalidateContactSync() {
 	}
 	b.mu.Unlock()
 	if retryGen != 0 {
-		go b.syncContacts(b.ctx, retryGen)
+		b.startSyncContacts(b.ctx, retryGen)
 	}
 }
 
@@ -1668,8 +1744,32 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		return
 	}
 	if extracted.msgType == "protocol" {
-		if pm := evt.Message.GetProtocolMessage(); b.images != nil && pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
-			b.images.invalidate(pm.GetKey().GetID())
+		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			targetID := pm.GetKey().GetID()
+			if b.images != nil {
+				b.images.invalidate(targetID)
+			}
+			if targetID != "" {
+				chatID := canonicalJID(evt.Info.Chat)
+				senderID := canonicalJID(evt.Info.Sender)
+				isGroup := evt.Info.IsGroup
+				isChannel := evt.Info.Chat.Server == types.NewsletterServer
+				if !isGroup && !isChannel && chatID != "" {
+					b.hub.Publish(BridgeEvent{
+						Type: "message_revoke",
+						Data: map[string]any{
+							"id":         targetID,
+							"chatId":     chatID,
+							"from":       chatID,
+							"author":     senderID,
+							"fromMe":     evt.Info.IsFromMe,
+							"isGroup":    isGroup,
+							"isChannel":  isChannel,
+							"notifyName": evt.Info.PushName,
+						},
+					})
+				}
+			}
 		}
 		return
 	}
