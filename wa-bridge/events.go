@@ -34,6 +34,7 @@ var gapReplayableEventTypes = map[string]bool{
 	"message":        true,
 	"message_create": true,
 	"message_edit":   true,
+	"message_revoke": true,
 	"vote_update":    true,
 	"chat_archived":  true,
 }
@@ -103,6 +104,7 @@ type EventHub struct {
 	// evictedThrough is the highest seq dropped from history; a cursor below it has a gap.
 	evictedThrough uint64
 	journal        EventJournal
+	closed         bool
 }
 
 type eventSubscriber struct {
@@ -148,6 +150,18 @@ func (h *EventHub) CloseJournal(ctx context.Context) error {
 		return nil
 	}
 	return h.journal.AppendJournalEvent(ctx, h.epoch, BridgeEvent{Seq: h.nextSeq + 1, Type: journalEpochEndType})
+}
+
+// Close drops every subscriber so active SSE handlers return promptly during shutdown.
+func (h *EventHub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	for ch := range h.subs {
+		h.drop(ch)
+		for range ch {
+		}
+	}
 }
 
 // Drop every SSE subscriber on rotation. A new connection reads the new
@@ -207,6 +221,9 @@ func splitEventCursor(cursor string) (epoch string, seq uint64, ok bool) {
 func (h *EventHub) Publish(evt BridgeEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
 	defer cancel()
@@ -480,6 +497,12 @@ func (h *EventHub) subscribe(buffer int, cursor string, stream bool) (<-chan Bri
 	trimmedCursor := strings.TrimSpace(cursor)
 	epoch, seq, validCursor := splitEventCursor(trimmedCursor)
 	h.mu.Lock()
+	if h.closed {
+		ch := make(chan BridgeEvent)
+		close(ch)
+		h.mu.Unlock()
+		return ch, func() {}
+	}
 	sub := &eventSubscriber{stream: stream}
 	var replay []BridgeEvent
 	ok := true
