@@ -129,6 +129,8 @@ func main() {
 	srv := &http.Server{
 		Handler:           NewBridgeHandler(bridge, token),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)
@@ -141,6 +143,7 @@ func main() {
 	}()
 
 	if err := bridge.Start(ctx); err != nil {
+		_ = bridge.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = srv.Shutdown(shutCtx)
 		cancel()
@@ -149,11 +152,13 @@ func main() {
 
 	select {
 	case <-ctx.Done():
+		_ = bridge.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		cancel()
 	case err := <-errCh:
 		if err != nil {
+			_ = bridge.Close()
 			log.Fatalf("wa-bridge server error: %v", err)
 		}
 	}

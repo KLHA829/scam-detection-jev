@@ -92,6 +92,7 @@ node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
 npm test                          # Offline JS + Python unit/integration suite
 node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05  # HK scam benchmark against a live LLM
 npm run lint                      # ESLint
 ruff check .                      # Python Ruff lint
 npm run typecheck                 # TypeScript checkJs (--noEmit)
@@ -100,6 +101,18 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 ```
 
 `(cd wa-bridge && go vet ./... && go test ./...)` verifies the Go sidecar (`go test -race ./...` on Linux/macOS). For offline interactive UI testing without QR login, run `npm run mini-wa -- --with-bot --with-stub --isolated-env` and open `http://127.0.0.1:8787`.
+
+### Hong Kong scam evaluation benchmark
+
+[`fixtures/hk-scam-eval.json`](fixtures/hk-scam-eval.json) is a curated, PII-free corpus of 77 Hong Kong Cantonese scam and tricky-legit cases across fake carrier/customs/HKeToll alerts, bank/payment lookalikes and short/obfuscated links, Carousell/FPS refunds, investment and fake-relative scams, fake government/police messages, adversarial prompt-injection attempts, and legitimate clinic, delivery, bank, community, bargaining, and anti-scam-warning chats.
+
+Before prompt or model releases, configure `LLM_REVIEW_API_URL` and `LLM_REVIEW_MODEL` (plus a key if your provider needs one) and run the benchmark against the real model:
+
+```bash
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
+```
+
+`scripts/review-eval.js` reports **Recall**, **Precision**, **FPR**, **F1**, a per-category breakdown, and p50/p95 LLM latency. With `--llm live`, it exits non-zero when `--min-recall` or `--max-fpr` is missed; `--llm dry` and `--llm off` never enforce thresholds, so the offline CI payload check stays green. All personal identifiers, phone numbers, account numbers, and OTPs are synthetic; legitimate test cases intentionally reference real public HK official domains and public hotlines (`18222`).
 
 </details>
 
@@ -218,6 +231,8 @@ npm start
 
 ## Deep-Dive Documentation & Configuration
 
+- **[PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md)** — Bilingual (Traditional Cantonese + English) household guide to masking limits, external LLM data handling, unofficial WhatsApp client / ToS risk, local PII locations, and `npm run wipe-data`.
+- **[LICENSE](LICENSE)** / **[NOTICE](NOTICE)** — MIT license for original code (MPL-2.0 headers under `wa-bridge/` retained) and third-party software/data/model attribution.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
 - **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
 - **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
@@ -256,6 +271,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
+| `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune `blocks.jsonl` records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
 | `PITCH_LABEL_ENABLED` | `true` | Allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later); set `false` to avoid these contact mutations. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
@@ -264,13 +280,17 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
+| `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat but no new review card or poll is added, and existing unresolved cards are never evicted. |
 | `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
 | `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
+| `WA_ACTION_PACER_JITTER_MS` | `0` | Optional random extra delay (0..N ms) added to each action-pacer gap. |
+| `ACTION_PACER_DAILY_MAX` | `0` | Optional daily cap on paced WhatsApp writes (`0` = unlimited); exceeding it rejects `pause()` and skips the write (fail closed). |
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
+| `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
 | `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
@@ -279,6 +299,8 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `LLM_REVIEW_API_KEY`, `OPENAI_API_KEY` | Empty | First nonempty key wins; empty omits the authorization header. |
 | `LLM_REVIEW_MODEL` | `gpt-4o-mini` | Chat model name. |
 | `LLM_REVIEW_TIMEOUT_MS` | `8000` | Chat request timeout in ms. |
+| `LLM_REVIEW_MAX_RETRIES` | `2` | Retries for transient HTTP `429`/`5xx` or network errors with exponential backoff and jitter (bounded to 5); invalid values fail startup. |
+| `LLM_REVIEW_DAILY_MAX_CALLS` | `0` | Optional daily cap on outbound LLM HTTP attempts per UTC day, tracked in memory per client (`0` = unlimited); exceeding it skips the request and fails closed with `daily_budget_exceeded`. Non-negative integer only. |
 | `LLM_REVIEW_MAX_TOKENS` | `400` | Maximum output tokens (`max_tokens`) sent per review request; positive integer or `0`/`off` to omit `max_tokens`; invalid values fail startup. |
 | `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
@@ -291,6 +313,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
 | `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | SSE cursor, pending event IDs, owner fingerprint, latest recovery notice and handled self-message IDs. Keep the adjacent `.inbound.json` file across restarts and relinks. It holds the last 40,000 completed revision keys (including verified phone/LID aliases) and separate bounded records of pending actions and review offers. Pending actions include local contact details for recovery. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
+| `WA_BRIDGE_CRASH_BACKOFF_MAX_MS` | `60000` | Maximum exponential backoff in ms for an auto-started `wa-bridge` that keeps exiting; resets only after 60s of healthy connected uptime. |
 | `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
@@ -318,7 +341,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 
 ## Disclaimer
 
-Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.
+Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name. Local masking reduces risk but is not a zero-PII guarantee, and masked transcripts are sent to your configured LLM provider. Read [PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md) before deploying, and use `npm run wipe-data -- --confirm` to remove local runtime/PII files.
 
 ### Known Limits & Unverified Areas
 

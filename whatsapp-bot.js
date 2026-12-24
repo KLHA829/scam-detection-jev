@@ -107,6 +107,7 @@ const {
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
  * @property {() => boolean} [isEdited]
+ * @property {() => boolean} [isRevoked]
  * @property {() => Promise<unknown>} [waitTurn]
  * @property {() => void} [releaseTurn]
  */
@@ -289,7 +290,7 @@ function notifyOperationalResult(caregiverAlert, result) {
       try {
         void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', reason)).catch(() => {});
       } catch {}
-    } else {
+    } else if (reason !== 'daily_budget_exceeded') {
       try {
         void Promise.resolve(caregiverAlert.notify?.('llm_outage', reason)).catch(() => {});
       } catch {}
@@ -322,6 +323,7 @@ async function handleWaMessage(msg, {
   editedFrom = null,
   isCurrent = () => true,
   isEdited = () => false,
+  isRevoked = () => false,
   heldFor,
   waitTurn = async () => {},
   releaseTurn = () => {},
@@ -523,6 +525,7 @@ async function handleWaMessage(msg, {
     const delivered = await deliverGuidedReview({
       isCurrent,
       isEdited,
+      isRevoked,
       heldFor,
       result: { ...result, listName },
       maskClient,
@@ -740,14 +743,16 @@ function attachHandlers(transport, deps) {
     const event = session({ inbound });
     const revision = {
       inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
-      edited: false,
+      messageId: id, chatId: key,
+      edited: false, revoked: false,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
     };
     if (source) {
       inFlight.set(source, revision);
       activeRevisions.set(inbound.key, event.isCurrent);
     }
-    const isEdited = () => revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
+    const isRevoked = () => revision.revoked;
+    const isEdited = () => revision.revoked || revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
     const isCurrent = () => event.isCurrent() && !isEdited();
     const chatKey = JSON.stringify([accountId, key]);
     const before = arrivals.get(chatKey) || Promise.resolve();
@@ -761,7 +766,7 @@ function attachHandlers(transport, deps) {
       revision.pending = (async () => {
         await before;
         return inboundLimit.run(() =>
-          handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn }),
+          handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, isRevoked, waitTurn: () => before, releaseTurn }),
         );
       })();
       const result = await revision.pending;
@@ -1046,7 +1051,7 @@ function attachHandlers(transport, deps) {
 
   function voidEditedReview(id, inProgress) {
     const invalidated = deps.reviewQueue
-      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'edited')
       : 0;
     let hadVoid = false;
     if (deps.reviewQueue) {
@@ -1064,11 +1069,74 @@ function attachHandlers(transport, deps) {
     return hadVoid || invalidated > 0 || inProgress || Boolean(deps.reviewQueue?.hasEditVoid?.(id));
   }
 
+  function voidRevokedReview(id) {
+    const invalidated = deps.reviewQueue
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'revoked')
+      : 0;
+    let hadVoid = false;
+    if (deps.reviewQueue) {
+      try {
+        hadVoid = deps.reviewQueue.voidByMessageId(id, 'revoked').length > 0;
+      } catch (err) {
+        hadVoid = true;
+        log.warn('review queue void save failed; continuing revoke cancellation', {
+          messageId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return hadVoid || invalidated > 0;
+  }
+
+  async function handleRevoke(msg) {
+    const id = incomingMessageId(msg);
+    if (!id) return;
+    observations.delete(id);
+    if (loggedOut) return holdUntilReady(() => handleRevoke(msg));
+    const event = session({ operatorWork: true });
+    if (!event.isCurrent()) return;
+    const chatIds = new Set();
+    const addChat = (value) => {
+      const idValue = serializedId(value);
+      if (idValue) chatIds.add(idValue);
+    };
+    addChat(msg?.chatId);
+    addChat(msg?.from);
+    if (chatIds.size === 0 && msg && typeof msg.getChat === 'function') {
+      try {
+        const chat = await msg.getChat();
+        addChat(chat && chat.id);
+      } catch {}
+    }
+    for (const revision of inFlight.values()) {
+      if (revision.messageId !== id) continue;
+      revision.revoked = true;
+      addChat(revision.chatId);
+      addChat(revision.inbound.chatId);
+      addChat(revision.inbound.aliasId);
+    }
+    voidRevokedReview(id);
+    if (deps.recentContext && typeof deps.recentContext.push === 'function') {
+      const fromMe = Boolean(msg?.fromMe);
+      for (const chatId of chatIds) {
+        deps.recentContext.push(chatId, '', { messageId: id, fromMe });
+      }
+    }
+  }
+
   transport.on('message_edit', async (msg, newBody, prevBody) => {
     try {
       return await handleEdit(msg, newBody, prevBody);
     } catch (err) {
       log.error('message edit handler failed', { error: err.message });
+    }
+  });
+
+  transport.on('message_revoke', async (msg) => {
+    try {
+      return await handleRevoke(msg);
+    } catch (err) {
+      log.error('message revoke handler failed', { error: err.message });
     }
   });
 
@@ -1256,7 +1324,7 @@ async function main(options = {}) {
     filePath: defaultRecentContextPath(env),
   });
   const operator = createOperatorState({ env });
-  const reviewQueue = createReviewQueue();
+  const reviewQueue = createReviewQueue({ env });
   const llmCooldownStore = createLlmReviewCooldownStore({
     filePath: defaultLlmReviewCooldownPath(env),
     env,
