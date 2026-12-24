@@ -834,6 +834,58 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
   });
+
+  it('writes a private self-contained QR pairing page on qr and removes it on ready', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-pairing-page-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const outPath = path.join(dir, 'nested', 'qr.html');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    attachHandlers(transport, { env: { WA_QR_OUT_PATH: outPath } });
+
+    transport.emit('qr', 'first-pairing-payload');
+    assert.equal(fs.existsSync(outPath), true);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+    }
+    const first = fs.readFileSync(outPath, 'utf8');
+    assert.match(first, /<svg /);
+    assert.doesNotMatch(first, /https?:\/\//);
+    assert.doesNotMatch(first, /<script|<link/i);
+    assert.doesNotMatch(first, /first-pairing-payload/);
+
+    transport.emit('qr', 'refreshed-pairing-payload');
+    const refreshed = fs.readFileSync(outPath, 'utf8');
+    assert.notEqual(refreshed, first);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+    }
+
+    transport.emit('ready');
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('writes SVG when WA_QR_OUT_PATH ends in .svg and survives write failures', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-pairing-svg-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const svgPath = path.join(dir, 'qr.svg');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    attachHandlers(transport, { env: { WA_QR_OUT_PATH: svgPath } });
+    transport.emit('qr', 'svg-pairing-payload');
+    const svg = fs.readFileSync(svgPath, 'utf8');
+    assert.match(svg, /^<\?xml /);
+    assert.match(svg, /<svg /);
+    assert.doesNotMatch(svg, /<html/i);
+    transport.emit('ready');
+    assert.equal(fs.existsSync(svgPath), false);
+
+    const blocker = path.join(dir, 'not-a-directory');
+    fs.writeFileSync(blocker, '');
+    const failing = makeEmitterTransport('85222222222@c.us');
+    attachHandlers(failing, { env: { WA_QR_OUT_PATH: path.join(blocker, 'qr.html') } });
+    assert.doesNotThrow(() => failing.emit('qr', 'unwritable-pairing-payload'));
+  });
 });
 
 

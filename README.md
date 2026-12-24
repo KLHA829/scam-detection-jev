@@ -10,7 +10,7 @@ Protects WhatsApp users—especially elderly users for whom false blocks carry e
 - **Fail-Closed Local Masking (Not Zero-PII):** Replaces detected names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally before outbound LLM calls; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action. Because neural masking can miss unlabelled details or over-mask ambiguous names/brands (e.g. `我係周大福`), treat masking as risk reduction rather than a zero-PII guarantee.
 - **Ask-First Safe Default & Status Screen:** Before the owner answers setup, the bot stays ask-first (warning-only, no auto-archive or auto-block). Owners can tap **睇檢查狀態** (or send `狀態` / `status`) to see whether WhatsApp is connected, when a real message was last checked successfully, and whether messages may have been missed — no alert does not mean safe.
 - **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
-- **Low-RAM & ARM64 Optimized:** Multi-stage Docker image caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the Python worker defaults to exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=auto`) for Raspberry Pi 4+ / ARM64.
+- **Low-RAM & ARM64 Optimized:** Multi-stage [`Dockerfile`](Dockerfile) caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the PyTorch-free ONNX mask worker ([`Dockerfile.mask`](Dockerfile.mask) + [`requirements-onnx-runtime.txt`](requirements-onnx-runtime.txt)) runs exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=onnx`) for Raspberry Pi 4+ / ARM64. One-command deployment: [`docker-compose.yml`](docker-compose.yml).
 
 ---
 
@@ -148,7 +148,8 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
+# Full export/dev path (torch + ONNX export); for runtime-only ONNX serving without torch use requirements-onnx-runtime.txt.
+python -m pip install -r requirements-onnx.txt   # Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
 npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
@@ -166,12 +167,45 @@ npm start
 
 Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored); keep it across restarts to avoid re-scanning or logging out. `scripts/download_pii_mask_ckpt.sh` downloads `models/jevlike_hf_pii_mask.pt` and verifies its SHA-256 (see [models/README.md](models/README.md)); alternatively export `JEVLIKE_MASK_CKPT` in the worker shell (`jevlike_serve.py` does not read `.env`). Set `JEVLIKE_DEVICE=cuda` only with a compatible NVIDIA GPU.
 
+Requirements files: `requirements.txt` is for the PyTorch path; `requirements-onnx.txt` adds `onnxruntime`/`onnx` for first-run ONNX export/dev. Neither file installs PyTorch: install CPU PyTorch separately first from the CPU index URL (`python -m pip install torch --index-url https://download.pytorch.org/whl/cpu`). `requirements-onnx-runtime.txt` is the PyTorch-free runtime (`onnxruntime`, `tokenizers`, `numpy`) for serving pre-exported ONNX artifacts.
+
 </details>
 
 <details>
-<summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
+<summary>Docker Compose (one command: bot + PyTorch-free ONNX mask worker)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+[`docker-compose.yml`](docker-compose.yml) starts both `mask-worker` ([`Dockerfile.mask`](Dockerfile.mask), `python:3.12-slim`, non-root, `requirements-onnx-runtime.txt`, **no PyTorch**) and `whatsapp-bot` ([`Dockerfile`](Dockerfile)) on a private bridge network. It shares `.env`, waits for the worker healthcheck (`ok` + `pii_mask`), restarts `unless-stopped`, caps memory (`1536m` worker, `512m` bot), and keeps persistent named volumes `bot-data:/data`, `mask-models:/models`, and `mask-cache:/cache`.
+
+1. Configure `.env` with `LLM_REVIEW_API_URL`, `LLM_REVIEW_MODEL`, and a non-empty `JEVLIKE_API_KEY` (required because the worker binds non-loopback inside Compose).
+2. One-time seed the `/models` checkpoint and pre-exported `/cache` ONNX artifacts (export on a dev host using `requirements-onnx.txt`, see [models/README.md](models/README.md)):
+
+   ```bash
+   scripts/download_pii_mask_ckpt.sh
+   python scripts/export_pii_mask_onnx.py --checkpoint models/jevlike_hf_pii_mask.pt --cache-dir ./onnx-cache
+   docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'cat > /models/jevlike_hf_pii_mask.pt' < models/jevlike_hf_pii_mask.pt
+   tar -C onnx-cache -cf - . | docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'tar -C /cache -xf -'
+   ```
+
+3. Start both containers:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   On first pairing, logs show the terminal ASCII QR plus a private (`0600`) self-contained HTML QR page at `/data/qr.html` (`WA_QR_OUT_PATH` default in Compose; removed automatically once `ready` fires). Copy it out and open it in a local browser on loopback:
+
+   ```bash
+   docker compose cp whatsapp-bot:/data/qr.html ./qr.html
+   ```
+
+   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
+
+</details>
+
+<details>
+<summary>Docker (standalone bot image, ARM64 / amd64, 256 MB Node heap cap)</summary>
+
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
 
 ```bash
 docker build -t scam-detection-jev .
@@ -179,11 +213,12 @@ mkdir -p wa-data
 docker run --rm -it \
   --env-file .env \
   -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
+  -e WA_QR_OUT_PATH=/data/qr.html \
   -v "$(pwd)/wa-data:/data" \
   scam-detection-jev
 ```
 
-Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
+Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs or `/data/qr.html` to scan the QR code.
 
 The worker accepts `Host: host.docker.internal` (with optional port) in addition to loopback hosts, so the Docker bot can reach a host-side worker out of the box. On Linux, `host.docker.internal` resolves to the host gateway only if you add `--add-host=host.docker.internal:host-gateway`; start the host worker with `JEVLIKE_HOST=0.0.0.0` and a shared `JEVLIKE_API_KEY` (required for non-loopback binds) and pass the same key to the bot with `-e JEVLIKE_API_KEY=...`.
 
@@ -203,7 +238,7 @@ cp .env.example .env
 python3.11 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-onnx.txt
+python -m pip install -r requirements-onnx.txt  # 匯出/開發用；只 serve 已匯出 ONNX cache 可改用 requirements-onnx-runtime.txt（無 torch）
 npm install && npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
 
@@ -305,6 +340,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
 | `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
+| `WA_QR_OUT_PATH` | Unset | Optional path for a private (`0600`) self-contained HTML (or standalone SVG when the path ends in `.svg`) QR pairing page written on every `qr` event and deleted when `ready` fires; no external CDN links. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
 | `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically. |
 | `WA_BRIDGE_BIN` | `wa-bridge/wa-bridge` (`.exe` on Windows) | Path to the compiled `wa-bridge` binary for `WA_BRIDGE_AUTO_START=1`. |

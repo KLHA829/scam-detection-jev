@@ -279,8 +279,21 @@ def _trim_malloc_after_batch(window_count: int) -> None:
         _trim_malloc()
 
 
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _onnx_deps_available() -> bool:
-    return all(importlib.util.find_spec(name) is not None for name in ("onnxruntime", "tokenizers", "numpy"))
+    return all(_module_available(name) for name in ("onnxruntime", "tokenizers", "numpy"))
+
+
+def _missing_onnx_export_deps() -> list[str]:
+    return [name for name in ("torch", "transformers", "onnx") if not _module_available(name)]
 
 
 def _encoder_cache_dir(cache_dir: Path, encoder_id: str) -> Path:
@@ -668,6 +681,13 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         )
     )
     if not cache_ready:
+        missing = _missing_onnx_export_deps()
+        if missing:
+            raise RuntimeError(
+                f"ONNX cache is not ready at {cache_dir} and export dependencies are missing "
+                f"({', '.join(missing)}). Mount pre-exported ONNX artifacts in "
+                "JEVLIKE_ONNX_CACHE_DIR, or install requirements-onnx.txt to export on first run."
+            )
         summary = _run_onnx_export(path, cache_dir)
         encoder = summary.get("encoder_id") or encoder
         cache_encoder_id = str(summary.get("encoder_cache_id") or cache_encoder_id)
@@ -1035,6 +1055,7 @@ def load_runtime() -> None:
     )
     runtime = None
     selected = "torch"
+    onnx_error = None
     if use_onnx:
         if device_name != "cpu":
             raise ValueError("JEVLIKE_BACKEND=onnx requires JEVLIKE_DEVICE=cpu")
@@ -1046,8 +1067,18 @@ def load_runtime() -> None:
         except Exception as exc:
             if backend == "onnx":
                 raise
+            onnx_error = exc
             print(f"[WARN] ONNX backend unavailable; falling back to PyTorch: {exc}", file=sys.stderr, flush=True)
     if runtime is None:
+        if not _module_available("torch"):
+            if onnx_error is not None:
+                raise onnx_error
+            raise RuntimeError(
+                "PyTorch is not installed. Install CPU PyTorch separately "
+                "(`pip install torch --index-url https://download.pytorch.org/whl/cpu`) for the "
+                "PyTorch backend, or serve pre-exported ONNX artifacts with "
+                "requirements-onnx-runtime.txt and JEVLIKE_BACKEND=onnx."
+            )
         runtime = _load_torch_runtime(path, device_name, threads)
 
     _ENCODER = runtime["encoder"]

@@ -6,6 +6,9 @@ node_modules
 .venv
 .cursor
 models
+onnx-cache
+qr.html
+*.qr.svg
 test
 *.test.js
 blocks.jsonl

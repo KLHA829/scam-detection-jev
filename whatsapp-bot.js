@@ -5,6 +5,7 @@ require('dotenv').config();
 const qrcode = require('qrcode-terminal');
 
 const log = require('./lib/log');
+const { writeQrFile, removeQrFile } = require('./lib/qr-pairing');
 const { createWhatsAppTransport } = require('./lib/wa-transport');
 const { createMaskClient } = require('./lib/jevlike-client');
 const {
@@ -585,6 +586,7 @@ function attachHandlers(transport, deps) {
     } catch {}
   };
   const observeImage = createImageShadow(deps.env || process.env);
+  const qrOutPath = String((deps.env || process.env).WA_QR_OUT_PATH || '').trim();
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
   const recovering = new Set();
   // Edits replace inFlight by source while the older revision can still be finishing a write.
@@ -944,6 +946,14 @@ function attachHandlers(transport, deps) {
     sendAlert('wa_logged_out', 'qr_login_required');
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
+    if (qrOutPath) {
+      try {
+        writeQrFile(qr, qrOutPath);
+        log.info('saved QR pairing page', { path: qrOutPath });
+      } catch (err) {
+        log.warn('QR pairing page write failed', { path: qrOutPath, error: err.message });
+      }
+    }
   });
 
   transport.on('authenticated', () => {
@@ -966,6 +976,13 @@ function attachHandlers(transport, deps) {
   transport.on('replay_gap', screening.replayGap);
 
   transport.on('ready', () => {
+    if (qrOutPath) {
+      try {
+        removeQrFile(qrOutPath);
+      } catch (err) {
+        log.warn('QR pairing page cleanup failed', { path: qrOutPath, error: err.message });
+      }
+    }
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     const relinked = loggedOut && generation > 0;
