@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JEVLIKE_PORT=8766 \
     JEVLIKE_MASK_CKPT=/models/jevlike_hf_pii_mask.pt \
     JEVLIKE_ONNX_CACHE_DIR=/cache \
-    JEVLIKE_BACKEND=auto \
+    JEVLIKE_BACKEND=onnx \
     HF_HOME=/cache/huggingface
 
 WORKDIR /app

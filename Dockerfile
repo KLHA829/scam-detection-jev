@@ -41,6 +41,6 @@ USER node
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD ["node", "-e", "const fs=require('fs');const cmd=p=>{try{return fs.readFileSync('/proc/'+p+'/cmdline','utf8').split(String.fromCharCode(0)).join(' ')}catch{return ''}};const bot=cmd(1).includes('whatsapp-bot.js');const bridge=fs.readdirSync('/proc').filter(n=>String(Number(n))===n).some(p=>Number(p)!==process.pid&&cmd(p).includes('/app/wa-bridge/wa-bridge'));const external=Boolean(process.env.WA_BRIDGE_URL)||process.env.WA_BRIDGE_AUTO_START==='0';process.exit(bot&&(bridge||external)?0:1)"]
+  CMD ["node", "-e", "const fs=require('fs');const cmd=p=>{try{return fs.readFileSync('/proc/'+p+'/cmdline','utf8').split(String.fromCharCode(0)).join(' ')}catch{return ''}};const has=v=>v!=null&&String(v).trim()!=='';const env=process.env;const raw=env.WA_BRIDGE_AUTO_START!=null?String(env.WA_BRIDGE_AUTO_START).trim().toLowerCase():'';const autoStart=raw==='1'||raw==='true'?true:raw==='0'||raw==='false'?false:!(has(env.WA_BRIDGE_URL)||has(env.WA_BRIDGE_TOKEN));const bin=env.WA_BRIDGE_BIN||'/app/wa-bridge/wa-bridge';const bot=cmd(1).includes('whatsapp-bot.js');const bridge=fs.readdirSync('/proc').filter(n=>String(Number(n))===n).some(p=>Number(p)!==process.pid&&cmd(p).includes(bin));const external=!autoStart;process.exit(bot&&(bridge||external)?0:1)"]
 
 CMD ["node", "whatsapp-bot.js"]

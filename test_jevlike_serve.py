@@ -1494,6 +1494,51 @@ class OnnxOnlyServingTests(unittest.TestCase):
                 sys.modules["onnxruntime"] = saved_ort
             _restore_serve_globals(saved)
 
+    def test_auto_mode_missing_onnx_cache_without_torch_surfaces_onnx_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "auto",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertIn(str(cache), str(ctx.exception))
+                self.assertNotIn("PyTorch is not installed", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
 
 class OnnxMaskHeadParityTests(unittest.TestCase):
     def setUp(self):

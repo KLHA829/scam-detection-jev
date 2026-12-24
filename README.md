@@ -154,7 +154,7 @@ npm start
 
 Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored); keep it across restarts to avoid re-scanning or logging out. `scripts/download_pii_mask_ckpt.sh` downloads `models/jevlike_hf_pii_mask.pt` and verifies its SHA-256 (see [models/README.md](models/README.md)); alternatively export `JEVLIKE_MASK_CKPT` in the worker shell (`jevlike_serve.py` does not read `.env`). Set `JEVLIKE_DEVICE=cuda` only with a compatible NVIDIA GPU.
 
-Requirements files: `requirements.txt` is the PyTorch path; `requirements-onnx.txt` adds `onnxruntime`/`onnx` and PyTorch for first-run ONNX export/dev; `requirements-onnx-runtime.txt` is the PyTorch-free runtime (`onnxruntime`, `tokenizers`, `numpy`) for serving pre-exported ONNX artifacts.
+Requirements files: `requirements.txt` is for the PyTorch path; `requirements-onnx.txt` adds `onnxruntime`/`onnx` for first-run ONNX export/dev. Neither file installs PyTorch: install CPU PyTorch separately first from the CPU index URL (`python -m pip install torch --index-url https://download.pytorch.org/whl/cpu`). `requirements-onnx-runtime.txt` is the PyTorch-free runtime (`onnxruntime`, `tokenizers`, `numpy`) for serving pre-exported ONNX artifacts.
 
 </details>
 

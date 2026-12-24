@@ -981,6 +981,7 @@ def load_runtime() -> None:
     )
     runtime = None
     selected = "torch"
+    onnx_error = None
     if use_onnx:
         if device_name != "cpu":
             raise ValueError("JEVLIKE_BACKEND=onnx requires JEVLIKE_DEVICE=cpu")
@@ -992,12 +993,16 @@ def load_runtime() -> None:
         except Exception as exc:
             if backend == "onnx":
                 raise
+            onnx_error = exc
             print(f"[WARN] ONNX backend unavailable; falling back to PyTorch: {exc}", file=sys.stderr, flush=True)
     if runtime is None:
         if not _module_available("torch"):
+            if onnx_error is not None:
+                raise onnx_error
             raise RuntimeError(
-                "PyTorch is not installed. Install requirements-onnx.txt (or requirements.txt) "
-                "for the PyTorch backend, or serve pre-exported ONNX artifacts with "
+                "PyTorch is not installed. Install CPU PyTorch separately "
+                "(`pip install torch --index-url https://download.pytorch.org/whl/cpu`) for the "
+                "PyTorch backend, or serve pre-exported ONNX artifacts with "
                 "requirements-onnx-runtime.txt and JEVLIKE_BACKEND=onnx."
             )
         runtime = _load_torch_runtime(path, device_name, threads)

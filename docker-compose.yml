@@ -9,7 +9,7 @@ services:
       JEVLIKE_PORT: "8766"
       JEVLIKE_MASK_CKPT: /models/jevlike_hf_pii_mask.pt
       JEVLIKE_ONNX_CACHE_DIR: /cache
-      JEVLIKE_BACKEND: ${JEVLIKE_BACKEND:-auto}
+      JEVLIKE_BACKEND: ${JEVLIKE_BACKEND:-onnx}
       JEVLIKE_API_KEY: ${JEVLIKE_API_KEY:?set JEVLIKE_API_KEY in .env (required for the non-loopback mask worker bind inside Compose)}
     restart: unless-stopped
     mem_limit: 1536m

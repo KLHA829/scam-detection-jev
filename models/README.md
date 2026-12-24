@@ -38,8 +38,8 @@ scripts/download_pii_mask_ckpt.sh
 
 | 檔案 | 用途 |
 |------|------|
-| `requirements.txt` | PyTorch 路徑（macOS 13 / 開發 / 訓練）：CPU `torch`、`transformers`、`jevlike`。 |
-| `requirements-onnx.txt` | 匯出/開發路徑：`-r requirements.txt` 加 `onnxruntime`、`onnx`；第一次用嚟執行 `scripts/export_pii_mask_onnx.py` 產生 ONNX cache。 |
+| `requirements.txt` | PyTorch 路徑（macOS 13 / 開發 / 訓練）：`transformers`、`jevlike`。CPU `torch` **唔喺呢個檔入面**，係前置條件：要先用 `pip install torch --index-url https://download.pytorch.org/whl/cpu` 另外安裝。 |
+| `requirements-onnx.txt` | 匯出/開發路徑：`-r requirements.txt` 加 `onnxruntime`、`onnx`（同樣要先另外安裝 CPU `torch`，因為兩個檔都唔包含 `torch`）；第一次用嚟執行 `scripts/export_pii_mask_onnx.py` 產生 ONNX cache。 |
 | `requirements-onnx-runtime.txt` | PyTorch-free 執行路徑：只裝 `onnxruntime`、`tokenizers`、`numpy`，用嚟 serve 已預先匯出嘅 ONNX cache（例如 `Dockerfile.mask` / Raspberry Pi runtime）；**唔會裝 `torch`**。 |
 
 預先匯出 ONNX cache（開發機，需要 `requirements-onnx.txt`）：
