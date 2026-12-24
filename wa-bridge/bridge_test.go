@@ -3053,6 +3053,102 @@ func TestEditEventDistinguishesUncachedPreviousBody(t *testing.T) {
 	}
 }
 
+func TestRevokePublishesMessageRevokeEvent(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
+
+	chatJID := types.NewJID("85261114444", types.DefaultUserServer)
+	senderJID := types.NewJID("85261114444", types.DefaultUserServer)
+	targetID := "revoked-msg-1"
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: senderJID},
+			ID:            "revoke-event-1",
+			Timestamp:     time.Now(),
+			PushName:      "Sender",
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key:  &waCommon.MessageKey{ID: proto.String(targetID), FromMe: proto.Bool(false)},
+		}},
+	})
+
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "message_revoke" || !ok {
+			t.Fatalf("expected message_revoke event, got %+v", evt)
+		}
+		if data["id"] != targetID {
+			t.Fatalf("revoked id = %v, want %s", data["id"], targetID)
+		}
+		if data["chatId"] != canonicalJID(chatJID) || data["from"] != canonicalJID(chatJID) {
+			t.Fatalf("revoke chat metadata = chatId %v from %v", data["chatId"], data["from"])
+		}
+		if data["author"] != canonicalJID(senderJID) || data["fromMe"] != false {
+			t.Fatalf("revoke sender metadata = author %v fromMe %v", data["author"], data["fromMe"])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for message_revoke event")
+	}
+}
+
+func TestCloseClosesSubscribersAndWaitsForContactSync(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+
+	bridge.mu.Lock()
+	bridge.connected = true
+	bridge.loggedIn = true
+	bridge.connGen = 1
+	bridge.mu.Unlock()
+
+	started := make(chan struct{})
+	bridge.fetchContactsFn = func(syncCtx context.Context, fullSync bool) error {
+		close(started)
+		<-syncCtx.Done()
+		return syncCtx.Err()
+	}
+	bridge.startSyncContacts(bridge.ctx, 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("contact sync did not start")
+	}
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- bridge.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on contact sync or subscriber")
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expected subscriber channel to be closed on Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscriber channel was not closed on Close")
+	}
+}
+
 func TestLoopbackHostValidationAndIPv6Bind(t *testing.T) {
 	for _, allowed := range []string{"127.0.0.1", "localhost", "::1", "[::1]"} {
 		if !isLoopbackHost(allowed) {
