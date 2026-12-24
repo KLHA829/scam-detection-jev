@@ -263,7 +263,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=mask
       - name: smoke check mask worker image is PyTorch-free
         run: |
-          docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'auto'; print('mask runtime ok')"
+          docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'onnx'; print('mask runtime ok')"
           if docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import torch" 2>/dev/null; then
             echo "torch must not be installed in the runtime-only mask image" >&2
             exit 1
