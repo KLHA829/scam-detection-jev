@@ -1310,6 +1310,191 @@ class OnnxRuntimeSettingsTests(unittest.TestCase):
             self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
 
 
+class OnnxOnlyServingTests(unittest.TestCase):
+    def test_importing_worker_without_torch_succeeds(self):
+        import subprocess
+
+        script = "\n".join(
+            [
+                "import builtins, sys",
+                "real_import = builtins.__import__",
+                "def guarded(name, *args, **kwargs):",
+                "    if name.split('.', 1)[0] in {'torch', 'transformers', 'jevlike'}:",
+                "        raise ModuleNotFoundError(\"No module named 'torch'\", name='torch')",
+                "    return real_import(name, *args, **kwargs)",
+                "builtins.__import__ = guarded",
+                "import jevlike_serve as serve",
+                "assert 'torch' not in sys.modules",
+                "assert serve.resolve_backend() == 'auto'",
+                "assert isinstance(serve._onnx_deps_available(), bool)",
+                "print('ok')",
+            ]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
+    def test_pre_exported_onnx_cache_loads_without_importing_torch(self):
+        import builtins
+        import types
+
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 8,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                real_import = builtins.__import__
+
+                def no_torch_import(name, *args, **kwargs):
+                    if name.split(".", 1)[0] in {"torch", "transformers", "jevlike"}:
+                        raise AssertionError(f"ONNX path imported {name}")
+                    return real_import(name, *args, **kwargs)
+
+                tokenizer_stub = types.SimpleNamespace(pad_token_id=0, padding_side="right")
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ENCODER": encoder_id,
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=tokenizer_stub),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                ):
+                    serve.load_runtime()
+            self.assertEqual(serve._BACKEND, "onnx")
+            self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+            self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+    def test_missing_onnx_cache_without_torch_reports_actionable_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertNotIn("No module named 'torch'", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+
 class OnnxMaskHeadParityTests(unittest.TestCase):
     def setUp(self):
         try:

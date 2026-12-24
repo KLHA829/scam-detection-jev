@@ -205,8 +205,21 @@ def _trim_malloc_after_batch(window_count: int) -> None:
         _trim_malloc()
 
 
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _onnx_deps_available() -> bool:
-    return all(importlib.util.find_spec(name) is not None for name in ("onnxruntime", "tokenizers", "numpy"))
+    return all(_module_available(name) for name in ("onnxruntime", "tokenizers", "numpy"))
+
+
+def _missing_onnx_export_deps() -> list[str]:
+    return [name for name in ("torch", "transformers", "onnx") if not _module_available(name)]
 
 
 def _encoder_cache_dir(cache_dir: Path, encoder_id: str) -> Path:
@@ -594,6 +607,13 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         )
     )
     if not cache_ready:
+        missing = _missing_onnx_export_deps()
+        if missing:
+            raise RuntimeError(
+                f"ONNX cache is not ready at {cache_dir} and export dependencies are missing "
+                f"({', '.join(missing)}). Mount pre-exported ONNX artifacts in "
+                "JEVLIKE_ONNX_CACHE_DIR, or install requirements-onnx.txt to export on first run."
+            )
         summary = _run_onnx_export(path, cache_dir)
         encoder = summary.get("encoder_id") or encoder
         cache_encoder_id = str(summary.get("encoder_cache_id") or cache_encoder_id)
@@ -974,6 +994,12 @@ def load_runtime() -> None:
                 raise
             print(f"[WARN] ONNX backend unavailable; falling back to PyTorch: {exc}", file=sys.stderr, flush=True)
     if runtime is None:
+        if not _module_available("torch"):
+            raise RuntimeError(
+                "PyTorch is not installed. Install requirements-onnx.txt (or requirements.txt) "
+                "for the PyTorch backend, or serve pre-exported ONNX artifacts with "
+                "requirements-onnx-runtime.txt and JEVLIKE_BACKEND=onnx."
+            )
         runtime = _load_torch_runtime(path, device_name, threads)
 
     _ENCODER = runtime["encoder"]

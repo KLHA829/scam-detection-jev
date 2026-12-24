@@ -1,0 +1,7 @@
+# Runtime-only dependencies for serving pre-exported ONNX artifacts.
+# Lightweight CPU inference without the heavyweight training/export stack.
+# Export the ONNX cache once on a dev machine with requirements-onnx.txt.
+#   pip install -r requirements-onnx-runtime.txt
+onnxruntime==1.32.0
+tokenizers==0.23.1
+numpy==2.4.2
