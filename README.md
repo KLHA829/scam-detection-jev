@@ -92,6 +92,7 @@ node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
 npm test                          # Offline JS + Python unit/integration suite
 node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05  # HK scam benchmark against a live LLM
 npm run lint                      # ESLint
 ruff check .                      # Python Ruff lint
 npm run typecheck                 # TypeScript checkJs (--noEmit)
@@ -100,6 +101,18 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 ```
 
 `(cd wa-bridge && go vet ./... && go test ./...)` verifies the Go sidecar (`go test -race ./...` on Linux/macOS). For offline interactive UI testing without QR login, run `npm run mini-wa -- --with-bot --with-stub --isolated-env` and open `http://127.0.0.1:8787`.
+
+### Hong Kong scam evaluation benchmark
+
+[`fixtures/hk-scam-eval.json`](fixtures/hk-scam-eval.json) is a curated, PII-free corpus of 77 Hong Kong Cantonese scam and tricky-legit cases across fake carrier/customs/HKeToll alerts, bank/payment lookalikes and short/obfuscated links, Carousell/FPS refunds, investment and fake-relative scams, fake government/police messages, adversarial prompt-injection attempts, and legitimate clinic, delivery, bank, community, bargaining, and anti-scam-warning chats.
+
+Before prompt or model releases, configure `LLM_REVIEW_API_URL` and `LLM_REVIEW_MODEL` (plus a key if your provider needs one) and run the benchmark against the real model:
+
+```bash
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
+```
+
+`scripts/review-eval.js` reports **Recall**, **Precision**, **FPR**, **F1**, a per-category breakdown, and p50/p95 LLM latency. With `--llm live`, it exits non-zero when `--min-recall` or `--max-fpr` is missed; `--llm dry` and `--llm off` never enforce thresholds, so the offline CI payload check stays green. All personal identifiers, phone numbers, account numbers, and OTPs are synthetic; legitimate test cases intentionally reference real public HK official domains and public hotlines (`18222`).
 
 </details>
 
