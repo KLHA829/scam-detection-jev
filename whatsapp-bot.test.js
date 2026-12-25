@@ -1339,6 +1339,13 @@ describe('graceful shutdown and QR cleanup', () => {
         const list = listeners.get(event) || [];
         listeners.set(event, list.filter((item) => item !== fn));
       },
+      once(event, fn) {
+        const wrapped = (...args) => {
+          this.off(event, wrapped);
+          fn(...args);
+        };
+        this.on(event, wrapped);
+      },
       emit(event, ...args) {
         for (const fn of [...(listeners.get(event) || [])]) fn(...args);
       },
@@ -1625,5 +1632,77 @@ describe('graceful shutdown and QR cleanup', () => {
     assert.equal(fs.existsSync(outPath), false);
     assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
     assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+  });
+
+  it('keeps its signal listener attached while a transport once-listener runs during shutdown', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-coordinated-signal-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const events = [];
+    let listenersSeenByTransport = 0;
+    let standaloneExit = false;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {
+      signalTarget.once('SIGTERM', () => {
+        listenersSeenByTransport = signalTarget.listenerCount('SIGTERM');
+        if (listenersSeenByTransport === 0) standaloneExit = true;
+        events.push('transport-signal');
+      });
+    };
+    transport.destroy = async () => {
+      events.push('destroy-start');
+      await Promise.resolve();
+      events.push('destroy-end');
+    };
+
+    await main({
+      env: {
+        LLM_REVIEW_ENABLED: 'false',
+        WA_QR_OUT_PATH: outPath,
+        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+      },
+      maskClient: {
+        baseURL: 'http://mask.test',
+        async health() { return { ok: true, pii_mask: true }; },
+        async maskMessages() { return { messages: [{ spans: [] }] }; },
+      },
+      transport,
+      signalTarget,
+      stopWatcher: () => events.push('watcher-stop'),
+      shutdownTimeoutMs: 100,
+      onExit: (code) => {
+        events.push(`exit:${code}`);
+        assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+        assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+        resolveExit(code);
+      },
+    });
+
+    signalTarget.emit('SIGTERM');
+
+    await withTimeout(exited);
+    assert.equal(listenersSeenByTransport > 0, true);
+    assert.equal(standaloneExit, false);
+    assert.deepEqual(events, [
+      'watcher-stop',
+      'transport-signal',
+      'destroy-start',
+      'destroy-end',
+      'exit:0',
+    ]);
+    assert.equal(fs.existsSync(outPath), false);
   });
 });

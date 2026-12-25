@@ -1527,24 +1527,24 @@ async function main(options = {}) {
     const signalTarget = shouldInstallHandlers ? (options.signalTarget || process) : null;
     if (signalTarget) {
       const defaultOnExit = signalTarget === process ? (code) => process.exit(code) : undefined;
+      const exitHandler = options.onExit || defaultOnExit;
       const shutdown = createGracefulShutdown({
         transport,
         cleanup,
         stopWatcher,
         env,
         timeoutMs: options.shutdownTimeoutMs,
-        onExit: options.onExit || defaultOnExit,
+        onExit: (code) => {
+          removeSignalListeners();
+          if (typeof exitHandler === 'function') exitHandler(code);
+        },
       });
       const onTerm = () => {
-        removeSignalListeners();
         void shutdown('SIGTERM');
       };
       const onInt = () => {
-        removeSignalListeners();
         void shutdown('SIGINT');
       };
-      signalTarget.on('SIGTERM', onTerm);
-      signalTarget.on('SIGINT', onInt);
       removeSignalListeners = () => {
         const off = typeof signalTarget.off === 'function'
           ? signalTarget.off.bind(signalTarget)
@@ -1555,6 +1555,8 @@ async function main(options = {}) {
         off('SIGTERM', onTerm);
         off('SIGINT', onInt);
       };
+      signalTarget.on('SIGTERM', onTerm);
+      signalTarget.on('SIGINT', onInt);
     }
 
     await transport.initialize();
