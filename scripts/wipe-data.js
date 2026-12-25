@@ -7,9 +7,9 @@
  *
  * Dry-run by default: lists recognized runtime data files and deletes nothing.
  * Pass --confirm to remove them. Only allowlisted runtime files (and their
- * backups) at the top level of the target data directory are touched; source
- * code, .git/, models/, and data/malicious-hosts.json /
- * data/threat-feed-hosts.json are never touched.
+ * backups), QR pairing pages, and image-hash-inbox candidates inside the target
+ * data directory are touched; source code, .git/, models/, .env, and
+ * data/malicious-hosts.json / data/threat-feed-hosts.json are never touched.
  */
 
 const fs = require('fs');
@@ -27,7 +27,13 @@ const RUNTIME_PREFIXES = [
   'user-restored-chats.json',
 ];
 
-const QR_FILE_PATTERN = /^(?:wa-|wa-bridge-|whatsapp-)?qr\.(?:png|txt)$/i;
+const QR_FILE_PATTERN = /^(?:(?:wa-|wa-bridge-|whatsapp-)?qr\.(?:png|txt|html|svg)|[a-z0-9._-]+\.qr\.svg)(?:\.tmp)?$/i;
+const CANDIDATE_SUFFIX = '.candidate.json';
+const PROTECTED_DATA_FILES = new Set([
+  path.join('data', 'malicious-hosts.json'),
+  path.join('data', 'threat-feed-hosts.json'),
+]);
+const PROTECTED_BASENAMES = new Set(['.env', 'index.html', 'logo.svg']);
 
 /**
  * @param {string} name
@@ -39,6 +45,199 @@ function isRuntimeDataFile(name) {
   if (name.includes('.inbound.json')) return true;
   if (QR_FILE_PATTERN.test(name)) return true;
   return false;
+}
+
+/**
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isInboxCandidateFile(name) {
+  if (!name || typeof name !== 'string') return false;
+  const lower = name.toLowerCase();
+  if (lower.length > CANDIDATE_SUFFIX.length && lower.endsWith(CANDIDATE_SUFFIX)) return true;
+  if (lower.length > '.tmp'.length && lower.endsWith('.tmp')) return true;
+  return false;
+}
+
+/**
+ * @param {string} parent
+ * @param {string} child
+ * @returns {boolean}
+ */
+function isStrictlyInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/**
+ * @param {string} root
+ * @param {string} target
+ * @param {{ includeFinal?: boolean }} [options]
+ * @returns {boolean}
+ */
+function pathHasSymlink(root, target, { includeFinal = false } = {}) {
+  if (!isStrictlyInside(root, target)) return true;
+  const parts = path.relative(root, target).split(path.sep).filter(Boolean);
+  let current = root;
+  for (let i = 0; i < parts.length; i += 1) {
+    current = path.join(current, parts[i]);
+    if (i === parts.length - 1 && !includeFinal) continue;
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+/**
+ * @param {string} resolvedDir
+ * @param {string} target
+ * @returns {boolean}
+ */
+function isProtectedRelativePath(resolvedDir, target) {
+  const rel = path.relative(resolvedDir, target);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return true;
+  const parts = rel.split(path.sep);
+  if (parts.some((part) => part === '.git' || part === 'models')) return true;
+  if (PROTECTED_DATA_FILES.has(rel)) return true;
+  const base = parts[parts.length - 1];
+  if (PROTECTED_BASENAMES.has(base) || base.startsWith('.env.')) return true;
+  return false;
+}
+
+/**
+ * @param {string} resolvedDir
+ * @param {string | undefined} rawPath
+ * @returns {string[]}
+ */
+function resolveConfiguredQrFiles(resolvedDir, rawPath) {
+  const value = String(rawPath || '').trim();
+  if (!value) return [];
+  const candidates = [path.resolve(value)];
+  if (!path.isAbsolute(value)) {
+    const underDir = path.resolve(resolvedDir, value);
+    if (underDir !== candidates[0]) candidates.push(underDir);
+  }
+  const results = [];
+  for (const candidate of candidates) {
+    if (!isStrictlyInside(resolvedDir, candidate)) continue;
+    if (pathHasSymlink(resolvedDir, candidate)) continue;
+    if (isProtectedRelativePath(resolvedDir, candidate)) continue;
+    const base = path.basename(candidate);
+    if (!QR_FILE_PATTERN.test(base) && !/\.(?:html?|svg|png|txt)(?:\.tmp)?$/i.test(base)) continue;
+    let stat;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (!stat.isFile() && !stat.isSymbolicLink()) continue;
+    results.push(path.relative(resolvedDir, candidate));
+  }
+  return results;
+}
+
+/**
+ * @param {string} resolvedDir
+ * @param {NodeJS.ProcessEnv | undefined} env
+ * @returns {string[]}
+ */
+function resolveInboxDirs(resolvedDir, env) {
+  const dirs = new Set();
+  /** @param {string} candidate */
+  const addIfDir = (candidate) => {
+    if (!isStrictlyInside(resolvedDir, candidate)) return;
+    if (pathHasSymlink(resolvedDir, candidate, { includeFinal: true })) return;
+    if (isProtectedRelativePath(resolvedDir, candidate)) return;
+    let stat;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+    dirs.add(candidate);
+  };
+  addIfDir(path.join(resolvedDir, 'image-hash-inbox'));
+  const raw = String((env && env.IMAGE_HASH_INBOX) || '').trim();
+  if (raw) {
+    addIfDir(path.resolve(raw));
+    if (!path.isAbsolute(raw)) {
+      const underDir = path.resolve(resolvedDir, raw);
+      if (underDir !== path.resolve(raw)) addIfDir(underDir);
+    }
+  }
+  return [...dirs];
+}
+
+/**
+ * @param {string} resolvedDir
+ * @param {string} inboxDir
+ * @returns {string[]}
+ */
+function listInboxFiles(resolvedDir, inboxDir) {
+  const results = [];
+  /** @param {string} current */
+  const walk = (current) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile() || !isInboxCandidateFile(entry.name)) continue;
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      results.push(path.relative(resolvedDir, full));
+    }
+  };
+  walk(inboxDir);
+  return results;
+}
+
+/**
+ * @param {string} dir
+ * @returns {void}
+ */
+function pruneEmptyDirs(dir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'EACCES' || err.code === 'EPERM')) return;
+    throw err;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const child = path.join(dir, entry.name);
+    pruneEmptyDirs(child);
+    try {
+      fs.rmdirSync(child);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTEMPTY' || err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) continue;
+      throw err;
+    }
+  }
 }
 
 /**
@@ -72,10 +271,10 @@ function listRuntimeFiles(dir) {
 }
 
 /**
- * @param {{ dir?: string, confirm?: boolean }} [options]
+ * @param {{ dir?: string, confirm?: boolean, env?: NodeJS.ProcessEnv }} [options]
  * @returns {{ dir: string, confirm: boolean, dryRun: boolean, files: string[], removed: string[] }}
  */
-function wipeData({ dir = process.cwd(), confirm = false } = {}) {
+function wipeData({ dir = process.cwd(), confirm = false, env = process.env } = {}) {
   const resolvedDir = path.resolve(dir);
   const stat = (() => {
     try {
@@ -90,10 +289,16 @@ function wipeData({ dir = process.cwd(), confirm = false } = {}) {
   if (!stat.isDirectory()) {
     throw new Error(`target data directory is not a directory: ${resolvedDir}`);
   }
-  const files = listRuntimeFiles(resolvedDir);
+  const inboxDirs = resolveInboxDirs(resolvedDir, env);
+  const files = [
+    ...listRuntimeFiles(resolvedDir),
+    ...resolveConfiguredQrFiles(resolvedDir, env && env.WA_QR_OUT_PATH),
+    ...inboxDirs.flatMap((inboxDir) => listInboxFiles(resolvedDir, inboxDir)),
+  ];
+  const uniqueFiles = [...new Set(files)].sort();
   const removed = [];
   if (confirm) {
-    for (const name of files) {
+    for (const name of uniqueFiles) {
       const target = path.join(resolvedDir, name);
       try {
         fs.unlinkSync(target);
@@ -103,8 +308,12 @@ function wipeData({ dir = process.cwd(), confirm = false } = {}) {
         throw err;
       }
     }
+    for (const inboxDir of inboxDirs) {
+      const removedFromInbox = removed.some((name) => isStrictlyInside(inboxDir, path.join(resolvedDir, name)));
+      if (removedFromInbox) pruneEmptyDirs(inboxDir);
+    }
   }
-  return { dir: resolvedDir, confirm, dryRun: !confirm, files, removed };
+  return { dir: resolvedDir, confirm, dryRun: !confirm, files: uniqueFiles, removed };
 }
 
 /**
@@ -143,9 +352,10 @@ function parseArgs(argv) {
 const HELP_TEXT = [
   'Usage: npm run wipe-data -- [--dir <path>] [--confirm]',
   '',
-  'Lists local runtime/PII files by default (dry run, deletes nothing).',
+  'Lists local runtime/PII files (including QR pairing pages and',
+  'image-hash-inbox candidates) by default (dry run, deletes nothing).',
   'Pass --confirm to delete them. Never touches source code, .git/, models/,',
-  'data/malicious-hosts.json, or data/threat-feed-hosts.json.',
+  '.env, data/malicious-hosts.json, or data/threat-feed-hosts.json.',
 ].join('\n');
 
 /**
@@ -191,7 +401,9 @@ if (require.main === module) {
 
 module.exports = {
   RUNTIME_PREFIXES,
+  QR_FILE_PATTERN,
   isRuntimeDataFile,
+  isInboxCandidateFile,
   listRuntimeFiles,
   wipeData,
   parseArgs,
