@@ -783,6 +783,119 @@ class HighPrecisionVerifierTests(unittest.TestCase):
                 self.assertEqual(serve._finalize_mask_spans(text, []), [])
 
 
+class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
+    def test_finalize_masks_live_cue_gated_otps_without_model_spans(self):
+        for text, code in (
+            ("你嘅驗證碼係 839201，千祈唔好話畀人知", "839201"),
+            ("一次性密碼：482910", "482910"),
+            ("短訊密碼 739104", "739104"),
+            ("Your OTP is 654321", "654321"),
+            ("verification code: 918273", "918273"),
+            ("one-time passcode 551203", "551203"),
+        ):
+            with self.subTest(text=text):
+                spans = serve._finalize_mask_spans(text, [])
+                covered = [
+                    (text[span["start"] : span["end"]], span["label"])
+                    for span in spans
+                ]
+                self.assertIn((code, "otp"), covered)
+                self.assertNotIn("驗證碼", _covered(text, spans))
+                self.assertNotIn("密碼", _covered(text, spans))
+
+    def test_finalize_does_not_false_mask_non_otp_numbers(self):
+        for text in (
+            "promo code 2026",
+            "error code 4040",
+            "訂單編號：123456",
+            "驗證碼唔好畀人。金額 5000 元",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+    def test_hk_institution_lures_clear_in_prose_but_stay_masked_in_urls(self):
+        import pii_mask_head as mh
+
+        terms = (
+            "滙豐",
+            "匯豐",
+            "恒生",
+            "恆生",
+            "中銀",
+            "中银",
+            "渣打",
+            "星展",
+            "花旗",
+            "東亞",
+            "东亚",
+            "八達通",
+            "八达通",
+            "支付寶",
+            "支付宝",
+            "順豐",
+            "顺丰",
+            "易通行",
+            "香港郵政",
+            "香港邮政",
+            "警察",
+            "警務處",
+            "警务处",
+            "反詐騙協調中心",
+            "反诈骗协调中心",
+            "海關",
+            "海关",
+            "入境處",
+            "入境处",
+            "稅務局",
+            "税务局",
+            "衛生署",
+            "衞生署",
+            "卫生署",
+            "醫管局",
+            "医管局",
+            "金管局",
+            "廉政公署",
+            "HSBC",
+            "BOCHK",
+            "DBS",
+            "HKMA",
+            "AlipayHK",
+            "Octopus",
+            "Carousell",
+        )
+        for term in terms:
+            text = (
+                f"呢度係 {term} 通知你"
+                if term.isascii()
+                else f"呢度係{term}銀行通知你"
+            )
+            start = text.index(term)
+            flags = [False] * len(text)
+            for index in range(start, start + len(term)):
+                flags[index] = True
+            out = mh.clear_lure_chars(text, list(flags))
+            spans = serve._finalize_mask_spans(
+                text,
+                [{"start": start, "end": start + len(term), "label": "model"}],
+            )
+            with self.subTest(term=term):
+                self.assertFalse(any(out[start : start + len(term)]), term)
+                self.assertNotIn(term, _covered(text, spans))
+
+        for text, term in (
+            ("睇 hsbc-secure.com 更新資料", "hsbc"),
+            ("HSBC.verify.biz", "HSBC"),
+            ("user@hsbc-fake.com", "hsbc"),
+            ("登入 https://hsbc-fake.com/login", "hsbc"),
+            ("myhsbc123", "hsbc"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertTrue(all(out[pos : pos + len(term)]), text)
+
+
 class MaskSpanTests(unittest.TestCase):
     def test_span_helpers_stay_importable_from_jevlike_serve(self):
         import mask_spans

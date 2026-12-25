@@ -572,6 +572,28 @@ _ACCOUNT_CUE_RE = re.compile(
     re.I,
 )
 
+_OTP_CUE = (
+    r"(?:驗證碼|验证码|一次性密碼|一次性密码|短訊密碼|短信密码|認證碼|认证码"
+    r"|動態密碼|动态密码|安全碼|安全码|交易密碼|交易密码|登入密碼|登录密码"
+    r"|密碼|密码"
+    r"|"
+    + _W_BEFORE
+    + r"(?:otp|passcode|verification\s+code|security\s+code|login\s+code"
+    r"|auth(?:entication)?\s+code|one[- ]time\s+(?:pass)?code|2fa\s+code|sms\s+code)"
+    + _W_AFTER
+    + r")"
+)
+_OTP_CUE_RE = re.compile(
+    _OTP_CUE
+    + r"[^0-9\n。！？!?；;，,]{0,16}?"
+    + r"(?<![0-9])([0-9]{4,8})(?![0-9])",
+    re.I,
+)
+_OTP_UNIT_AFTER_RE = re.compile(
+    r"[ \t]*(?:年|月|日|元|蚊|圓|圆|幣|币|HKD|USD|RMB|CNY|\$|%)",
+    re.I,
+)
+
 _CARD_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9_+])(?:[0-9][ -]?){12,18}[0-9](?![0-9A-Za-z_])"
 )
@@ -635,6 +657,23 @@ def _find_high_precision_spans_folded(folded: str) -> list[dict]:
             digits = re.sub(r"[^0-9]", "", match.group(1))
             if 8 <= len(digits) <= 18:
                 _add_span(spans, match.start(1), match.end(1), "account")
+
+    for match in _OTP_CUE_RE.finditer(folded):
+        digits = match.group(1)
+        start, end = match.start(1), match.end(1)
+        if _OTP_UNIT_AFTER_RE.match(folded, end):
+            continue
+        if _NUMERIC_DATE_TOKEN_RE.fullmatch(digits):
+            continue
+        if any(
+            date.start() < end and start < date.end()
+            for date in _NUMERIC_DATE_TOKEN_RE.finditer(folded)
+        ):
+            continue
+        prefix = folded[max(0, start - 48) : start]
+        if _CARD_REJECT_CONTEXT_RE.search(prefix) or _ORDER_CONTEXT_RE.search(prefix):
+            continue
+        _add_span(spans, start, end, "otp")
 
     for match in _CARD_CANDIDATE_RE.finditer(folded):
         if not is_valid_luhn_card(match.group(0)):
