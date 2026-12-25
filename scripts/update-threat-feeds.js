@@ -142,6 +142,8 @@ const LEGIT_PLATFORM_HOSTS = new Set([
   'tiny.cc',
   's.id',
   'v.gd',
+  'flowcode.com',
+  'scanned.page',
 ]);
 
 const SHARED_HOSTS = new Set([
@@ -561,23 +563,46 @@ const ALL_SOURCE_IDS = SOURCE_DEFINITIONS.map((source) => source.id);
 function parseEnabledSources(raw) {
   if (!raw || !String(raw).trim()) return new Set(ALL_SOURCE_IDS);
   const known = new Set(ALL_SOURCE_IDS);
-  const selected = String(raw)
+  const requested = String(raw)
     .split(',')
     .map((id) => id.trim().toLowerCase())
-    .filter((id) => known.has(id));
-  return new Set(selected.length ? selected : ALL_SOURCE_IDS);
+    .filter(Boolean);
+  if (!requested.length) return new Set(ALL_SOURCE_IDS);
+  const unknown = [...new Set(requested.filter((id) => !known.has(id)))];
+  if (unknown.length) {
+    throw new Error(
+      `unknown THREAT_FEED_SOURCES value(s): ${unknown.join(', ')} ` +
+        `(valid sources: ${ALL_SOURCE_IDS.join(', ')})`,
+    );
+  }
+  return new Set(requested);
+}
+
+function parseCliArgs(argv) {
+  let outPath = null;
+  let allowPartial = false;
+  for (const arg of argv) {
+    if (arg === '--allow-partial') allowPartial = true;
+    else if (!arg.startsWith('--') && !outPath) outPath = arg;
+  }
+  return { outPath, allowPartial };
 }
 
 async function updateThreatFeeds(options = {}) {
   const env = options.env || process.env;
   const fetchImpl = options.fetchImpl || fetch;
   const maxHosts = positiveInt(env.THREAT_FEED_MAX_HOSTS, DEFAULT_MAX_HOSTS);
-  const outPath = options.outPath || process.argv[2] || env.THREAT_FEED_HOSTS_OUT || DEFAULT_OUT;
+  const cli = parseCliArgs(options.argv || process.argv.slice(2));
+  const outPath =
+    options.outPath || cli.outPath || env.THREAT_FEED_HOSTS_OUT || DEFAULT_OUT;
+  const allowPartial =
+    options.allowPartial === undefined ? cli.allowPartial : Boolean(options.allowPartial);
   const log = options.log || ((message) => process.stdout.write(`${message}\n`));
   const warn = options.warn || ((message) => process.stderr.write(`${message}\n`));
   const enabled = parseEnabledSources(env.THREAT_FEED_SOURCES);
   const sourceResults = [];
   const metadata = [];
+  const failedSources = [];
 
   for (const def of SOURCE_DEFINITIONS) {
     if (!enabled.has(def.id)) continue;
@@ -603,9 +628,16 @@ async function updateThreatFeeds(options = {}) {
       });
       entry.fetched = hosts.length;
       sourceResults.push({ id: def.id, hosts });
-      log(`${def.id}: ${hosts.length} safe hosts`);
+      if (!hosts.length) {
+        entry.error = 'returned zero usable hosts';
+        failedSources.push(def.id);
+        warn(`update-threat-feeds: ${def.id} failed: ${entry.error}`);
+      } else {
+        log(`${def.id}: ${hosts.length} safe hosts`);
+      }
     } catch (err) {
       entry.error = err && err.message ? err.message : String(err);
+      failedSources.push(def.id);
       warn(`update-threat-feeds: ${def.id} failed: ${entry.error}`);
     }
     metadata.push(entry);
@@ -618,6 +650,16 @@ async function updateThreatFeeds(options = {}) {
   if (!merged.hosts.length) {
     throw new Error('feed produced zero hosts; refusing to write');
   }
+  if (failedSources.length && !allowPartial) {
+    const detail = metadata
+      .filter((entry) => failedSources.includes(entry.id))
+      .map((entry) => `${entry.id}: ${entry.error}`)
+      .join('; ');
+    throw new Error(
+      `threat-feed source(s) failed: ${detail}; refusing to write partial snapshot ` +
+        '(pass --allow-partial to override)',
+    );
+  }
   for (const entry of metadata) {
     entry.included = merged.includedById.get(entry.id) || 0;
   }
@@ -626,6 +668,7 @@ async function updateThreatFeeds(options = {}) {
     generated_at: new Date().toISOString(),
     source: `merged offline threat feeds (${used.join(', ')})`,
     sources: metadata,
+    failed_sources: failedSources,
     count: merged.hosts.length,
     hosts: merged.hosts,
   };
@@ -658,6 +701,8 @@ module.exports = {
   mergeThreatFeeds,
   atomicWriteJson,
   updateThreatFeeds,
+  parseEnabledSources,
+  parseCliArgs,
   parseCsvLine,
   normalizeFeedHost,
   SHARED_HOSTS,

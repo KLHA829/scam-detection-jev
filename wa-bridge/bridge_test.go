@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -5207,5 +5208,149 @@ func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
 	}
 	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
 		t.Fatalf("SendPoll = %q with nil error, want an error when the poll was sent without its saved options' ID", pollID)
+	}
+}
+
+type blockingContactStore struct {
+	store.ContactStore
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+}
+
+func (s *blockingContactStore) PutContactName(ctx context.Context, user types.JID, fullName, firstName string) error {
+	s.mu.Lock()
+	s.calls++
+	first := s.calls == 1
+	s.mu.Unlock()
+	if first {
+		close(s.started)
+		<-s.release
+	}
+	return s.ContactStore.PutContactName(ctx, user, fullName, firstName)
+}
+
+func TestWatchParentStdinSignalsOnEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, w := io.Pipe()
+	fired := make(chan struct{}, 1)
+	done := watchParentStdin(ctx, r, func() { fired <- struct{}{} })
+	select {
+	case <-fired:
+		t.Fatal("stdin EOF callback fired while the pipe was still open")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("stdin EOF callback did not fire after the writer closed")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin did not finish after EOF")
+	}
+}
+
+func TestWatchParentStdinIgnoresEOFAfterCancelAndNilReader(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r, w := io.Pipe()
+	fired := make(chan struct{}, 1)
+	cancel()
+	done := watchParentStdin(ctx, r, func() { fired <- struct{}{} })
+	_ = w.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin did not finish after EOF with a cancelled context")
+	}
+	select {
+	case <-fired:
+		t.Fatal("stdin EOF callback fired after the context was cancelled")
+	default:
+	}
+	nilFired := false
+	nilDone := watchParentStdin(context.Background(), nil, func() { nilFired = true })
+	select {
+	case <-nilDone:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin(nil) did not return a closed channel")
+	}
+	if nilFired {
+		t.Fatal("watchParentStdin(nil) must not call onEOF")
+	}
+}
+
+func TestCloseInternalDrainsInFlightClientEvents(t *testing.T) {
+	st := newLoggedInTestBridge(t, context.Background())
+	cli := st.currentClient()
+	blocking := &blockingContactStore{
+		ContactStore: cli.Store.Contacts,
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	cli.Store.Contacts = blocking
+	lidJID := types.NewJID("555000778", types.HiddenUserServer)
+	evt := &events.AppState{
+		Index: []string{appstate.IndexLIDContact, lidJID.String()},
+		SyncActionValue: &waSyncAction.SyncActionValue{
+			LidContactAction: &waSyncAction.LidContactAction{
+				FullName:  proto.String("In Flight"),
+				FirstName: proto.String("In Flight"),
+			},
+		},
+	}
+	go st.dispatchClientEvent(cli, evt)
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight client event did not start")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- st.Close() }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st.mu.RLock()
+		closing := st.closing
+		st.mu.RUnlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closing flag was not set")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st.dispatchClientEvent(cli, evt)
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned %v while a client event was still in flight", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	st.store.stmtsMu.Lock()
+	storeClosed := st.store.closed
+	st.store.stmtsMu.Unlock()
+	if storeClosed {
+		t.Fatal("store closed before the in-flight event finished")
+	}
+	close(blocking.release)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not finish after the event drained")
+	}
+	blocking.mu.Lock()
+	calls := blocking.calls
+	blocking.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("contact store called %d times, want 1; events dispatched after closing must be ignored", calls)
 	}
 }
