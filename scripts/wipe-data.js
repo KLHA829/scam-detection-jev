@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// @ts-check
+'use strict';
+
+/**
+ * Safe local runtime/PII wipe CLI.
+ *
+ * Dry-run by default: lists recognized runtime data files and deletes nothing.
+ * Pass --confirm to remove them. Only allowlisted runtime files (and their
+ * backups) at the top level of the target data directory are touched; source
+ * code, .git/, models/, and data/malicious-hosts.json /
+ * data/threat-feed-hosts.json are never touched.
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const RUNTIME_PREFIXES = [
+  'wa-bridge.db',
+  'wa-bridge-cursor.json',
+  'blocks.jsonl',
+  'recent-context.json',
+  'review-queue.json',
+  'operator-mode.json',
+  'llm-review-cooldown.json',
+  'bot-contact-names.json',
+  'user-restored-chats.json',
+];
+
+const QR_FILE_PATTERN = /^(?:wa-|wa-bridge-|whatsapp-)?qr\.(?:png|txt)$/i;
+
+/**
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isRuntimeDataFile(name) {
+  if (!name || typeof name !== 'string') return false;
+  if (RUNTIME_PREFIXES.some((prefix) => name === prefix || name.startsWith(prefix))) return true;
+  if (name.includes('.inbound.json')) return true;
+  if (QR_FILE_PATTERN.test(name)) return true;
+  return false;
+}
+
+/**
+ * @param {string} dir
+ * @returns {string[]} sorted runtime file basenames in dir (non-recursive)
+ */
+function listRuntimeFiles(dir) {
+  const resolved = path.resolve(dir);
+  let entries;
+  try {
+    entries = fs.readdirSync(resolved, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error(`target data directory not found: ${resolved}`, { cause: err });
+    }
+    throw err;
+  }
+  const names = [];
+  for (const entry of entries) {
+    if (!isRuntimeDataFile(entry.name)) continue;
+    if (entry.isDirectory()) continue;
+    let stat;
+    try {
+      stat = fs.lstatSync(path.join(resolved, entry.name));
+    } catch {
+      continue;
+    }
+    if (stat.isFile() || stat.isSymbolicLink()) names.push(entry.name);
+  }
+  return names.sort();
+}
+
+/**
+ * @param {{ dir?: string, confirm?: boolean }} [options]
+ * @returns {{ dir: string, confirm: boolean, dryRun: boolean, files: string[], removed: string[] }}
+ */
+function wipeData({ dir = process.cwd(), confirm = false } = {}) {
+  const resolvedDir = path.resolve(dir);
+  const stat = (() => {
+    try {
+      return fs.statSync(resolvedDir);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        throw new Error(`target data directory not found: ${resolvedDir}`, { cause: err });
+      }
+      throw err;
+    }
+  })();
+  if (!stat.isDirectory()) {
+    throw new Error(`target data directory is not a directory: ${resolvedDir}`);
+  }
+  const files = listRuntimeFiles(resolvedDir);
+  const removed = [];
+  if (confirm) {
+    for (const name of files) {
+      const target = path.join(resolvedDir, name);
+      try {
+        fs.unlinkSync(target);
+        removed.push(name);
+      } catch (err) {
+        if (err && err.code === 'ENOENT') continue;
+        throw err;
+      }
+    }
+  }
+  return { dir: resolvedDir, confirm, dryRun: !confirm, files, removed };
+}
+
+/**
+ * @param {string[]} argv
+ * @returns {{ dir: string, confirm: boolean, help: boolean }}
+ */
+function parseArgs(argv) {
+  let dir = null;
+  let confirm = false;
+  let help = false;
+  const args = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--confirm') {
+      confirm = true;
+    } else if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--dir') {
+      const next = args[i + 1];
+      if (!next || next.startsWith('-')) throw new Error('--dir requires a directory path');
+      dir = next;
+      i += 1;
+    } else if (arg.startsWith('--dir=')) {
+      const value = arg.slice('--dir='.length);
+      if (!value) throw new Error('--dir requires a directory path');
+      dir = value;
+    } else if (!arg.startsWith('-') && dir == null) {
+      dir = arg;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return { dir: path.resolve(dir || process.cwd()), confirm, help };
+}
+
+const HELP_TEXT = [
+  'Usage: npm run wipe-data -- [--dir <path>] [--confirm]',
+  '',
+  'Lists local runtime/PII files by default (dry run, deletes nothing).',
+  'Pass --confirm to delete them. Never touches source code, .git/, models/,',
+  'data/malicious-hosts.json, or data/threat-feed-hosts.json.',
+].join('\n');
+
+/**
+ * @param {string[]} [argv]
+ * @param {{ log?: (line: string) => void }} [io]
+ * @returns {number}
+ */
+function main(argv = process.argv.slice(2), io = console) {
+  const log = io && typeof io.log === 'function' ? io.log : console.log;
+  const opts = parseArgs(argv);
+  if (opts.help) {
+    log(HELP_TEXT);
+    return 0;
+  }
+  const result = wipeData({ dir: opts.dir, confirm: opts.confirm });
+  if (!opts.confirm) {
+    if (!result.files.length) {
+      log(`No local runtime data files found in ${result.dir}.`);
+    } else {
+      log(`Dry run in ${result.dir}: no files deleted. Re-run with --confirm to delete:`);
+      for (const file of result.files) log(`  ${path.join(result.dir, file)}`);
+    }
+    log('Run `npm run wipe-data -- --confirm` to delete these files.');
+    return 0;
+  }
+  if (!result.removed.length) {
+    log(`No local runtime data files found to delete in ${result.dir}.`);
+  } else {
+    log(`Deleted ${result.removed.length} local runtime data file(s) from ${result.dir}:`);
+    for (const file of result.removed) log(`  ${path.join(result.dir, file)}`);
+  }
+  return 0;
+}
+
+if (require.main === module) {
+  try {
+    process.exitCode = main();
+  } catch (err) {
+    console.error(`wipe-data: ${err && err.message ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+}
+
+module.exports = {
+  RUNTIME_PREFIXES,
+  isRuntimeDataFile,
+  listRuntimeFiles,
+  wipeData,
+  parseArgs,
+  HELP_TEXT,
+  main,
+};

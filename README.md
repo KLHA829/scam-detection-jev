@@ -10,7 +10,7 @@ Protects WhatsApp users—especially elderly users for whom false blocks carry e
 - **Fail-Closed Local Masking (Not Zero-PII):** Replaces detected names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally before outbound LLM calls; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action. Because neural masking can miss unlabelled details or over-mask ambiguous names/brands (e.g. `我係周大福`), treat masking as risk reduction rather than a zero-PII guarantee.
 - **Ask-First Safe Default & Status Screen:** Before the owner answers setup, the bot stays ask-first (warning-only, no auto-archive or auto-block). Owners can tap **睇檢查狀態** (or send `狀態` / `status`) to see whether WhatsApp is connected, when a real message was last checked successfully, and whether messages may have been missed — no alert does not mean safe.
 - **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
-- **Low-RAM & ARM64 Optimized:** Multi-stage Docker image caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the Python worker defaults to exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=auto`) for Raspberry Pi 4+ / ARM64.
+- **Low-RAM & ARM64 Optimized:** Multi-stage [`Dockerfile`](Dockerfile) caps the Node.js heap at `256 MB` (`NODE_OPTIONS=--max-old-space-size=256`), `wa-bridge` enforces a `64MiB` Go GC soft limit, and the PyTorch-free ONNX mask worker ([`Dockerfile.mask`](Dockerfile.mask) + [`requirements-onnx-runtime.txt`](requirements-onnx-runtime.txt)) runs exact-FP32 ONNX Runtime on CPU (`JEVLIKE_BACKEND=onnx`) for Raspberry Pi 4+ / ARM64. One-command deployment: [`docker-compose.yml`](docker-compose.yml).
 
 ---
 
@@ -92,6 +92,7 @@ node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
 npm test                          # Offline JS + Python unit/integration suite
 node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05  # HK scam benchmark against a live LLM
 npm run lint                      # ESLint
 ruff check .                      # Python Ruff lint
 npm run typecheck                 # TypeScript checkJs (--noEmit)
@@ -100,6 +101,18 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 ```
 
 `(cd wa-bridge && go vet ./... && go test ./...)` verifies the Go sidecar (`go test -race ./...` on Linux/macOS). For offline interactive UI testing without QR login, run `npm run mini-wa -- --with-bot --with-stub --isolated-env` and open `http://127.0.0.1:8787`.
+
+### Hong Kong scam evaluation benchmark
+
+[`fixtures/hk-scam-eval.json`](fixtures/hk-scam-eval.json) is a curated, PII-free corpus of 77 Hong Kong Cantonese scam and tricky-legit cases across fake carrier/customs/HKeToll alerts, bank/payment lookalikes and short/obfuscated links, Carousell/FPS refunds, investment and fake-relative scams, fake government/police messages, adversarial prompt-injection attempts, and legitimate clinic, delivery, bank, community, bargaining, and anti-scam-warning chats.
+
+Before prompt or model releases, configure `LLM_REVIEW_API_URL` and `LLM_REVIEW_MODEL` (plus a key if your provider needs one) and run the benchmark against the real model:
+
+```bash
+npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
+```
+
+`scripts/review-eval.js` reports **Recall**, **Precision**, **FPR**, **F1**, a per-category breakdown, and p50/p95 LLM latency. With `--llm live`, it exits non-zero when `--min-recall` or `--max-fpr` is missed; `--llm dry` and `--llm off` never enforce thresholds, so the offline CI payload check stays green. All personal identifiers, phone numbers, account numbers, and OTPs are synthetic; legitimate test cases intentionally reference real public HK official domains and public hotlines (`18222`).
 
 </details>
 
@@ -114,6 +127,8 @@ npm run test:e2e:mini-wa          # Mini-WhatsApp sandbox E2E (no QR login)
 Before starting the bot, set `LLM_REVIEW_API_URL` to your chosen OpenAI-compatible HTTP(S) endpoint, select `LLM_REVIEW_MODEL` and supply a key if your provider requires one. The example leaves the endpoint blank. The owner can still save a handling preference when screening is off or unavailable.
 
 In WhatsApp self-chat, tap **睇檢查狀態** or type **狀態** or **status**. The reply shows the handling preference and the last successful check in Hong Kong time. A check counts only after an incoming message passes local masking and gets a usable verdict at the configured minimum confidence. Skipped, uncertain and failed reviews cannot establish readiness.
+
+In WhatsApp self-chat, type **暫停** (or **pause**) or tap **暫停自動處理** in the menu to pause all automatic archives, blocks, labels, and label clears. While paused, **狀態** / **status** shows the paused state; type **恢復** (or **resume**) or tap **恢復自動處理** to resume. The paused state persists across restarts.
 
 When masking or review fails, the bot sends one notice and reports the affected interval on the next successful check. It retries failed notices while connected. These observations stay in memory for the linked session. During quiet periods the last check can be old, and a stopped bot cannot send self-chat updates.
 
@@ -133,7 +148,8 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-onnx.txt   # Raspberry Pi / Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
+# Full export/dev path (torch + ONNX export); for runtime-only ONNX serving without torch use requirements-onnx-runtime.txt.
+python -m pip install -r requirements-onnx.txt   # Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
 npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
 scripts/download_pii_mask_ckpt.sh
@@ -151,12 +167,45 @@ npm start
 
 Scan the QR code on first run. Session keys live in `wa-bridge.db` (gitignored); keep it across restarts to avoid re-scanning or logging out. `scripts/download_pii_mask_ckpt.sh` downloads `models/jevlike_hf_pii_mask.pt` and verifies its SHA-256 (see [models/README.md](models/README.md)); alternatively export `JEVLIKE_MASK_CKPT` in the worker shell (`jevlike_serve.py` does not read `.env`). Set `JEVLIKE_DEVICE=cuda` only with a compatible NVIDIA GPU.
 
+Requirements files: `requirements.txt` is for the PyTorch path; `requirements-onnx.txt` adds `onnxruntime`/`onnx` for first-run ONNX export/dev. Neither file installs PyTorch: install CPU PyTorch separately first from the CPU index URL (`python -m pip install torch --index-url https://download.pytorch.org/whl/cpu`). `requirements-onnx-runtime.txt` is the PyTorch-free runtime (`onnxruntime`, `tokenizers`, `numpy`) for serving pre-exported ONNX artifacts.
+
 </details>
 
 <details>
-<summary>Docker (ARM64 / amd64, 256 MB Node heap cap)</summary>
+<summary>Docker Compose (one command: bot + PyTorch-free ONNX mask worker)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+[`docker-compose.yml`](docker-compose.yml) starts both `mask-worker` ([`Dockerfile.mask`](Dockerfile.mask), `python:3.12-slim`, non-root, `requirements-onnx-runtime.txt`, **no PyTorch**) and `whatsapp-bot` ([`Dockerfile`](Dockerfile)) on a private bridge network. It shares `.env`, waits for the worker healthcheck (`ok` + `pii_mask`), restarts `unless-stopped`, caps memory (`1536m` worker, `512m` bot), and keeps persistent named volumes `bot-data:/data`, `mask-models:/models`, and `mask-cache:/cache`.
+
+1. Configure `.env` with `LLM_REVIEW_API_URL`, `LLM_REVIEW_MODEL`, and a non-empty `JEVLIKE_API_KEY` (required because the worker binds non-loopback inside Compose).
+2. One-time seed the `/models` checkpoint and pre-exported `/cache` ONNX artifacts (export on a dev host using `requirements-onnx.txt`, see [models/README.md](models/README.md)):
+
+   ```bash
+   scripts/download_pii_mask_ckpt.sh
+   python scripts/export_pii_mask_onnx.py --checkpoint models/jevlike_hf_pii_mask.pt --cache-dir ./onnx-cache
+   docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'cat > /models/jevlike_hf_pii_mask.pt' < models/jevlike_hf_pii_mask.pt
+   tar -C onnx-cache -cf - . | docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'tar -C /cache -xf -'
+   ```
+
+3. Start both containers:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   On first pairing, logs show the terminal ASCII QR plus a private (`0600`) self-contained HTML QR page at `/data/qr.html` (`WA_QR_OUT_PATH` default in Compose; removed automatically once `ready` fires). Copy it out and open it in a local browser on loopback:
+
+   ```bash
+   docker compose cp whatsapp-bot:/data/qr.html ./qr.html
+   ```
+
+   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
+
+</details>
+
+<details>
+<summary>Docker (standalone bot image, ARM64 / amd64, 256 MB Node heap cap)</summary>
+
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
 
 ```bash
 docker build -t scam-detection-jev .
@@ -164,11 +213,14 @@ mkdir -p wa-data
 docker run --rm -it \
   --env-file .env \
   -e JEVLIKE_BASE_URL=http://host.docker.internal:8766 \
+  -e WA_QR_OUT_PATH=/data/qr.html \
   -v "$(pwd)/wa-data:/data" \
   scam-detection-jev
 ```
 
-Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs to scan the QR code.
+Ensure host permissions on `./wa-data` allow user `node` (uid `1000`) to write. First run requires terminal/logs or `/data/qr.html` to scan the QR code.
+
+The worker accepts `Host: host.docker.internal` (with optional port) in addition to loopback hosts, so the Docker bot can reach a host-side worker out of the box. On Linux, `host.docker.internal` resolves to the host gateway only if you add `--add-host=host.docker.internal:host-gateway`; start the host worker with `JEVLIKE_HOST=0.0.0.0` and a shared `JEVLIKE_API_KEY` (required for non-loopback binds) and pass the same key to the bot with `-e JEVLIKE_API_KEY=...`.
 
 </details>
 
@@ -186,7 +238,7 @@ cp .env.example .env
 python3.11 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements-onnx.txt
+python -m pip install -r requirements-onnx.txt  # 匯出/開發用；只 serve 已匯出 ONNX cache 可改用 requirements-onnx-runtime.txt（無 torch）
 npm install && npm run wa-bridge:build
 scripts/download_pii_mask_ckpt.sh
 
@@ -214,6 +266,8 @@ npm start
 
 ## Deep-Dive Documentation & Configuration
 
+- **[PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md)** — Bilingual (Traditional Cantonese + English) household guide to masking limits, external LLM data handling, unofficial WhatsApp client / ToS risk, local PII locations, and `npm run wipe-data`.
+- **[LICENSE](LICENSE)** / **[NOTICE](NOTICE)** — MIT license for original code (MPL-2.0 headers under `wa-bridge/` retained) and third-party software/data/model attribution.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
 - **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
 - **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
@@ -226,10 +280,11 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_BASE_URL` | `http://127.0.0.1:8766` | Bot's local worker URL. |
-| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth. |
+| `JEVLIKE_API_KEY` | Empty | Worker bearer auth; set the same key on bot and worker. Empty disables worker auth, but is rejected when `JEVLIKE_HOST` is non-loopback. |
 | `JEVLIKE_TIMEOUT_MS` | `30000` | Bot's worker request timeout in ms. |
-| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Avoid an open bind without auth. |
+| `JEVLIKE_HOST`, `JEVLIKE_PORT` | `127.0.0.1`, `8766` | Worker bind address and port (stub also reads the port). Non-loopback binds require `JEVLIKE_API_KEY`; loopback binds accept `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` in the `Host` header. |
 | `JEVLIKE_MAX_BODY` | `65536` | Maximum worker HTTP body bytes; larger requests return 413. |
+| `JEVLIKE_MAX_CONCURRENT_REQUESTS` | `8` | Maximum concurrent worker `POST /v1/mask` requests; excess requests return 503 with `Retry-After: 2`. |
 | `JEVLIKE_DEVICE` | `cpu` | Worker device. Only exactly `cuda` checks CUDA availability and falls back to CPU when unavailable; `cuda:0` and other device strings bypass that check. |
 | `JEVLIKE_ENCODER`, `JEVLIKE_HF_MODEL` | Checkpoint `hf_model`, then `hfl/chinese-roberta-wwm-ext` | Encoder overrides, in that precedence order. |
 | `JEVLIKE_MASK_CKPT` | `models/jevlike_hf_pii_mask.pt` | Required PII mask head; a missing or invalid checkpoint stops `jevlike_serve.py` startup before listening. |
@@ -242,30 +297,51 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
-| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline PhishTank verified-online snapshot. A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
+| `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
+| `THREAT_FEED_MAX_HOSTS` | `5000` | Global cap on merged hosts written to `data/threat-feed-hosts.json`; sources are round-robin merged and deduped. |
+| `THREAT_FEED_HOSTS_OUT` | `data/threat-feed-hosts.json` | Output path override for `scripts/update-threat-feeds.js` (also accepts a CLI path argument). |
+| `PHISHTANK_CSV_URL` | PhishTank `online-valid.csv` | PhishTank feed URL override for the manual/cron refresh script. |
+| `HKMA_FRAUD_SCAMS_URL`, `HKMA_FRAUD_PAGE_SIZE`, `HKMA_FRAUD_MAX_PAGES` | HKMA API URL (`?lang=en`), `100`, `50` | HKMA Fraudulent Bank Scams API endpoint, per-request `limit` (clamped to the API maximum of `100`), and pagination safety cap for the manual/cron refresh script. |
+| `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
+| `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune `blocks.jsonl` records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
+| `PITCH_LABEL_ENABLED` | `true` | Allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later); set `false` to avoid these contact mutations. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
+| `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat but no new review card or poll is added, and existing unresolved cards are never evicted. |
+| `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
+| `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
+| `CAREGIVER_ALERT_TIMEOUT_MS` | `10000` | Timeout in ms for one caregiver alert webhook or heartbeat request (positive integer). Timed-out requests are aborted and release in-flight state. |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
+| `WA_ACTION_PACER_JITTER_MS` | `0` | Optional random extra delay (0..N ms) added to each action-pacer gap. |
+| `ACTION_PACER_DAILY_MAX` | `0` | Optional daily cap on paced WhatsApp writes (`0` = unlimited); exceeding it rejects `pause()` and skips the write (fail closed). |
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
 | `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
+| `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
+| `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
+| `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
 | `LLM_REVIEW_ALL` | `false` | Legacy compatibility flag; no longer affects review enablement or trigger selection. |
-| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. Without a URL, review fails closed. |
+| `LLM_REVIEW_API_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE` | Empty | First nonempty URL wins, in this order. With the default `LLM_REVIEW_ENABLED=true`, startup refuses to run without a valid HTTP(S) URL; set `LLM_REVIEW_ENABLED=false` to start without one (review then fails closed). |
 | `LLM_REVIEW_API_KEY`, `OPENAI_API_KEY` | Empty | First nonempty key wins; empty omits the authorization header. |
 | `LLM_REVIEW_MODEL` | `gpt-4o-mini` | Chat model name. |
 | `LLM_REVIEW_TIMEOUT_MS` | `8000` | Chat request timeout in ms. |
-| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive. |
+| `LLM_REVIEW_MAX_RETRIES` | `2` | Retries for transient HTTP `429`/`5xx` or network errors with exponential backoff and jitter (bounded to 5); invalid values fail startup. |
+| `LLM_REVIEW_DAILY_MAX_CALLS` | `0` | Optional daily cap on outbound LLM HTTP attempts per UTC day, tracked in memory per client (`0` = unlimited); exceeding it skips the request and fails closed with `daily_budget_exceeded`. Non-negative integer only. |
+| `LLM_REVIEW_MAX_TOKENS` | `400` | Maximum output tokens (`max_tokens`) sent per review request; positive integer or `0`/`off` to omit `max_tokens`; invalid values fail startup. |
+| `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
 | `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
+| `WA_QR_OUT_PATH` | Unset | Optional path for a private (`0600`) self-contained HTML (or standalone SVG when the path ends in `.svg`) QR pairing page written on every `qr` event and deleted when `ready` fires; no external CDN links. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
 | `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically. |
 | `WA_BRIDGE_BIN` | `wa-bridge/wa-bridge` (`.exe` on Windows) | Path to the compiled `wa-bridge` binary for `WA_BRIDGE_AUTO_START=1`. |
@@ -274,6 +350,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
 | `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | SSE cursor, pending event IDs, owner fingerprint, latest recovery notice and handled self-message IDs. Keep the adjacent `.inbound.json` file across restarts and relinks. It holds the last 40,000 completed revision keys (including verified phone/LID aliases) and separate bounded records of pending actions and review offers. Pending actions include local contact details for recovery. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
+| `WA_BRIDGE_CRASH_BACKOFF_MAX_MS` | `60000` | Maximum exponential backoff in ms for an auto-started `wa-bridge` that keeps exiting; resets only after 60s of healthy connected uptime. |
 | `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
 | `WA_BRIDGE_HOST`, `WA_BRIDGE_PORT`, `WA_BRIDGE_LOG_LEVEL` | `127.0.0.1`, `8767`, `WARN` | Standalone `wa-bridge` loopback bind host/port and log level (`ERROR` \| `WARN` \| `INFO` \| `DEBUG`). |
 | `WA_BRIDGE_MEM_LIMIT` | `64MiB` | Soft Go GC memory limit for `wa-bridge` when `GOMEMLIMIT` is unset; `0` or `off` disables it. |
@@ -301,7 +378,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 
 ## Disclaimer
 
-Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name.
+Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name. Local masking reduces risk but is not a zero-PII guarantee, and masked transcripts are sent to your configured LLM provider. Read [PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md) before deploying, and use `npm run wipe-data -- --confirm` to remove local runtime/PII files.
 
 ### Known Limits & Unverified Areas
 

@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { handleWaMessage } = require('../../whatsapp-bot');
+const { stripBotPrefix } = require('../../lib/bot-message');
 const { createActionPacer } = require('../../lib/action-pacer');
 const { createReviewQueue } = require('../../lib/review-queue');
 
@@ -34,8 +35,9 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
     transport: {
       getSelfWid: () => 'self@c.us',
       async sendText(_wid, text) {
-        if (text.startsWith('先停一停')) events.push('warning');
-        else if (text.startsWith('AI 點睇')) events.push('guide');
+        const body = stripBotPrefix(text);
+        if (body.startsWith('先停一停')) events.push('warning');
+        else if (body.startsWith('AI 點睇')) events.push('guide');
         else events.push('receipt');
         return { id: `out-${events.length}` };
       },
