@@ -80,6 +80,12 @@ class UrlParityInvariantsTests(unittest.TestCase):
         self.assertTrue(any(span.get("label") == "url" for span in spans))
         self.assertNotIn("secret-token", _apply_spans(text, spans))
 
+    def test_trailing_defanged_scheme_does_not_raise(self):
+        for text in _FIXTURES["trailingDefangCases"]:
+            with self.subTest(text=text):
+                spans = find_mask_spans(text)
+                self.assertFalse(any(span.get("label") == "url" for span in spans))
+
 
 if __name__ == "__main__":
     unittest.main()

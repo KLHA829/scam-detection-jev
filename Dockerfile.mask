@@ -1,0 +1,29 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    JEVLIKE_HOST=0.0.0.0 \
+    JEVLIKE_PORT=8766 \
+    JEVLIKE_MASK_CKPT=/models/jevlike_hf_pii_mask.pt \
+    JEVLIKE_ONNX_CACHE_DIR=/cache \
+    JEVLIKE_BACKEND=onnx \
+    HF_HOME=/cache/huggingface
+
+WORKDIR /app
+
+COPY requirements-onnx-runtime.txt ./
+RUN pip install --no-cache-dir -r requirements-onnx-runtime.txt
+
+COPY jevlike_serve.py mask_spans.py pii_mask_head.py pii_mask_norm.py ./
+RUN useradd --create-home --uid 10001 --user-group mask \
+  && mkdir -p /models /cache \
+  && chown -R mask:mask /app /models /cache
+
+USER mask
+VOLUME ["/models", "/cache"]
+EXPOSE 8766
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python", "-c", "import json,os,urllib.request; data=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('JEVLIKE_PORT','8766')+'/health', timeout=4)); raise SystemExit(0 if data.get('ok') and data.get('pii_mask') else 1)"]
+
+CMD ["python", "jevlike_serve.py"]

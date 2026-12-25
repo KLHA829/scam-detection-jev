@@ -47,6 +47,7 @@ type LidMapping struct {
 
 type BridgeBackend interface {
 	Health() HealthStatus
+	StoreID() string
 	Events() *EventHub
 	GetContact(ctx context.Context, rawID string) (*ContactResponse, error)
 	ResolveLidMappings(ctx context.Context, ids []string) ([]LidMapping, error)
@@ -122,14 +123,14 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 		}
 		lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 
-		storeID := backend.Health().StoreID
+		storeID := backend.StoreID()
 		if expected := r.Header.Get("X-WA-Bridge-Store-Id"); expected != "" && expected != storeID {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
 			return
 		}
 		ch, cancel := backend.Events().SubscribeWithCursor(maxReplayEvents+64, lastEventID)
 		defer cancel()
-		if storeID != backend.Health().StoreID {
+		if storeID != backend.StoreID() {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "bridge session changed"})
 			return
 		}
@@ -155,7 +156,7 @@ func NewBridgeHandler(backend BridgeBackend, token string) http.Handler {
 				}
 				flusher.Flush()
 			case evt, open := <-ch:
-				if !open || storeID != backend.Health().StoreID {
+				if !open || storeID != backend.StoreID() {
 					return
 				}
 				payload, err := json.Marshal(evt)
