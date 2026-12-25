@@ -155,6 +155,7 @@ function buildBotEnv({
     botEnv.LLM_REVIEW_ENABLED = '1';
     botEnv.CONTEXT_LLM_ENABLED = '1';
     botEnv.LLM_REVIEW_MIN_CONFIDENCE = '0.7';
+    botEnv.PITCH_LABEL_ENABLED = 'true';
     botEnv.MALICIOUS_HOSTS_PATH = path.join(__dirname, '..', 'data', 'malicious-hosts.json');
     if (stubUrl) botEnv.JEVLIKE_API_KEY = '';
   }

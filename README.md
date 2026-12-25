@@ -308,7 +308,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
 | `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune `blocks.jsonl` records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
 | `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
-| `PITCH_LABEL_ENABLED` | `true` | Allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later); set `false` to avoid these contact mutations. |
+| `PITCH_LABEL_ENABLED` | `false` | Opt-in: set `true` to allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later). Default `false` avoids contact-book mutations. |
 | `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
