@@ -329,6 +329,21 @@ def _self_contained_local_cache_valid(
         or hidden_size <= 0
     ):
         return False
+    pad_token_id = meta.get("pad_token_id")
+    if (
+        not isinstance(pad_token_id, int)
+        or isinstance(pad_token_id, bool)
+        or pad_token_id < 0
+    ):
+        return False
+    if meta.get("padding_side") not in ("left", "right"):
+        return False
+    for optional_text_key in ("source_encoder_id", "lora_state_digest"):
+        optional_value = meta.get(optional_text_key)
+        if optional_value is not None and (
+            not isinstance(optional_value, str) or not optional_value.strip()
+        ):
+            return False
     max_length = meta.get("max_length")
     if max_length is not None:
         if (

@@ -2317,11 +2317,8 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
             "encoder_fingerprint": "dir:" + "a" * 64,
             "encoder_is_local": True,
             "hidden_size": 16,
-            "max_length": 512,
             "feature_mode": "concat",
             "feature_layers": 2,
-            "output_hidden_states": True,
-            "external_data": True,
             "pad_token_id": 0,
             "padding_side": "right",
         }
@@ -2380,22 +2377,21 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
                 )
             )
 
-            legacy = root / "legacy-cache"
-            legacy_meta = {
-                "format_version": 1,
-                "encoder_id": missing_encoder,
-                "encoder_fingerprint": "dir:" + "b" * 64,
-                "encoder_is_local": True,
-                "hidden_size": 16,
-                "feature_mode": "concat",
-                "feature_layers": 2,
-                "pad_token_id": 0,
-                "padding_side": "right",
-            }
-            self._write_cache(legacy, legacy_meta)
+            optional_meta = dict(
+                meta,
+                max_length=512,
+                output_hidden_states=True,
+                external_data=True,
+            )
+            optional_cache = root / "optional-cache"
+            self._write_cache(
+                optional_cache,
+                optional_meta,
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
             self.assertTrue(
                 serve._onnx_encoder_cache_valid(
-                    legacy,
+                    optional_cache,
                     missing_encoder,
                     feature_mode="concat",
                     feature_layers=2,
@@ -2415,6 +2411,13 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
                 ("hidden_missing", lambda meta: meta.pop("hidden_size")),
                 ("hidden_zero", lambda meta: meta.update(hidden_size=0)),
                 ("hidden_bool", lambda meta: meta.update(hidden_size=True)),
+                ("pad_token_id_missing", lambda meta: meta.pop("pad_token_id")),
+                ("pad_token_id_negative", lambda meta: meta.update(pad_token_id=-1)),
+                ("pad_token_id_bool", lambda meta: meta.update(pad_token_id=True)),
+                ("padding_side_missing", lambda meta: meta.pop("padding_side")),
+                ("padding_side_invalid", lambda meta: meta.update(padding_side="center")),
+                ("source_encoder_id_empty", lambda meta: meta.update(source_encoder_id=" ")),
+                ("lora_state_digest_empty", lambda meta: meta.update(lora_state_digest="")),
                 ("max_length_zero", lambda meta: meta.update(max_length=0)),
                 ("max_length_mismatch", lambda meta: meta.update(max_length=256)),
                 (
@@ -2509,6 +2512,110 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
                             feature_layers=2,
                         )
                     )
+
+    def test_embedded_onnx_without_external_data_passes_validation_and_loader(self):
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+        import types
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                missing_encoder = str(root / "host-only-encoder")
+                cache = root / "onnx-cache"
+                enc_dir = serve._encoder_cache_dir(cache, missing_encoder)
+                meta = self._valid_meta(missing_encoder)
+                meta.pop("feature_mode")
+                meta.pop("feature_layers")
+                meta.update(hidden_size=8, external_data=False)
+                self._write_cache(enc_dir, meta, data=False)
+
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {
+                                "task": "pii_mask",
+                                "rank": 4,
+                                "mask_threshold": 0.5,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertFalse((enc_dir / "encoder.onnx.data").exists())
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    self.assertTrue(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+                self.assertIsInstance(runtime["head"], serve._OnnxMaskHeadAdapter)
+                self.assertEqual(runtime["encoder_id"], missing_encoder)
+
+                external_meta = dict(meta, external_data=True)
+                self._write_cache(enc_dir, external_meta, data=False)
+                self.assertFalse(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    self.assertRaisesRegex(RuntimeError, "encoder.onnx.data"),
+                ):
+                    serve._load_onnx_runtime(ckpt, 1)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
 
     def test_existing_empty_local_encoder_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -702,7 +702,10 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
     if tokenizer_meta.get("format_version") != 1:
         raise RuntimeError(f"invalid ONNX tokenizer metadata: {enc_dir / 'tokenizer_meta.json'}")
-    for artifact in (enc_dir / "encoder.onnx", enc_dir / "encoder.onnx.data", enc_dir / "tokenizer.json", head_npz):
+    artifacts = [enc_dir / "encoder.onnx", enc_dir / "tokenizer.json", head_npz]
+    if tokenizer_meta.get("external_data") is not False:
+        artifacts.append(enc_dir / "encoder.onnx.data")
+    for artifact in artifacts:
         if not artifact.is_file():
             raise RuntimeError(f"missing ONNX cache artifact: {artifact}")
 
