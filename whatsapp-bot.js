@@ -37,7 +37,7 @@ const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = re
 const { MENU_PAGES } = require('./lib/review-prompt');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId, messageIdOf } = require('./lib/self-chat');
+const { serializedId, messageIdOf, hasActiveMenuPollKind } = require('./lib/self-chat');
 const { sendBotText, sendBotPoll, prefixBotMessage } = require('./lib/bot-message');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const { createImageShadow } = require('./lib/image-shadow');
@@ -554,6 +554,7 @@ async function handleWaMessage(msg, {
     if (delivered?.skipped === 'queue_full' && isCurrent() && operator) {
       await pacer.exclusive(async () => {
         if (!isCurrent()) return;
+        if (hasActiveMenuPollKind(operator, 'clear_reviews')) return;
         await sendMenuPoll(
           transport,
           MENU_PAGES.clear_reviews,

@@ -40,7 +40,7 @@ flowchart LR
 
 ## 點樣搵返防騙助手？
 
-喺 WhatsApp 打開同自己嘅對話。第一次見到問卷，撳「開選單求助（唔改設定）」。主選單會按你而家嘅設定，顯示「求助」、「睇檢查狀態」、暫停或恢復自動處理、有需要時顯示「幫人解除封鎖」，同埋「更多功能（改方式、練習、點用）」。想睇說明，撳「更多功能（改方式、練習、點用）」再撳「點用」。
+喺 WhatsApp 打開同自己嘅對話。第一次見到問卷，撳「開選單求助（唔改設定）」。主選單會按你而家嘅設定，顯示「求助」、「睇檢查狀態」、暫停或恢復自動處理、有需要時顯示「幫人解除封鎖」，同埋「更多功能（改方式、練習、點用）」。想睇說明，撳「更多功能（改方式、練習、點用）」再撳「點用」。如果仲有舊提示卡未處理，「更多功能」會多一個「清走舊提示卡」；提示卡到咗上限時，主選單都會顯示，撳確認只會清走提示卡，唔會封鎖或者收埋任何對話。
 
 搵唔到問卷？喺自己嘅對話直接打「選單」，再撳傳送。打「幫助」或者「help」都會有說明同選單。平時記低覆診時間、電話號碼、買餸清單，助手唔會覆你。想揀設定，撳問卷入面嘅選項。
 
@@ -315,7 +315,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
 | `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
-| `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat but no new review card or poll is added, and existing unresolved cards are never evicted. |
+| `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat plus a tap-only `清走舊提示卡` recovery poll, no new review card is added, and existing unresolved cards are never evicted; confirming the poll clears only old review cards and never blocks, archives, or renames any chat. |
 | `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
 | `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
 | `CAREGIVER_ALERT_TIMEOUT_MS` | `10000` | Timeout in ms for one caregiver alert webhook or heartbeat request (positive integer). Timed-out requests are aborted and release in-flight state. |
