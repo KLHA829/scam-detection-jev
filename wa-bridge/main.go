@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,6 +16,36 @@ import (
 	"syscall"
 	"time"
 )
+
+func envFlagEnabled(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func watchParentStdin(ctx context.Context, r io.Reader, onEOF func()) <-chan struct{} {
+	done := make(chan struct{})
+	if r == nil {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		buf := make([]byte, 256)
+		for {
+			if _, err := r.Read(buf); err != nil {
+				if ctx.Err() == nil && onEOF != nil {
+					onEOF()
+				}
+				return
+			}
+		}
+	}()
+	return done
+}
 
 func envOr(key, fallback string) string {
 	v := strings.TrimSpace(os.Getenv(key))
@@ -113,6 +144,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if envFlagEnabled("WA_BRIDGE_WATCH_STDIN") {
+		watchParentStdin(ctx, os.Stdin, func() {
+			log.Printf("wa-bridge: parent stdin closed; shutting down")
+			stop()
+		})
+	}
 
 	bridge, err := NewWhatsmeowBridge(ctx, dbPath, logLevel)
 	if err != nil {
@@ -129,6 +166,8 @@ func main() {
 	srv := &http.Server{
 		Handler:           NewBridgeHandler(bridge, token),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	errCh := make(chan error, 1)
@@ -141,6 +180,7 @@ func main() {
 	}()
 
 	if err := bridge.Start(ctx); err != nil {
+		_ = bridge.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = srv.Shutdown(shutCtx)
 		cancel()
@@ -149,11 +189,13 @@ func main() {
 
 	select {
 	case <-ctx.Done():
+		_ = bridge.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		cancel()
 	case err := <-errCh:
 		if err != nil {
+			_ = bridge.Close()
 			log.Fatalf("wa-bridge server error: %v", err)
 		}
 	}

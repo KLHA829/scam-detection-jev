@@ -5,6 +5,7 @@ require('dotenv').config();
 const qrcode = require('qrcode-terminal');
 
 const log = require('./lib/log');
+const { writeQrFile, removeQrFile } = require('./lib/qr-pairing');
 const { createWhatsAppTransport } = require('./lib/wa-transport');
 const { createMaskClient } = require('./lib/jevlike-client');
 const {
@@ -12,7 +13,7 @@ const {
   recordOutgoingMessage,
 } = require('./lib/handle-incoming');
 const { resolveRealNumber, phoneLookupId, verifiedChatAlias, isLidId } = require('./lib/lid');
-const { createLlmReviewConfig } = require('./lib/llm-review');
+const { createLlmReviewConfig, resolveChatCompletionsUrl } = require('./lib/llm-review');
 const {
   contextLlmEnabled,
   contextLlmMessageLimit,
@@ -29,12 +30,14 @@ const { deliverInboundRecovery } = require('./lib/inbound-recovery');
 const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
+const { createCaregiverAlert } = require('./lib/caregiver-alert');
 const { createScreeningStatus } = require('./lib/screening-status');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
 const { serializedId, messageIdOf } = require('./lib/self-chat');
+const { sendBotText, sendBotPoll, prefixBotMessage } = require('./lib/bot-message');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const { createImageShadow } = require('./lib/image-shadow');
 const {
@@ -99,14 +102,96 @@ const {
  * @property {any} [llmCooldownStore]
  * @property {any} [botContactNames]
  * @property {any} [userRestoredChats]
+ * @property {any} [caregiverAlert]
  * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
  * @property {() => boolean} [isCurrent]
  * @property {() => boolean} [isEdited]
+ * @property {() => boolean} [isRevoked]
  * @property {() => Promise<unknown>} [waitTurn]
  * @property {() => void} [releaseTurn]
  */
+
+const DEFAULT_INBOUND_MAX_CONCURRENCY = 4;
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
+ */
+function resolveInboundMaxConcurrency(env = process.env) {
+  const raw = env && env.INBOUND_MAX_CONCURRENCY;
+  if (raw == null || String(raw).trim() === '') return DEFAULT_INBOUND_MAX_CONCURRENCY;
+  const trimmed = String(raw).trim();
+  if (!/^[0-9]+$/.test(trimmed)) {
+    throw new RangeError(
+      `[ERROR] INBOUND_MAX_CONCURRENCY 必須係正整數（收到 ${JSON.stringify(String(raw))}）。\n` +
+      `INBOUND_MAX_CONCURRENCY must be a positive integer (got ${JSON.stringify(String(raw))}).`,
+    );
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(
+      `[ERROR] INBOUND_MAX_CONCURRENCY 必須係正整數（收到 ${JSON.stringify(String(raw))}）。\n` +
+      `INBOUND_MAX_CONCURRENCY must be a positive integer (got ${JSON.stringify(String(raw))}).`,
+    );
+  }
+  return value;
+}
+
+/**
+ * @typedef {Object} ConcurrencyLimiter
+ * @property {number} limit
+ * @property {number} active
+ * @property {number} pending
+ * @property {<T>(task: () => Promise<T>|T) => Promise<T>} run
+ */
+
+/**
+ * FIFO awaited concurrency limiter.
+ * @param {number} limit
+ * @returns {ConcurrencyLimiter}
+ */
+function createConcurrencyLimiter(limit) {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new RangeError('concurrency limit must be a positive integer');
+  }
+  let active = 0;
+  /** @type {Array<() => void>} */
+  const waiting = [];
+  /** @returns {Promise<void>} */
+  function acquire() {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      waiting.push(() => resolve(undefined));
+    });
+  }
+  function release() {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  }
+  return {
+    limit,
+    get active() {
+      return active;
+    },
+    get pending() {
+      return waiting.length;
+    },
+    async run(task) {
+      await acquire();
+      try {
+        return await task();
+      } finally {
+        release();
+      }
+    },
+  };
+}
 
 /**
  * @typedef {Object} WhatsAppMessage
@@ -186,6 +271,35 @@ async function loadMessageContact(msg) {
 }
 
 /**
+ * Critical operational alerts only: mask worker failures and LLM outages.
+ * Detail is a fixed code-like token, never chat content or identifiers.
+ * @param {any} caregiverAlert
+ * @param {any} result
+ */
+function notifyOperationalResult(caregiverAlert, result) {
+  if (!caregiverAlert || !result || result.ignored) return;
+  const skipped = result.llmTrigger?.skipped;
+  if (skipped === 'mask_failed' || skipped === 'mask_unavailable') {
+    try {
+      void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', skipped)).catch(() => {});
+    } catch {}
+    return;
+  }
+  if (result.llmTrigger?.trigger && result.llmReview && result.llmReview.ok === false) {
+    const reason = typeof result.llmReview.reason === 'string' ? result.llmReview.reason : 'llm_error';
+    if (reason === 'mask_failed' || reason === 'mask_unavailable') {
+      try {
+        void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', reason)).catch(() => {});
+      } catch {}
+    } else if (reason !== 'daily_budget_exceeded') {
+      try {
+        void Promise.resolve(caregiverAlert.notify?.('llm_outage', reason)).catch(() => {});
+      } catch {}
+    }
+  }
+}
+
+/**
  * @param {WhatsAppMessage} msg
  * @param {BotDeps & {transport: BotTransport, heldFor?: (pollId: string) => string | undefined}} options
  * @returns {Promise<any>}
@@ -200,6 +314,7 @@ async function handleWaMessage(msg, {
   contextLlm,
   env,
   operator,
+  caregiverAlert,
   reviewQueue,
   llmCooldownStore,
   botContactNames,
@@ -209,6 +324,7 @@ async function handleWaMessage(msg, {
   editedFrom = null,
   isCurrent = () => true,
   isEdited = () => false,
+  isRevoked = () => false,
   heldFor,
   waitTurn = async () => {},
   releaseTurn = () => {},
@@ -220,7 +336,7 @@ async function handleWaMessage(msg, {
     from: msg.from,
   });
   if (preIgnore.ignore) {
-    log.info(`skip message (${preIgnore.reason})`, { chatId: msg.from || null });
+    log.info(`skip message (${preIgnore.reason})`, { chatId: log.redactId(msg.from || null) });
     return { ignored: true, reason: preIgnore.reason };
   }
 
@@ -259,6 +375,7 @@ async function handleWaMessage(msg, {
   }
   const restored = () => Boolean(userRestoredChats &&
     (userRestoredChats.isProtected(chatId) || (alias && userRestoredChats.isProtected(alias))));
+  const restoredDegraded = () => Boolean(userRestoredChats && userRestoredChats.isDegraded?.());
   const listName = chatListName(uncertain ? contact : sender || contact, msg);
   if (inbound) {
     inbound.listName = listName;
@@ -286,6 +403,7 @@ async function handleWaMessage(msg, {
       chatId,
       savedContact: uncertain ? null : savedContactStatus(sender, botContactNames),
       userRestored: restored(),
+      userRestoredDegraded: restoredDegraded(),
       messageId: incomingMessageId(msg),
     },
     {
@@ -313,11 +431,14 @@ async function handleWaMessage(msg, {
       refreshContact: refreshSender,
       exclusive: (fn) => pacer.exclusive(fn),
       operatorMode: operator ? operator.mode() : 'auto',
+      paused: operator ? Boolean(operator.paused?.()) : false,
       holdBlock: operator ? operator.awaitingChoice() : false,
       liveState: () => ({
         operatorMode: operator ? operator.mode() : 'auto',
+        paused: operator ? Boolean(operator.paused?.()) : false,
         holdBlock: operator ? operator.awaitingChoice() : false,
         userRestored: restored(),
+        userRestoredDegraded: restoredDegraded(),
       }),
       pauseAction: () => pacer.pause(),
       llmCooldownStore,
@@ -373,6 +494,7 @@ async function handleWaMessage(msg, {
         }),
     },
   ).finally(releaseTurn);
+  notifyOperationalResult(caregiverAlert, result);
   if (inbound?.duplicate()) return { ignored: true, reason: 'replayed_alias' };
   if (isCurrent()) finishCheck?.(result);
   // A lost reply can mean the operation succeeded. Only offer recovery, never another write.
@@ -397,13 +519,14 @@ async function handleWaMessage(msg, {
   if (!result || !result.deferred || !reviewQueue || !isCurrent()) return result;
   const wid = selfWid(transport);
   if (!wid) {
-    log.error('guided review has no self chat', { chatId });
+    log.error('guided review has no self chat', { chatId: log.redactId(chatId) });
     return result;
   }
   try {
     const delivered = await deliverGuidedReview({
       isCurrent,
       isEdited,
+      isRevoked,
       heldFor,
       result: { ...result, listName },
       maskClient,
@@ -413,12 +536,13 @@ async function handleWaMessage(msg, {
       queue: reviewQueue,
       exclusive: (fn) => pacer.exclusive(fn),
       sendText: async (text) => {
-        const sent = await transport.sendText(wid, text);
-        if (text.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
+        const body = prefixBotMessage(text);
+        const sent = await transport.sendText(wid, body);
+        if (body.endsWith(POLL_FALLBACK)) inbound?.noteReview(messageIdOf(sent));
         return sent;
       },
       sendPoll: async (name, options) => {
-        const sent = await transport.sendPoll(wid, { name, options, allowMultipleAnswers: false });
+        const sent = await sendBotPoll(transport, wid, { name, options, allowMultipleAnswers: false });
         inbound?.noteReview(messageIdOf(sent));
         return sent;
       },
@@ -430,12 +554,12 @@ async function handleWaMessage(msg, {
     if (delivered?.explanation) result.explanation = delivered.explanation;
     if (delivered && delivered.deliveryError) {
       log.warn('guided card or poll failed', {
-        chatId,
+        chatId: log.redactId(chatId),
         error: delivered.deliveryError,
       });
     }
   } catch (err) {
-    log.error('guided review failed', { chatId, error: err.message });
+    log.error('guided review failed', { chatId: log.redactId(chatId), error: err.message });
   }
   return result;
 }
@@ -450,9 +574,19 @@ const PRE_READY_HOLD_MAX = 200;
  * @returns {void}
  */
 function attachHandlers(transport, deps) {
+  const inboundLimit = createConcurrencyLimiter(
+    resolveInboundMaxConcurrency(deps.env || process.env),
+  );
+  const caregiverAlert = deps.caregiverAlert || createCaregiverAlert({ env: deps.env || process.env });
   const screening = createScreeningStatus(transport, deps);
-  deps = { ...deps, screening };
+  deps = { ...deps, screening, caregiverAlert };
+  const sendAlert = (event, detail) => {
+    try {
+      void Promise.resolve(caregiverAlert.notify?.(event, detail)).catch(() => {});
+    } catch {}
+  };
   const observeImage = createImageShadow(deps.env || process.env);
+  const qrOutPath = String((deps.env || process.env).WA_QR_OUT_PATH || '').trim();
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
   const recovering = new Set();
   // Edits replace inFlight by source while the older revision can still be finishing a write.
@@ -611,14 +745,16 @@ function attachHandlers(transport, deps) {
     const event = session({ inbound });
     const revision = {
       inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
-      edited: false,
+      messageId: id, chatId: key,
+      edited: false, revoked: false,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
     };
     if (source) {
       inFlight.set(source, revision);
       activeRevisions.set(inbound.key, event.isCurrent);
     }
-    const isEdited = () => revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
+    const isRevoked = () => revision.revoked;
+    const isEdited = () => revision.revoked || revision.edited || (Boolean(source) && inFlight.get(source) !== revision);
     const isCurrent = () => event.isCurrent() && !isEdited();
     const chatKey = JSON.stringify([accountId, key]);
     const before = arrivals.get(chatKey) || Promise.resolve();
@@ -629,13 +765,18 @@ function attachHandlers(transport, deps) {
     arrivals.set(chatKey, queued);
     let explanation;
     try {
-      revision.pending = handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, waitTurn: () => before, releaseTurn });
+      revision.pending = (async () => {
+        await before;
+        return inboundLimit.run(() =>
+          handleWaMessage(msg, { ...event, ...options, isCurrent, isEdited, isRevoked, waitTurn: () => before, releaseTurn }),
+        );
+      })();
       const result = await revision.pending;
       explanation = result?.explanation;
       inbound.finish(result, isCurrent());
       if (!inbound.writable && accountId && event.isCurrent() && result && !result.ignored) {
         const status = session();
-        await deps.pacer.exclusive(() => status.transport.sendText(accountId,
+        await deps.pacer.exclusive(() => sendBotText(status.transport, accountId,
           '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
       }
       if (isCurrent()) await screening.flush();
@@ -755,6 +896,9 @@ function attachHandlers(transport, deps) {
 
   let connected = false;
   let activeSessionId = transport.getSessionId?.();
+  caregiverAlert.startHeartbeat?.({
+    isHealthy: () => connected && screening.healthy(),
+  });
 
   /** @param {{ reviewCardsReleased?: boolean }} [options] */
   function runOperatorSetup({ reviewCardsReleased } = {}) {
@@ -799,8 +943,17 @@ function attachHandlers(transport, deps) {
   transport.on('qr', (qr) => {
     connected = false;
     clearSessionContextOnLogout();
+    sendAlert('wa_logged_out', 'qr_login_required');
     log.info('scan QR to link WhatsApp Web');
     qrcode.generate(qr, { small: true });
+    if (qrOutPath) {
+      try {
+        writeQrFile(qr, qrOutPath);
+        log.info('saved QR pairing page', { path: qrOutPath });
+      } catch (err) {
+        log.warn('QR pairing page write failed', { path: qrOutPath, error: err.message });
+      }
+    }
   });
 
   transport.on('authenticated', () => {
@@ -808,13 +961,28 @@ function attachHandlers(transport, deps) {
   });
 
   transport.on('auth_failure', (m) => {
+    const reason = String(m && typeof m === 'object' && m.message ? m.message : m || '');
+    if (reason === 'bridge_auth_failure' || /(?:^|wa-bridge\s+(?:SSE\s+)?)HTTP\s+(?:401|403)\b/i.test(reason)) {
+      screening.disconnect();
+      sendAlert('bridge_auth_failure', 'bridge_token_rejected');
+      log.error('wa-bridge authentication rejected', m);
+      return;
+    }
     screening.disconnect();
+    sendAlert('wa_logged_out', 'auth_failure');
     log.error('auth failure', m);
   });
 
   transport.on('replay_gap', screening.replayGap);
 
   transport.on('ready', () => {
+    if (qrOutPath) {
+      try {
+        removeQrFile(qrOutPath);
+      } catch (err) {
+        log.warn('QR pairing page cleanup failed', { path: qrOutPath, error: err.message });
+      }
+    }
     const currentAccountId =
       typeof transport.getSelfWid === 'function' ? transport.getSelfWid() : null;
     const relinked = loggedOut && generation > 0;
@@ -900,7 +1068,7 @@ function attachHandlers(transport, deps) {
 
   function voidEditedReview(id, inProgress) {
     const invalidated = deps.reviewQueue
-      ? invalidatePendingGuidedReview(deps.reviewQueue, id)
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'edited')
       : 0;
     let hadVoid = false;
     if (deps.reviewQueue) {
@@ -918,11 +1086,74 @@ function attachHandlers(transport, deps) {
     return hadVoid || invalidated > 0 || inProgress || Boolean(deps.reviewQueue?.hasEditVoid?.(id));
   }
 
+  function voidRevokedReview(id) {
+    const invalidated = deps.reviewQueue
+      ? invalidatePendingGuidedReview(deps.reviewQueue, id, 'revoked')
+      : 0;
+    let hadVoid = false;
+    if (deps.reviewQueue) {
+      try {
+        hadVoid = deps.reviewQueue.voidByMessageId(id, 'revoked').length > 0;
+      } catch (err) {
+        hadVoid = true;
+        log.warn('review queue void save failed; continuing revoke cancellation', {
+          messageId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return hadVoid || invalidated > 0;
+  }
+
+  async function handleRevoke(msg) {
+    const id = incomingMessageId(msg);
+    if (!id) return;
+    observations.delete(id);
+    if (loggedOut) return holdUntilReady(() => handleRevoke(msg));
+    const event = session({ operatorWork: true });
+    if (!event.isCurrent()) return;
+    const chatIds = new Set();
+    const addChat = (value) => {
+      const idValue = serializedId(value);
+      if (idValue) chatIds.add(idValue);
+    };
+    addChat(msg?.chatId);
+    addChat(msg?.from);
+    if (chatIds.size === 0 && msg && typeof msg.getChat === 'function') {
+      try {
+        const chat = await msg.getChat();
+        addChat(chat && chat.id);
+      } catch {}
+    }
+    for (const revision of inFlight.values()) {
+      if (revision.messageId !== id) continue;
+      revision.revoked = true;
+      addChat(revision.chatId);
+      addChat(revision.inbound.chatId);
+      addChat(revision.inbound.aliasId);
+    }
+    voidRevokedReview(id);
+    if (deps.recentContext && typeof deps.recentContext.push === 'function') {
+      const fromMe = Boolean(msg?.fromMe);
+      for (const chatId of chatIds) {
+        deps.recentContext.push(chatId, '', { messageId: id, fromMe });
+      }
+    }
+  }
+
   transport.on('message_edit', async (msg, newBody, prevBody) => {
     try {
       return await handleEdit(msg, newBody, prevBody);
     } catch (err) {
       log.error('message edit handler failed', { error: err.message });
+    }
+  });
+
+  transport.on('message_revoke', async (msg) => {
+    try {
+      return await handleRevoke(msg);
+    } catch (err) {
+      log.error('message revoke handler failed', { error: err.message });
     }
   });
 
@@ -959,7 +1190,7 @@ function attachHandlers(transport, deps) {
     const event = session();
     const { alias } = await verifiedChatAlias(event.transport, chatId);
     if (alias && event.isCurrent()) record(alias);
-    log.info('chat restored by user; model verdicts only alert from now on', { chatId });
+    log.info('chat restored by user; model verdicts only alert from now on', { chatId: log.redactId(chatId) });
   });
 
   transport.on('vote_update', async (vote) => {
@@ -975,42 +1206,154 @@ function attachHandlers(transport, deps) {
   transport.on('disconnected', (reason, lastActivityAt) => {
     if (isLogoutDisconnectReason(reason)) {
       clearSessionContextOnLogout();
+      sendAlert('wa_logged_out', 'logout_disconnect');
     } else {
       generation++;
       screening.disconnect(false, lastActivityAt);
+      sendAlert('wa_disconnected', 'transport_disconnected');
     }
     connected = false;
     log.warn('disconnected', { reason });
   });
 }
 
+class StartupPreflightError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} zh
+   * @param {string} en
+   * @param {unknown} [cause]
+   */
+  constructor(code, zh, en, cause) {
+    super(`[ERROR] ${zh}\n${en}`);
+    this.name = 'StartupPreflightError';
+    this.code = code;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+function isMaskAuthError(err, detail) {
+  return Boolean(err && err.status === 401) || /\b401\b|unauthori[sz]ed/i.test(detail);
+}
+
 /**
+ * Fail fast before WhatsApp connects: the mask worker must be loaded and accept
+ * the configured key, and review needs a real endpoint when enabled.
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any}} [options]
+ */
+async function runStartupPreflight({ env = process.env, maskClient, llmReview } = {}) {
+  if (!maskClient || typeof maskClient.health !== 'function') {
+    throw new StartupPreflightError(
+      'mask_health_unavailable',
+      '本機遮罩服務缺少健康檢查（health()），所以助手唔會啟動。請設定 JEVLIKE_BASE_URL 指向 python jevlike_serve.py。',
+      'Local PII mask worker health check is unavailable, so the bot will not start. Set JEVLIKE_BASE_URL to python jevlike_serve.py.',
+    );
+  }
+  let health;
+  try {
+    health = await maskClient.health();
+  } catch (err) {
+    const detail = err && err.message ? err.message : String(err);
+    if (isMaskAuthError(err, detail)) {
+      throw new StartupPreflightError(
+        'mask_auth_failed',
+        `本機遮罩服務驗證失敗（401）：JEVLIKE_API_KEY 可能同 worker 唔一致。請檢查 JEVLIKE_API_KEY 同 JEVLIKE_BASE_URL：${detail}`,
+        `Local PII mask worker authentication failed (401); JEVLIKE_API_KEY likely does not match the worker. Check JEVLIKE_API_KEY and JEVLIKE_BASE_URL: ${detail}`,
+        err,
+      );
+    }
+    throw new StartupPreflightError(
+      'mask_not_ready',
+      `本機遮罩服務未準備好（GET /health 未回報 ok=true 同 pii_mask=true）：${detail}\n請先啟動 python jevlike_serve.py 並檢查 JEVLIKE_BASE_URL。`,
+      `Local PII mask worker is not ready (GET /health did not report ok=true and pii_mask=true): ${detail}\nStart python jevlike_serve.py and check JEVLIKE_BASE_URL.`,
+      err,
+    );
+  }
+  if (!health || health.ok !== true || health.pii_mask !== true) {
+    throw new StartupPreflightError(
+      'mask_not_ready',
+      '本機遮罩服務未準備好（GET /health 未回報 ok=true 同 pii_mask=true）。請先啟動 python jevlike_serve.py 並載入遮罩模型。',
+      'Local PII mask worker is not ready (GET /health did not report ok=true and pii_mask=true). Start python jevlike_serve.py and load the PII mask model.',
+    );
+  }
+  if (typeof maskClient.maskMessages !== 'function') {
+    throw new StartupPreflightError(
+      'mask_unavailable',
+      '本機遮罩客戶端缺少 maskMessages()，所以助手唔會啟動。',
+      'Local PII mask client has no maskMessages(), so the bot will not start.',
+    );
+  }
+  try {
+    const smoke = await maskClient.maskMessages(['ok']);
+    if (!smoke || !Array.isArray(smoke.messages)) {
+      throw new Error('incomplete mask');
+    }
+  } catch (err) {
+    const detail = err && err.message ? err.message : String(err);
+    if (isMaskAuthError(err, detail)) {
+      throw new StartupPreflightError(
+        'mask_auth_failed',
+        `本機遮罩服務驗證失敗（401）：JEVLIKE_API_KEY 可能同 worker 唔一致。請設定同 worker 一樣嘅 JEVLIKE_API_KEY：${detail}`,
+        `Local PII mask worker authentication failed (401); JEVLIKE_API_KEY likely does not match the worker. Set the same JEVLIKE_API_KEY as the worker: ${detail}`,
+        err,
+      );
+    }
+    throw new StartupPreflightError(
+      'mask_smoke_failed',
+      `本機遮罩服務快速驗證失敗，未能遮罩測試訊息：${detail}\n請檢查 JEVLIKE_BASE_URL、JEVLIKE_API_KEY 同 worker 日誌。`,
+      `Local PII mask worker smoke check failed while masking a test message: ${detail}\nCheck JEVLIKE_BASE_URL, JEVLIKE_API_KEY and the worker log.`,
+      err,
+    );
+  }
+
+  const config = llmReview || createLlmReviewConfig(env);
+  let llmUrl = '';
+  if (config.enabled) {
+    llmUrl = resolveChatCompletionsUrl(config.apiUrl);
+    if (!llmUrl) {
+      throw new StartupPreflightError(
+        'llm_url_missing',
+        '已開啟 AI 檢查（LLM_REVIEW_ENABLED），但未設定有效嘅 LLM_REVIEW_API_URL、OPENAI_BASE_URL 或 OPENAI_API_BASE。請設定 HTTP(S) 端點，或設 LLM_REVIEW_ENABLED=false。',
+        'LLM review is enabled (LLM_REVIEW_ENABLED) but LLM_REVIEW_API_URL / OPENAI_BASE_URL / OPENAI_API_BASE is not configured. Set a valid HTTP(S) endpoint or set LLM_REVIEW_ENABLED=false.',
+      );
+    }
+  }
+  return { health, llmUrl: llmUrl || null };
+}
+
+/**
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, preflight?: Function, transport?: BotTransport}} [options]
  * @returns {Promise<void>}
  */
-async function main() {
-  const maskClient = createMaskClient();
-  const llmReview = createLlmReviewConfig();
-  const contextOn = contextLlmEnabled();
-  const pacer = createActionPacer();
-  const contextMessages = contextLlmMessageLimit();
+async function main(options = {}) {
+  const env = options.env || process.env;
+  const inboundMaxConcurrency = resolveInboundMaxConcurrency(env);
+  const maskClient = options.maskClient || createMaskClient(env);
+  const llmReview = options.llmReview || createLlmReviewConfig(env);
+  const preflight = options.preflight || runStartupPreflight;
+  await preflight({ env, maskClient, llmReview });
+  const contextOn = contextLlmEnabled(env);
+  const pacer = createActionPacer({ env });
+  const contextMessages = contextLlmMessageLimit(env);
   const recentContext = createRecentContext({
     limit: contextMessages,
-    receiptLimit: receiptContextTurnsFromEnv(),
-    filePath: defaultRecentContextPath(process.env),
+    receiptLimit: receiptContextTurnsFromEnv(env),
+    filePath: defaultRecentContextPath(env),
   });
-  const operator = createOperatorState();
-  const reviewQueue = createReviewQueue();
+  const operator = createOperatorState({ env });
+  const reviewQueue = createReviewQueue({ env });
   const llmCooldownStore = createLlmReviewCooldownStore({
-    filePath: defaultLlmReviewCooldownPath(process.env),
-    env: process.env,
+    filePath: defaultLlmReviewCooldownPath(env),
+    env,
   });
   const botContactNames = createBotContactNames({
-    filePath: defaultBotContactNamesPath(process.env),
+    filePath: defaultBotContactNamesPath(env),
   });
   const userRestoredChats = createUserRestoredChats({
-    filePath: defaultUserRestoredChatsPath(process.env),
+    filePath: defaultUserRestoredChatsPath(env),
   });
-  const transport = createWhatsAppTransport({ env: process.env });
+  const transport = options.transport || createWhatsAppTransport({ env });
+  const caregiverAlert = createCaregiverAlert({ env });
 
   try {
     const hosts = loadMaliciousHosts();
@@ -1034,15 +1377,20 @@ async function main() {
     waTransport: transport.name,
     maskWorker: maskClient.baseURL,
     waActionGapMs: pacer.gapMs,
+    inboundMaxConcurrency,
     llmReviewEnabled: Boolean(llmReview.enabled),
     llmReviewModel: llmReview.enabled ? llmReview.model : null,
     contextLlmEnabled: contextOn,
     contextLlmMessages: contextOn ? contextMessages : 0,
     operatorMode: operator.mode(),
+    operatorPaused: Boolean(operator.paused?.()),
     operatorSetup: operator.needsSetup(),
+    caregiverWebhook: caregiverAlert.config.webhookEnabled,
+    heartbeat: caregiverAlert.config.heartbeatEnabled,
   });
 
   attachHandlers(transport, {
+    env,
     maskClient,
     llmReview,
     pacer,
@@ -1052,6 +1400,7 @@ async function main() {
     llmCooldownStore,
     botContactNames,
     userRestoredChats,
+    caregiverAlert,
   });
   await transport.initialize();
 }
@@ -1059,14 +1408,23 @@ async function main() {
 module.exports = {
   createMaskClient,
   createWhatsAppTransport,
+  StartupPreflightError,
+  runStartupPreflight,
   handleWaMessage,
   attachHandlers,
   main,
+  resolveInboundMaxConcurrency,
+  createConcurrencyLimiter,
+  DEFAULT_INBOUND_MAX_CONCURRENCY,
 };
 
 if (require.main === module) {
   main().catch((err) => {
-    log.error('fatal', { error: err.message });
+    if (err && (err.name === 'StartupPreflightError' || /^\[ERROR\]/.test(String(err.message || '')))) {
+      console.error(err.message);
+    } else {
+      log.error('fatal', { error: err.message });
+    }
     process.exit(1);
   });
 }
