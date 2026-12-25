@@ -2015,7 +2015,11 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 }
 
 func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Message) {
-	pollUpdate := unwrapE2EMessage(evt.Message).GetPollUpdateMessage()
+	if evt == nil || evt.Message == nil || isIgnoredChat(evt.Info) {
+		return
+	}
+	content, _, envForwarded := unwrapE2EEnvelopes(evt.Message)
+	pollUpdate := content.GetPollUpdateMessage()
 	if pollUpdate == nil {
 		return
 	}
@@ -2027,7 +2031,9 @@ func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Messag
 	if cli == nil {
 		return
 	}
-	voteMsg, err := cli.DecryptPollVote(ctx, evt)
+	voteEvt := *evt
+	voteEvt.Message = content
+	voteMsg, err := cli.DecryptPollVote(ctx, &voteEvt)
 	if err != nil {
 		b.log.Warnf("failed to decrypt poll vote for %s: %v", parentID, err)
 		return
@@ -2037,12 +2043,20 @@ func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Messag
 		return
 	}
 	selected := ResolvePollVoteOptions(options, voteMsg.GetSelectedOptions())
+	payload := map[string]any{
+		"parentMessageId": parentID,
+		"selectedOptions": selected,
+		"isForwarded":     envForwarded || extractMessageContent(evt.Message).isForwarded,
+	}
+	if chatID := canonicalJID(evt.Info.Chat); chatID != "" {
+		payload["chatId"] = chatID
+	}
+	if voterID := canonicalJID(evt.Info.Sender); voterID != "" {
+		payload["voter"] = voterID
+	}
 	b.hub.Publish(BridgeEvent{
 		Type: "vote_update",
-		Data: map[string]any{
-			"parentMessageId": parentID,
-			"selectedOptions": selected,
-		},
+		Data: payload,
 	})
 }
 
