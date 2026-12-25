@@ -1070,6 +1070,33 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 	}
 }
 
+func (b *WhatsmeowBridge) markDisconnectedLocked(clearLogin bool) {
+	b.connGen++
+	b.connected = false
+	if clearLogin {
+		b.loggedIn = false
+		b.syncNeedsFull = false
+	}
+	b.readyEmitted = false
+	b.contactsSynced = false
+	b.syncAttemptActive = false
+	b.syncNeedsRetry = false
+}
+
+func (b *WhatsmeowBridge) publishPermanentDisconnect(reason string, extra map[string]any) {
+	b.mu.Lock()
+	b.markDisconnectedLocked(true)
+	b.mu.Unlock()
+	data := map[string]any{"reason": reason}
+	for k, v := range extra {
+		data[k] = v
+	}
+	b.hub.Publish(BridgeEvent{
+		Type: "disconnected",
+		Data: data,
+	})
+}
+
 func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1182,12 +1209,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 
 	case *events.Disconnected:
 		b.mu.Lock()
-		b.connGen++
-		b.connected = false
-		b.readyEmitted = false
-		b.contactsSynced = false
-		b.syncAttemptActive = false
-		b.syncNeedsRetry = false
+		b.markDisconnectedLocked(false)
 		b.mu.Unlock()
 		b.hub.Publish(BridgeEvent{
 			Type: "disconnected",
@@ -1196,20 +1218,70 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 
 	case *events.LoggedOut:
 		b.mu.Lock()
-		b.connGen++
-		b.connected = false
-		b.loggedIn = false
-		b.readyEmitted = false
-		b.contactsSynced = false
-		b.syncAttemptActive = false
-		b.syncNeedsRetry = false
-		b.syncNeedsFull = false
+		b.markDisconnectedLocked(true)
 		b.mu.Unlock()
 		b.hub.Publish(BridgeEvent{
 			Type: "disconnected",
 			Data: map[string]any{"reason": evt.Reason.String()},
 		})
 		b.restartPairingAfterLogout()
+
+	case *events.StreamReplaced:
+		b.publishPermanentDisconnect("stream_replaced", nil)
+
+	case *events.ClientOutdated:
+		b.publishPermanentDisconnect("client_outdated", nil)
+
+	case *events.TemporaryBan:
+		extra := map[string]any{}
+		if evt != nil {
+			extra["code"] = int(evt.Code)
+			extra["expireSeconds"] = int64(evt.Expire / time.Second)
+		}
+		b.publishPermanentDisconnect("temporary_ban", extra)
+
+	case *events.CATRefreshError:
+		b.publishPermanentDisconnect("cat_refresh_error", nil)
+
+	case *events.ConnectFailure:
+		extra := map[string]any{}
+		if evt != nil {
+			extra["code"] = int(evt.Reason)
+		}
+		b.publishPermanentDisconnect("connect_failure", extra)
+
+	case *events.StreamError:
+		extra := map[string]any{}
+		if evt != nil {
+			if b.log != nil {
+				b.log.Warnf("whatsmeow stream error code=%s", evt.Code)
+			}
+			if evt.Code != "" {
+				extra["code"] = evt.Code
+			}
+		}
+		b.mu.Lock()
+		b.markDisconnectedLocked(false)
+		b.mu.Unlock()
+		data := map[string]any{"reason": "stream_error"}
+		for k, v := range extra {
+			data[k] = v
+		}
+		b.hub.Publish(BridgeEvent{
+			Type: "disconnected",
+			Data: data,
+		})
+
+	case *events.KeepAliveTimeout:
+		if b.log != nil {
+			errorCount := 0
+			var lastSuccess time.Time
+			if evt != nil {
+				errorCount = evt.ErrorCount
+				lastSuccess = evt.LastSuccess
+			}
+			b.log.Warnf("whatsmeow keepalive timeout errorCount=%d lastSuccess=%s", errorCount, lastSuccess.UTC().Format(time.RFC3339))
+		}
 
 	case *events.Message:
 		b.handleIncomingMessage(evt)

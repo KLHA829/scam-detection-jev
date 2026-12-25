@@ -292,6 +292,95 @@ def encoder_source_identity(encoder_id: str) -> tuple[str | None, bool]:
     return (None if digest is None else f"hf-cache:{digest}"), False
 
 
+def _tokenizer_json_max_length(path: Path) -> int | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    model = data.get("model")
+    if not isinstance(model, dict):
+        return None
+    value = model.get("max_position_embeddings")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _self_contained_local_cache_valid(
+    directory: Path,
+    meta: dict,
+    expected_mode: str,
+) -> bool:
+    if meta.get("encoder_is_local") is not True:
+        return False
+    fingerprint = meta.get("encoder_fingerprint")
+    if (
+        not isinstance(fingerprint, str)
+        or not fingerprint.startswith("dir:")
+        or len(fingerprint) <= len("dir:")
+    ):
+        return False
+    hidden_size = meta.get("hidden_size")
+    if (
+        not isinstance(hidden_size, int)
+        or isinstance(hidden_size, bool)
+        or hidden_size <= 0
+    ):
+        return False
+    pad_token_id = meta.get("pad_token_id")
+    if (
+        not isinstance(pad_token_id, int)
+        or isinstance(pad_token_id, bool)
+        or pad_token_id < 0
+    ):
+        return False
+    if meta.get("padding_side") not in ("left", "right"):
+        return False
+    for optional_text_key in ("source_encoder_id", "lora_state_digest"):
+        optional_value = meta.get(optional_text_key)
+        if optional_value is not None and (
+            not isinstance(optional_value, str) or not optional_value.strip()
+        ):
+            return False
+    max_length = meta.get("max_length")
+    if max_length is not None:
+        if (
+            not isinstance(max_length, int)
+            or isinstance(max_length, bool)
+            or max_length <= 0
+        ):
+            return False
+        tokenizer_max_length = _tokenizer_json_max_length(directory / "tokenizer.json")
+        if tokenizer_max_length is not None and tokenizer_max_length != max_length:
+            return False
+    meta_layers = meta.get("feature_layers")
+    if expected_mode == "concat":
+        if (
+            not isinstance(meta_layers, int)
+            or isinstance(meta_layers, bool)
+            or meta_layers <= 0
+        ):
+            return False
+    elif meta_layers is not None and (
+        not isinstance(meta_layers, int)
+        or isinstance(meta_layers, bool)
+        or meta_layers <= 0
+    ):
+        return False
+    output_hidden_states = meta.get("output_hidden_states")
+    if output_hidden_states is not None:
+        if not isinstance(output_hidden_states, bool):
+            return False
+        if output_hidden_states != (expected_mode == "concat"):
+            return False
+    external_data = meta.get("external_data", True)
+    if not isinstance(external_data, bool):
+        return False
+    return not external_data or (directory / "encoder.onnx.data").is_file()
+
+
 def onnx_encoder_cache_valid(
     directory: Path,
     encoder_id: str,
@@ -301,7 +390,6 @@ def onnx_encoder_cache_valid(
 ) -> bool:
     required = (
         directory / "encoder.onnx",
-        directory / "encoder.onnx.data",
         directory / "tokenizer.json",
         directory / "tokenizer_meta.json",
     )
@@ -319,11 +407,16 @@ def onnx_encoder_cache_valid(
         return False
     if "encoder_fingerprint" not in meta:
         return False
+    external_data = meta.get("external_data", True)
+    if not isinstance(external_data, bool):
+        return False
+    if external_data and not (directory / "encoder.onnx.data").is_file():
+        return False
     expected_mode = str(feature_mode or "last")
     if str(meta.get("feature_mode") or "last") != expected_mode:
         return False
+    meta_layers = meta.get("feature_layers")
     if expected_mode == "concat":
-        meta_layers = meta.get("feature_layers")
         if (
             not isinstance(meta_layers, int)
             or isinstance(meta_layers, bool)
@@ -332,11 +425,28 @@ def onnx_encoder_cache_valid(
             return False
         if int(feature_layers) > 0 and meta_layers != int(feature_layers):
             return False
-    fingerprint, is_local = encoder_source_identity(source_encoder_id or encoder_id)
-    if is_local:
-        return fingerprint is not None and meta.get("encoder_fingerprint") == fingerprint
-    if meta.get("encoder_is_local"):
+    elif meta_layers is not None and (
+        not isinstance(meta_layers, int)
+        or isinstance(meta_layers, bool)
+        or meta_layers <= 0
+    ):
         return False
+    source_id = source_encoder_id or encoder_id
+    fingerprint, is_local = encoder_source_identity(source_id)
+    if is_local:
+        if fingerprint is not None:
+            return meta.get("encoder_fingerprint") == fingerprint
+        local_dir = Path(source_id).expanduser()
+        if local_dir.exists():
+            return False
+        return _self_contained_local_cache_valid(directory, meta, expected_mode)
+    if meta.get("encoder_is_local"):
+        if fingerprint is not None:
+            return False
+        local_dir = Path(source_id).expanduser()
+        if local_dir.exists():
+            return False
+        return _self_contained_local_cache_valid(directory, meta, expected_mode)
     if fingerprint is not None:
         return meta.get("encoder_fingerprint") == fingerprint
     return True
@@ -811,6 +921,53 @@ def viterbi_decode_crf(
 
 
 _ERF_FUNC = None
+_ERF_SERIES_TERMS = 32
+_ERF_CONTINUED_FRACTION_TERMS = 45
+_INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
+_TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
+_ERF_SERIES_COEFFICIENTS = tuple(
+    ((-1.0) ** index) / (math.factorial(index) * (2 * index + 1))
+    for index in range(_ERF_SERIES_TERMS)
+)
+
+
+def _erf_numpy(values):
+    import numpy as np
+
+    x = np.asarray(values, dtype=np.float64)
+    original_shape = x.shape
+    flat = x.reshape(-1)
+    result = np.full(flat.shape, np.nan, dtype=np.float64)
+    magnitudes = np.abs(flat)
+
+    small_mask = np.isfinite(flat) & (magnitudes <= 2.0)
+    if np.any(small_mask):
+        small = flat[small_mask]
+        squared = small * small
+        poly = np.zeros_like(squared)
+        for coefficient in reversed(_ERF_SERIES_COEFFICIENTS):
+            poly = poly * squared + coefficient
+        result[small_mask] = _TWO_OVER_SQRT_PI * small * poly
+
+    large_mask = np.isfinite(flat) & (magnitudes > 2.0) & (magnitudes < 6.0)
+    if np.any(large_mask):
+        large = flat[large_mask]
+        large_magnitudes = magnitudes[large_mask]
+        quotient = large_magnitudes.copy()
+        for index in range(_ERF_CONTINUED_FRACTION_TERMS, 0, -1):
+            quotient = large_magnitudes + (0.5 * index) / quotient
+        erfc = (
+            _INV_SQRT_PI
+            * np.exp(-(large_magnitudes * large_magnitudes))
+            / quotient
+        )
+        result[large_mask] = np.copysign(1.0 - erfc, large)
+
+    saturated_mask = ~np.isnan(flat) & (magnitudes >= 6.0)
+    if np.any(saturated_mask):
+        result[saturated_mask] = np.copysign(1.0, flat[saturated_mask])
+
+    return result.reshape(original_shape)
 
 
 def _resolve_erf():
@@ -819,9 +976,7 @@ def _resolve_erf():
         try:
             from scipy.special import erf as scipy_erf
         except ImportError:
-            import numpy as np
-
-            scipy_erf = np.vectorize(math.erf)
+            scipy_erf = _erf_numpy
         _ERF_FUNC = scipy_erf
     return _ERF_FUNC
 
