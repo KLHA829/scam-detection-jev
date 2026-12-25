@@ -82,6 +82,10 @@ describe('update-threat-feeds host parsing and safety filters', () => {
       'bit.ly',
       'docs.google.com',
       'forms.gle',
+      'flowcode.com',
+      'www.flowcode.com',
+      'scanned.page',
+      'www.scanned.page',
       'www.hsbc.com.hk',
       'payme.hsbc',
       'com.hk',
@@ -105,6 +109,26 @@ describe('update-threat-feeds host parsing and safety filters', () => {
       '3,https://com.hk/x,http://x,2026-03-01T00:00:00+00:00,yes,2026-03-01T01:00:00+00:00,yes,Other',
     ].join('\n');
     assert.deepEqual(hostsFromPhishTank(csv), ['evil-phish.com']);
+  });
+
+  it('drops legitimate QR and landing-page platforms from feed rows', () => {
+    const hkma = hostsFromHkmaPayload({
+      header: { success: true },
+      result: {
+        records: [
+          { fraud_website_address: 'https://flowcode.com/p/abc' },
+          { fraud_website_address: 'https://www.flowcode.com/p/def' },
+          { fraud_website_address: 'https://scanned.page/xyz' },
+          { fraud_website_address: 'https://www.scanned.page/xyz' },
+          { fraud_website_address: 'https://still-evil.com/q' },
+        ],
+      },
+    });
+    assert.deepEqual(hkma, ['still-evil.com']);
+    const pd = hostsFromPhishingDatabase(
+      'flowcode.com\nscanned.page\nwww.flowcode.com\nwww.scanned.page\nkept-evil.com\n',
+    );
+    assert.deepEqual(pd, ['kept-evil.com']);
   });
 });
 
@@ -505,7 +529,7 @@ describe('updateThreatFeeds orchestration', () => {
     }
   });
 
-  it('continues when one source fails and records the source error', async () => {
+  it('continues when one source fails and records the source error with allowPartial', async () => {
     const dir = tempDir('threat-feed-partial-');
     const outPath = path.join(dir, 'feed.json');
     const env = {
@@ -528,10 +552,12 @@ describe('updateThreatFeeds orchestration', () => {
         env,
         outPath,
         fetchImpl,
+        allowPartial: true,
         log: () => {},
         warn: (message) => warnings.push(message),
       });
       assert.deepEqual(payload.hosts, ['only-pd.com']);
+      assert.deepEqual(payload.failed_sources, ['hkma']);
       const hkma = payload.sources.find((source) => source.id === 'hkma');
       assert.match(hkma.error, /HKMA API HTTP 503/);
       assert.equal(hkma.included, 0);
@@ -539,9 +565,166 @@ describe('updateThreatFeeds orchestration', () => {
       assert.equal(pd.included, 1);
       assert.equal(requests.some((url) => url.includes('phishtank')), false);
       assert.ok(warnings.some((line) => /hkma failed/.test(line)));
+      assert.deepEqual(JSON.parse(fs.readFileSync(outPath, 'utf8')), payload);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('fails closed by default when HKMA fails while PhishTank succeeds', async () => {
+    const dir = tempDir('threat-feed-fail-closed-');
+    const outPath = path.join(dir, 'feed.json');
+    fs.writeFileSync(outPath, '{"sentinel":true}\n');
+    const env = {
+      THREAT_FEED_SOURCES: 'hkma,phishtank',
+      PHISHTANK_CSV_URL: 'https://feeds.test/phishtank.csv',
+      HKMA_FRAUD_SCAMS_URL: 'https://feeds.test/hkma',
+      THREAT_FEED_MAX_HOSTS: '10',
+    };
+    const fetchImpl = async (url) => {
+      if (String(url).startsWith('https://feeds.test/phishtank.csv')) {
+        return textResponse(
+          [
+            PHISHTANK_HEADER,
+            '1,https://phish-one.com/a,http://x,2026-01-01T00:00:00+00:00,yes,2026-01-01T01:00:00+00:00,yes,Other',
+          ].join('\n'),
+        );
+      }
+      return textResponse('unavailable', 503);
+    };
+    try {
+      await assert.rejects(
+        updateThreatFeeds({
+          env,
+          outPath,
+          fetchImpl,
+          log: () => {},
+          warn: () => {},
+        }),
+        (err) => {
+          assert.match(err.message, /threat-feed source\(s\) failed/);
+          assert.match(err.message, /hkma: HKMA API HTTP 503/);
+          assert.match(err.message, /--allow-partial/);
+          return true;
+        },
+      );
+      assert.equal(fs.readFileSync(outPath, 'utf8'), '{"sentinel":true}\n');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows partial snapshots via --allow-partial and records failed_sources', async () => {
+    const dir = tempDir('threat-feed-cli-partial-');
+    const outPath = path.join(dir, 'feed.json');
+    const env = {
+      THREAT_FEED_SOURCES: 'hkma,phishing-database',
+      HKMA_FRAUD_SCAMS_URL: 'https://feeds.test/hkma',
+      PHISHING_DATABASE_URL: 'https://feeds.test/pd.txt',
+      THREAT_FEED_MAX_HOSTS: '10',
+    };
+    const fetchImpl = async (url) => {
+      if (String(url).startsWith('https://feeds.test/hkma')) {
+        return textResponse('unavailable', 503);
+      }
+      return textResponse('only-pd.com\n');
+    };
+    try {
+      const payload = await updateThreatFeeds({
+        env,
+        argv: ['--allow-partial', outPath],
+        fetchImpl,
+        log: () => {},
+        warn: () => {},
+      });
+      assert.deepEqual(payload.hosts, ['only-pd.com']);
+      assert.deepEqual(payload.failed_sources, ['hkma']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(outPath, 'utf8')), payload);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when an enabled source returns zero usable hosts', async () => {
+    const dir = tempDir('threat-feed-zero-source-');
+    const outPath = path.join(dir, 'feed.json');
+    const env = {
+      THREAT_FEED_SOURCES: 'hkma,phishing-database',
+      HKMA_FRAUD_SCAMS_URL: 'https://feeds.test/hkma',
+      PHISHING_DATABASE_URL: 'https://feeds.test/pd.txt',
+    };
+    const fetchImpl = async (url) => {
+      if (String(url).startsWith('https://feeds.test/hkma')) {
+        return jsonResponse({ header: { success: true }, result: { records: [] } });
+      }
+      return textResponse('only-pd.com\n');
+    };
+    try {
+      await assert.rejects(
+        updateThreatFeeds({
+          env,
+          outPath,
+          fetchImpl,
+          log: () => {},
+          warn: () => {},
+        }),
+        /hkma: returned zero usable hosts/,
+      );
+      assert.equal(fs.existsSync(outPath), false);
+
+      const partial = await updateThreatFeeds({
+        env,
+        outPath,
+        fetchImpl,
+        allowPartial: true,
+        log: () => {},
+        warn: () => {},
+      });
+      assert.deepEqual(partial.hosts, ['only-pd.com']);
+      assert.deepEqual(partial.failed_sources, ['hkma']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unknown THREAT_FEED_SOURCES names instead of falling back to all', async () => {
+    const dir = tempDir('threat-feed-unknown-source-');
+    const outPath = path.join(dir, 'feed.json');
+    let fetches = 0;
+    try {
+      await assert.rejects(
+        updateThreatFeeds({
+          env: { THREAT_FEED_SOURCES: 'typohkma' },
+          outPath,
+          fetchImpl: async () => {
+            fetches += 1;
+            return textResponse('');
+          },
+          log: () => {},
+          warn: () => {},
+        }),
+        (err) => {
+          assert.match(err.message, /unknown THREAT_FEED_SOURCES value\(s\): typohkma/);
+          assert.match(err.message, /phishtank, hkma, phishing-database/);
+          return true;
+        },
+      );
+      assert.equal(fetches, 0);
+      assert.equal(fs.existsSync(outPath), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults empty THREAT_FEED_SOURCES to all sources', async () => {
+    assert.deepEqual(
+      [...require('./update-threat-feeds').parseEnabledSources(' , ')],
+      ['phishtank', 'hkma', 'phishing-database'],
+    );
+    assert.deepEqual(
+      [...require('./update-threat-feeds').parseEnabledSources(undefined)],
+      ['phishtank', 'hkma', 'phishing-database'],
+    );
   });
 
   it('refuses to write when all sources fail or produce zero hosts', async () => {
