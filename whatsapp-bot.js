@@ -55,6 +55,7 @@ const {
 const {
   loadMaliciousHosts,
   startMaliciousHostsWatcher,
+  stopMaliciousHostsWatcher,
 } = require('./lib/malicious-hosts');
 const {
   createLlmReviewCooldownStore,
@@ -76,6 +77,7 @@ const {
  *   archiveChat: (chat: any) => Promise<any>,
  *   on: (event: string, handler: (...args: any[]) => any) => any,
  *   initialize: () => Promise<any>,
+ *   destroy?: () => Promise<any>,
  * }} BotTransport
  */
 
@@ -571,7 +573,7 @@ const PRE_READY_HOLD_MAX = 200;
 /**
  * @param {BotTransport} transport
  * @param {BotDeps} deps
- * @returns {void}
+ * @returns {{ stop: () => void }}
  */
 function attachHandlers(transport, deps) {
   const inboundLimit = createConcurrencyLimiter(
@@ -896,7 +898,7 @@ function attachHandlers(transport, deps) {
 
   let connected = false;
   let activeSessionId = transport.getSessionId?.();
-  caregiverAlert.startHeartbeat?.({
+  const stopHeartbeat = caregiverAlert.startHeartbeat?.({
     isHealthy: () => connected && screening.healthy(),
   });
 
@@ -1215,6 +1217,32 @@ function attachHandlers(transport, deps) {
     connected = false;
     log.warn('disconnected', { reason });
   });
+
+  let stopped = false;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    try {
+      clearInterval(setupReminderTimer);
+    } catch (err) {
+      log.warn('setup reminder timer cleanup failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+    try {
+      if (typeof stopHeartbeat === 'function') stopHeartbeat();
+      else if (typeof caregiverAlert.stopHeartbeat === 'function') caregiverAlert.stopHeartbeat();
+    } catch (err) {
+      log.warn('heartbeat cleanup failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+    if (qrOutPath) {
+      try {
+        removeQrFile(qrOutPath);
+      } catch (err) {
+        log.warn('QR pairing page cleanup failed', { path: qrOutPath, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  return { stop };
 }
 
 class StartupPreflightError extends Error {
@@ -1322,7 +1350,93 @@ async function runStartupPreflight({ env = process.env, maskClient, llmReview } 
 }
 
 /**
- * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, preflight?: Function, transport?: BotTransport}} [options]
+ * @typedef {Object} GracefulShutdownOptions
+ * @property {{ destroy?: () => any } | null} [transport]
+ * @property {{ stop?: () => void } | null} [cleanup]
+ * @property {(() => void) | null} [stopWatcher]
+ * @property {NodeJS.ProcessEnv} [env]
+ * @property {number} [timeoutMs]
+ * @property {(code: number) => void} [onExit]
+ */
+
+/**
+ * Build an idempotent shutdown runner. Every step is individually guarded so a
+ * failure in one cleanup step never skips the next.
+ * @param {GracefulShutdownOptions} [options]
+ * @returns {(signal?: string) => Promise<number>}
+ */
+function createGracefulShutdown({
+  transport = null,
+  cleanup = null,
+  stopWatcher = null,
+  env = process.env,
+  timeoutMs = 5000,
+  onExit,
+} = {}) {
+  /** @type {Promise<number> | null} */
+  let inFlight = null;
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 5000;
+
+  return function shutdown(signal) {
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      log.info('shutting down WhatsApp bot', { signal });
+      try {
+        cleanup?.stop?.();
+      } catch (err) {
+        log.warn('shutdown cleanup failed', { error: err && err.message ? err.message : String(err) });
+      }
+      try {
+        stopWatcher?.();
+      } catch (err) {
+        log.warn('shutdown watcher cleanup failed', { error: err && err.message ? err.message : String(err) });
+      }
+      const qrOutPath = String(((env || process.env).WA_QR_OUT_PATH) || '').trim();
+      if (qrOutPath) {
+        try {
+          removeQrFile(qrOutPath);
+        } catch (err) {
+          log.warn('QR pairing page cleanup failed', { path: qrOutPath, error: err && err.message ? err.message : String(err) });
+        }
+      }
+
+      let code = 0;
+      const destroy = transport && typeof transport.destroy === 'function'
+        ? transport.destroy.bind(transport)
+        : null;
+      if (destroy) {
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => destroy()),
+            new Promise((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('transport destroy timed out')), timeout);
+              if (timer && typeof timer.unref === 'function') timer.unref();
+            }),
+          ]);
+        } catch (err) {
+          code = 1;
+          log.warn('transport destroy failed or timed out during shutdown', {
+            error: err && err.message ? err.message : String(err),
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+      try {
+        onExit?.(code);
+      } catch (err) {
+        log.warn('shutdown exit handler failed', { error: err && err.message ? err.message : String(err) });
+      }
+      return code;
+    })();
+    return inFlight;
+  };
+}
+
+/**
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, preflight?: Function, transport?: BotTransport, signalTarget?: any, installSignalHandlers?: boolean, stopWatcher?: () => void, shutdownTimeoutMs?: number, onExit?: (code: number) => void}} [options]
  * @returns {Promise<void>}
  */
 async function main(options = {}) {
@@ -1354,60 +1468,120 @@ async function main(options = {}) {
   });
   const transport = options.transport || createWhatsAppTransport({ env });
   const caregiverAlert = createCaregiverAlert({ env });
+  const stopWatcher = options.stopWatcher || stopMaliciousHostsWatcher;
 
+  /** @type {{ stop?: () => void } | null} */
+  let cleanup = null;
+  let removeSignalListeners = () => {};
   try {
-    const hosts = loadMaliciousHosts();
-    startMaliciousHostsWatcher({
-      onReload: (reloaded) => {
-        log.info('malicious hosts reloaded', { count: reloaded.length });
-      },
-      onError: (err) => {
-        log.warn('malicious hosts reload failed; keeping previous list', {
-          error: err.message,
-        });
-      },
+    try {
+      const hosts = loadMaliciousHosts();
+      startMaliciousHostsWatcher({
+        onReload: (reloaded) => {
+          log.info('malicious hosts reloaded', { count: reloaded.length });
+        },
+        onError: (err) => {
+          log.warn('malicious hosts reload failed; keeping previous list', {
+            error: err.message,
+          });
+        },
+      });
+      log.info('malicious hosts loaded', { count: hosts.length });
+    } catch (err) {
+      log.error('malicious hosts load failed', { error: err.message });
+      process.exit(1);
+    }
+
+    log.info('starting WhatsApp scam-risk bot (mask + LLM primary, malicious-host block)', {
+      waTransport: transport.name,
+      maskWorker: maskClient.baseURL,
+      waActionGapMs: pacer.gapMs,
+      inboundMaxConcurrency,
+      llmReviewEnabled: Boolean(llmReview.enabled),
+      llmReviewModel: llmReview.enabled ? llmReview.model : null,
+      contextLlmEnabled: contextOn,
+      contextLlmMessages: contextOn ? contextMessages : 0,
+      operatorMode: operator.mode(),
+      operatorPaused: Boolean(operator.paused?.()),
+      operatorSetup: operator.needsSetup(),
+      caregiverWebhook: caregiverAlert.config.webhookEnabled,
+      heartbeat: caregiverAlert.config.heartbeatEnabled,
     });
-    log.info('malicious hosts loaded', { count: hosts.length });
+
+    cleanup = attachHandlers(transport, {
+      env,
+      maskClient,
+      llmReview,
+      pacer,
+      recentContext,
+      operator,
+      reviewQueue,
+      llmCooldownStore,
+      botContactNames,
+      userRestoredChats,
+      caregiverAlert,
+    });
+
+    const shouldInstallHandlers =
+      options.installSignalHandlers ?? (options.signalTarget ? true : require.main === module);
+    const signalTarget = shouldInstallHandlers ? (options.signalTarget || process) : null;
+    if (signalTarget) {
+      const defaultOnExit = signalTarget === process ? (code) => process.exit(code) : undefined;
+      const shutdown = createGracefulShutdown({
+        transport,
+        cleanup,
+        stopWatcher,
+        env,
+        timeoutMs: options.shutdownTimeoutMs,
+        onExit: options.onExit || defaultOnExit,
+      });
+      const onTerm = () => {
+        removeSignalListeners();
+        void shutdown('SIGTERM');
+      };
+      const onInt = () => {
+        removeSignalListeners();
+        void shutdown('SIGINT');
+      };
+      signalTarget.on('SIGTERM', onTerm);
+      signalTarget.on('SIGINT', onInt);
+      removeSignalListeners = () => {
+        const off = typeof signalTarget.off === 'function'
+          ? signalTarget.off.bind(signalTarget)
+          : typeof signalTarget.removeListener === 'function'
+            ? signalTarget.removeListener.bind(signalTarget)
+            : null;
+        if (!off) return;
+        off('SIGTERM', onTerm);
+        off('SIGINT', onInt);
+      };
+    }
+
+    await transport.initialize();
   } catch (err) {
-    log.error('malicious hosts load failed', { error: err.message });
-    process.exit(1);
+    removeSignalListeners();
+    try {
+      cleanup?.stop?.();
+    } catch (cleanupErr) {
+      log.warn('startup cleanup failed', {
+        error: cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr),
+      });
+    }
+    try {
+      stopWatcher();
+    } catch (watcherErr) {
+      log.warn('startup watcher cleanup failed', {
+        error: watcherErr && watcherErr.message ? watcherErr.message : String(watcherErr),
+      });
+    }
+    throw err;
   }
-
-  log.info('starting WhatsApp scam-risk bot (mask + LLM primary, malicious-host block)', {
-    waTransport: transport.name,
-    maskWorker: maskClient.baseURL,
-    waActionGapMs: pacer.gapMs,
-    inboundMaxConcurrency,
-    llmReviewEnabled: Boolean(llmReview.enabled),
-    llmReviewModel: llmReview.enabled ? llmReview.model : null,
-    contextLlmEnabled: contextOn,
-    contextLlmMessages: contextOn ? contextMessages : 0,
-    operatorMode: operator.mode(),
-    operatorPaused: Boolean(operator.paused?.()),
-    operatorSetup: operator.needsSetup(),
-    caregiverWebhook: caregiverAlert.config.webhookEnabled,
-    heartbeat: caregiverAlert.config.heartbeatEnabled,
-  });
-
-  attachHandlers(transport, {
-    env,
-    maskClient,
-    llmReview,
-    pacer,
-    recentContext,
-    operator,
-    reviewQueue,
-    llmCooldownStore,
-    botContactNames,
-    userRestoredChats,
-    caregiverAlert,
-  });
-  await transport.initialize();
 }
 
 module.exports = {
   createMaskClient,
   createWhatsAppTransport,
+  createGracefulShutdown,
   StartupPreflightError,
   runStartupPreflight,
   handleWaMessage,
