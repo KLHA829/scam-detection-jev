@@ -318,6 +318,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat but no new review card or poll is added, and existing unresolved cards are never evicted. |
 | `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
 | `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
+| `CAREGIVER_ALERT_TIMEOUT_MS` | `10000` | Timeout in ms for one caregiver alert webhook or heartbeat request (positive integer). Timed-out requests are aborted and release in-flight state. |
 | `WA_ACTION_GAP_MS` | `3000` | Gap between queued WhatsApp writes in ms. |
 | `WA_ACTION_PACER_JITTER_MS` | `0` | Optional random extra delay (0..N ms) added to each action-pacer gap. |
 | `ACTION_PACER_DAILY_MAX` | `0` | Optional daily cap on paced WhatsApp writes (`0` = unlimited); exceeding it rejects `pause()` and skips the write (fail closed). |
