@@ -190,7 +190,12 @@ func (s *imageService) invalidate(id string) {
 func (s *imageService) current(req imageRequest, t imageTicket, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return now.Before(t.until) && s.recent[req] == t
+	cur, ok := s.recent[req]
+	if ok && !now.Before(cur.until) {
+		delete(s.recent, req)
+		ok = false
+	}
+	return now.Before(t.until) && ok && cur == t
 }
 
 func (b *WhatsmeowBridge) resolveImageRequest(req imageRequest) (imageRequest, bool) {
@@ -208,7 +213,14 @@ func (s *imageService) take(req imageRequest, now time.Time) (imageTicket, bool)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.recent[req]
-	if !ok || t.taken || !now.Before(t.until) {
+	if !ok {
+		return imageTicket{}, false
+	}
+	if !now.Before(t.until) {
+		delete(s.recent, req)
+		return imageTicket{}, false
+	}
+	if t.taken {
 		return imageTicket{}, false
 	}
 	t.taken = true

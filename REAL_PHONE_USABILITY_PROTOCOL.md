@@ -54,8 +54,7 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
   - Do they hesitate or accidentally tap 「保持封鎖」?
   - After unblocking, do they understand the person is unblocked and no longer hidden?
 
-### Scenario 4 — Status Check & Possible Missed Messages *(Blocked on future feature PR — excluded from current-build gate)*
-> **Not runnable on this build.** The current self-chat menu (`MENU_OPTIONS` in `lib/review-prompt.js`) only contains `改處理方式`, `睇最近封鎖咗邊個`, `幫人解除封鎖`, and `點用`; `睇檢查狀態` and stream/replay gap notices are implemented in open feature PRs (e.g., #353 / #354 / #355). Run this scenario only after those PRs land.
+### Scenario 4 — Status Check & Possible Missed Messages
 - **Setup:** Show self-chat menu (or ask participant to type/find 「選單」).
 - **Task:** 「你想知個助手依家有冇正常幫你睇訊息，你會點做？」
 - **Observe:**
@@ -63,8 +62,7 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
   - After reading the response, can they explain in their own words whether the bot is working and whether any messages might have been missed?
   - Specifically test a **simulated gap notice** (e.g., 「頭先斷咗線，依家連返喇。… 嘅訊息可能漏咗檢查。」): do they understand that *no alert does not mean safe*?
 
-### Scenario 5 — Urgent Help After Sharing a Code / Paying (Tap-Only) *(Blocked on future feature PR — excluded from current-build gate)*
-> **Not runnable on this build.** `求助（過咗數、畀咗驗證碼或唔肯定）`, `我畀咗銀行驗證碼`, and the 18222 / 999 runtime copy are not yet in `main` (tracked in open PR #349). Run this scenario only after that PR lands.
+### Scenario 5 — Urgent Help After Sharing a Code / Paying (Tap-Only)
 - **Setup:** Open self-chat menu.
 - **Task:** 「假設你頭先唔小心畀咗銀行驗證碼人，依家好驚，你會點搵幫手？」
 - **Observe:**
@@ -72,19 +70,18 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
   - Do they understand the single immediate action (call the bank number printed on the back of the card, **not** a number in the chat)?
   - Do they notice the 18222 「防騙易」 and 999 references without feeling overwhelmed?
 
-### Scenario 6 — Practice Flow (No Real Call) *(Blocked on future feature PR — excluded from current-build gate)*
-> **Not runnable on this build.** `防騙練習（假例子）` is not yet in `main` (tracked in open PR #350). Run this scenario only after that PR lands.
+### Scenario 6 — Practice Flow (No Real Call)
 - **Setup:** Open 「防騙練習（假例子）」 from the menu.
 - **Observe:**
   - Do they understand it is only practice (no real call, no settings changed)?
   - Which option do they choose when asked which number to call to check a family money request?
 
 ### Scenario 7 — Quiet Personal Notes
-> **Build routing note:** On this build (`lib/self-chat.js`, `SHORT_TEXT_MAX_CHARS = 10`), any unquoted self-chat text of **10 characters or fewer** after setup intentionally opens the menu poll (so short notes like 「明日買菜」 or 「1」 will **not** stay quiet unless a future PR such as #351 changes that routing).
-- **Setup:** Participant types a normal personal note **longer than 10 characters** in self-chat (e.g., 「聽日朝早去街市買菜同記得攞包裹」).
+> **Build routing note:** On this build (`lib/operator-commands.js`), unquoted self-chat personal notes stay quiet regardless of length. Only recognised commands (such as 「選單」 or 「設定」) open the menu or settings poll.
+- **Setup:** Participant types a normal personal note in self-chat (e.g., 「聽日朝早去街市買菜同記得攞包裹」).
 - **Observe:**
-  - Does the bot stay quiet on the >10-character note (no confusing error message or menu spam)?
-  - After typing a short prompt (e.g., 「選單」 or a message of ≤10 characters), can they still reach the menu?
+  - Does the bot stay quiet on the personal note (no confusing error message or menu spam)?
+  - After typing a recognised command (e.g., 「選單」), can they still reach the menu?
 
 ## Observation Sheet (Per Participant)
 
@@ -98,8 +95,8 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
 | S1: Time from message to noticing warning (seconds) | |
 | S1: Stated safe next step (call old number / ask trusted person) | Yes / No |
 | S2–S3: Completed without typing? *(tap-only scenarios)* | Yes / No (note where typed) |
-| S7: Quiet on >10-char note and menu reachable via short prompt? | Yes / No (note behavior) |
-| S4–S6 *(when unblocked)*: Notes | Blocked / Not run / Observations |
+| S7: Quiet personal note and menu reachable via 「選單」? | Yes / No (note behavior) |
+| S4–S6: Notes | Not run / Observations |
 | Words participant did not understand | |
 | Any moment participant felt anxious or thought money was lost | |
 
@@ -112,7 +109,7 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
   - More than 1 participant cannot unblock the right person in **Scenario 3** using taps alone.
 - **Comprehensibility failure:**
   - Any participant fails to identify who a warning is about in **Scenarios 1–3**.
-  - *(Once Scenario 4 lands and is unblocked:)* Any participant interprets 「冇提醒」 as "guaranteed safe" in **Scenario 4**.
+  - Any participant interprets 「冇提醒」 as "guaranteed safe" in **Scenario 4**.
 
 If Scenario 1 fails on real phones, record the OS/WhatsApp behavior (self-chat notifications suppressed, buried below active chat, etc.) before changing code — the design decision on warning delivery depends directly on that evidence.
 
