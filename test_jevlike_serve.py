@@ -1031,8 +1031,15 @@ class HeadStateTests(unittest.TestCase):
 
 
 class UnloadedWorkerTests(unittest.TestCase):
-    def test_mask_helpers_do_nothing_until_a_head_is_loaded(self):
-        self.assertEqual(serve.model_mask_spans("電話91234567"), [])
+    def test_mask_helpers_fail_closed_until_runtime_is_loaded(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "PII mask runtime is not fully initialized"
+        ):
+            serve.model_mask_spans("電話91234567")
+        with self.assertRaisesRegex(
+            RuntimeError, "PII mask runtime is not fully initialized"
+        ):
+            serve.model_mask_spans_batch(["電話91234567"])
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.pt"
             with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(missing)}):
@@ -1074,6 +1081,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             bad = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"not-json",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1097,6 +1105,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             not_object = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"[]",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1106,6 +1115,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             text_mask = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=json.dumps({"text": "電話91234567"}).encode(),
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -1136,7 +1146,10 @@ class UnloadedWorkerTests(unittest.TestCase):
                     f"http://127.0.0.1:{port}/v1/mask",
                     method="POST",
                     data=json.dumps({"messages": ["hi"]}).encode(),
-                    headers={"Authorization": "Bearer secret"},
+                    headers={
+                        "Authorization": "Bearer secret",
+                        "content-type": "application/json",
+                    },
                 )
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(valid_key)
@@ -1168,6 +1181,232 @@ class UnloadedWorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+
+class MaskRuntimeFailClosedTests(unittest.TestCase):
+    def _start_server(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def _stop_server(self, server):
+        server.shutdown()
+        server.server_close()
+
+    def test_health_is_not_ready_when_any_runtime_global_is_missing(self):
+        from urllib.request import urlopen
+
+        server, port = self._start_server()
+        full_runtime = {
+            "_MASK_HEAD": object(),
+            "_ENCODER": object(),
+            "_TOKENIZER": object(),
+            "_DEVICE": "cpu",
+        }
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                for missing in full_runtime:
+                    values = dict(full_runtime)
+                    values[missing] = None
+                    with self.subTest(missing=missing), patch.multiple(serve, **values):
+                        with urlopen(f"http://127.0.0.1:{port}/health") as res:
+                            body = json.loads(res.read().decode())
+                        self.assertEqual(res.status, 200)
+                        self.assertFalse(body["ok"])
+                        self.assertFalse(body["pii_mask"])
+                        self.assertIsNone(body["pii_mask_threshold"])
+                        self.assertIsNone(body["mask_temperature"])
+                with patch.multiple(serve, **full_runtime):
+                    with urlopen(f"http://127.0.0.1:{port}/health") as res:
+                        body = json.loads(res.read().decode())
+                    self.assertEqual(res.status, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertTrue(body["pii_mask"])
+        finally:
+            self._stop_server(server)
+
+    def test_partial_runtime_mask_functions_raise_runtime_error(self):
+        full_runtime = {
+            "_MASK_HEAD": object(),
+            "_ENCODER": object(),
+            "_TOKENIZER": object(),
+            "_DEVICE": "cpu",
+        }
+        for missing in full_runtime:
+            values = dict(full_runtime)
+            values[missing] = None
+            with self.subTest(missing=missing), patch.multiple(serve, **values):
+                checks = (
+                    lambda: serve.mask_payload(["private"]),
+                    lambda: serve.model_mask_spans_batch(["private"]),
+                    lambda: serve.model_mask_spans("private"),
+                    lambda: serve._run_model_mask_spans_batch_bio_onnx(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_bio_torch(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_onnx(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_attention(["private"]),
+                )
+                for check in checks:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "PII mask runtime is not fully initialized"
+                    ):
+                        check()
+
+    def test_partial_runtime_http_mask_returns_503(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.multiple(
+                    serve,
+                    _MASK_HEAD=object(),
+                    _ENCODER=object(),
+                    _TOKENIZER=object(),
+                    _DEVICE=None,
+                ),
+            ):
+                request = Request(
+                    f"http://127.0.0.1:{port}/v1/mask",
+                    data=json.dumps({"messages": ["private"]}).encode(),
+                    headers={"content-type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(request)
+                self.assertEqual(ctx.exception.code, 503)
+                error_body = json.loads(ctx.exception.read().decode())
+                self.assertEqual(
+                    error_body,
+                    {"error": "PII mask runtime is not fully initialized"},
+                )
+        finally:
+            self._stop_server(server)
+
+
+class KeepAliveBodyTests(unittest.TestCase):
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def test_get_with_content_length_closes_connection(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 200", response)
+        self.assertIn(b"connection: close", response.lower())
+
+    def test_post_with_non_chunked_transfer_encoding_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            with patch.object(serve, "API_KEY", ""):
+                response = self._exchange(
+                    port,
+                    b"POST /v1/mask HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: gzip\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"\r\n"
+                    b"\x1f\x8b\x08\x00",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
+    def test_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        cases = [
+            b"Content-Length: 2\r\nContent-Length: 5\r\n",
+            b"Content-Length: 2\r\nContent-Length: 2\r\n",
+            b"Content-Length: 2, 2\r\n",
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                port = server.server_address[1]
+                try:
+                    with patch.object(serve, "API_KEY", ""):
+                        response = self._exchange(
+                            port,
+                            b"POST /v1/mask HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + headers
+                            + b"\r\n"
+                            b"{}",
+                        )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                self.assertIn(b"HTTP/1.1 400", response)
+                self.assertIn(b"connection: close", response.lower())
+
+    def test_get_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
+
 class OnnxRuntimeSettingsTests(unittest.TestCase):
     def test_resolve_backend_defaults_and_validation(self):
         with patch.dict(os.environ, {"JEVLIKE_BACKEND": ""}):
@@ -1192,6 +1431,236 @@ class OnnxRuntimeSettingsTests(unittest.TestCase):
             self.assertEqual(serve.resolve_onnx_cache_dir(), Path("/tmp/onnx-cache"))
         with patch.dict(os.environ, {"JEVLIKE_THREADS": "0"}):
             self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+
+
+class OnnxOnlyServingTests(unittest.TestCase):
+    def test_importing_worker_without_torch_succeeds(self):
+        import subprocess
+
+        script = "\n".join(
+            [
+                "import builtins, sys",
+                "real_import = builtins.__import__",
+                "def guarded(name, *args, **kwargs):",
+                "    if name.split('.', 1)[0] in {'torch', 'transformers', 'jevlike'}:",
+                "        raise ModuleNotFoundError(\"No module named 'torch'\", name='torch')",
+                "    return real_import(name, *args, **kwargs)",
+                "builtins.__import__ = guarded",
+                "import jevlike_serve as serve",
+                "assert 'torch' not in sys.modules",
+                "assert serve.resolve_backend() == 'auto'",
+                "assert isinstance(serve._onnx_deps_available(), bool)",
+                "print('ok')",
+            ]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
+    def test_pre_exported_onnx_cache_loads_without_importing_torch(self):
+        import builtins
+        import types
+
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 8,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                real_import = builtins.__import__
+
+                def no_torch_import(name, *args, **kwargs):
+                    if name.split(".", 1)[0] in {"torch", "transformers", "jevlike"}:
+                        raise AssertionError(f"ONNX path imported {name}")
+                    return real_import(name, *args, **kwargs)
+
+                tokenizer_stub = types.SimpleNamespace(pad_token_id=0, padding_side="right")
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ENCODER": encoder_id,
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=tokenizer_stub),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                ):
+                    serve.load_runtime()
+            self.assertEqual(serve._BACKEND, "onnx")
+            self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+            self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+    def test_missing_onnx_cache_without_torch_reports_actionable_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertNotIn("No module named 'torch'", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+    def test_auto_mode_missing_onnx_cache_without_torch_surfaces_onnx_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "auto",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertIn(str(cache), str(ctx.exception))
+                self.assertNotIn("PyTorch is not installed", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
 
 
 class OnnxMaskHeadParityTests(unittest.TestCase):
@@ -1825,6 +2294,348 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
                     )
         finally:
             _restore_serve_globals(saved)
+
+
+class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
+    def _write_cache(self, cache_dir, meta, *, tokenizer_json=None, data=True):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "encoder.onnx").write_bytes(b"onnx")
+        if data:
+            (cache_dir / "encoder.onnx.data").write_bytes(b"data")
+        (cache_dir / "tokenizer.json").write_text(
+            json.dumps(tokenizer_json if tokenizer_json is not None else {}),
+            encoding="utf-8",
+        )
+        (cache_dir / "tokenizer_meta.json").write_text(
+            json.dumps(meta), encoding="utf-8"
+        )
+
+    def _valid_meta(self, encoder_id):
+        return {
+            "format_version": 1,
+            "encoder_id": encoder_id,
+            "encoder_fingerprint": "dir:" + "a" * 64,
+            "encoder_is_local": True,
+            "hidden_size": 16,
+            "feature_mode": "concat",
+            "feature_layers": 2,
+            "pad_token_id": 0,
+            "padding_side": "right",
+        }
+
+    def test_existing_local_encoder_still_verifies_directory_fingerprint(self):
+        from pii_mask_head import encoder_source_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "local-encoder"
+            source.mkdir()
+            (source / "config.json").write_text("v1", encoding="utf-8")
+            fingerprint, is_local = encoder_source_identity(str(source))
+            self.assertTrue(is_local)
+            self.assertTrue(fingerprint)
+            meta = self._valid_meta(str(source))
+            meta["encoder_fingerprint"] = fingerprint
+            cache = root / "cache"
+            self._write_cache(cache, meta)
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+            (source / "config.json").write_text("v2-updated", encoding="utf-8")
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+    def test_missing_local_encoder_accepts_self_contained_cache_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "host-only-encoder")
+            meta = self._valid_meta(missing_encoder)
+            cache = root / "cache"
+            self._write_cache(
+                cache,
+                meta,
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertFalse(Path(missing_encoder).exists())
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            optional_meta = dict(
+                meta,
+                max_length=512,
+                output_hidden_states=True,
+                external_data=True,
+            )
+            optional_cache = root / "optional-cache"
+            self._write_cache(
+                optional_cache,
+                optional_meta,
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    optional_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+    def test_missing_local_encoder_rejects_mismatched_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "missing-encoder")
+            cases = [
+                ("not_local", lambda meta: meta.update(encoder_is_local=False)),
+                ("fingerprint_none", lambda meta: meta.update(encoder_fingerprint=None)),
+                ("fingerprint_empty", lambda meta: meta.update(encoder_fingerprint="")),
+                ("fingerprint_prefix", lambda meta: meta.update(encoder_fingerprint="dir:")),
+                ("fingerprint_hf", lambda meta: meta.update(encoder_fingerprint="hf:rev:abc")),
+                ("hidden_missing", lambda meta: meta.pop("hidden_size")),
+                ("hidden_zero", lambda meta: meta.update(hidden_size=0)),
+                ("hidden_bool", lambda meta: meta.update(hidden_size=True)),
+                ("pad_token_id_missing", lambda meta: meta.pop("pad_token_id")),
+                ("pad_token_id_negative", lambda meta: meta.update(pad_token_id=-1)),
+                ("pad_token_id_bool", lambda meta: meta.update(pad_token_id=True)),
+                ("padding_side_missing", lambda meta: meta.pop("padding_side")),
+                ("padding_side_invalid", lambda meta: meta.update(padding_side="center")),
+                ("source_encoder_id_empty", lambda meta: meta.update(source_encoder_id=" ")),
+                ("lora_state_digest_empty", lambda meta: meta.update(lora_state_digest="")),
+                ("max_length_zero", lambda meta: meta.update(max_length=0)),
+                ("max_length_mismatch", lambda meta: meta.update(max_length=256)),
+                (
+                    "output_hidden_states_false",
+                    lambda meta: meta.update(output_hidden_states=False),
+                ),
+                (
+                    "output_hidden_states_non_bool",
+                    lambda meta: meta.update(output_hidden_states="yes"),
+                ),
+                ("feature_layers_zero", lambda meta: meta.update(feature_layers=0)),
+                (
+                    "external_data_bad_type",
+                    lambda meta: meta.update(external_data="true"),
+                ),
+            ]
+            for index, (name, mutate) in enumerate(cases):
+                meta = self._valid_meta(missing_encoder)
+                mutate(meta)
+                cache = root / f"cache-{index}"
+                self._write_cache(
+                    cache,
+                    meta,
+                    tokenizer_json={"model": {"max_position_embeddings": 512}},
+                )
+                with self.subTest(case=name):
+                    self.assertFalse(
+                        serve._onnx_encoder_cache_valid(
+                            cache,
+                            missing_encoder,
+                            feature_mode="concat",
+                            feature_layers=2,
+                        )
+                    )
+
+            layer_mismatch = root / "layer-mismatch"
+            self._write_cache(layer_mismatch, self._valid_meta(missing_encoder))
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    layer_mismatch,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=4,
+                )
+            )
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    layer_mismatch,
+                    missing_encoder,
+                    feature_mode="last",
+                )
+            )
+
+    def test_missing_local_encoder_checks_required_artifacts_and_external_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "missing-encoder")
+            meta = self._valid_meta(missing_encoder)
+
+            no_data_cache = root / "no-data"
+            self._write_cache(no_data_cache, meta, data=False)
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    no_data_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            no_external_meta = dict(meta, external_data=False)
+            self._write_cache(no_data_cache, no_external_meta, data=False)
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    no_data_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            for artifact in ("encoder.onnx", "tokenizer.json", "tokenizer_meta.json"):
+                broken = root / f"missing-{artifact}"
+                self._write_cache(broken, meta)
+                (broken / artifact).unlink()
+                with self.subTest(artifact=artifact):
+                    self.assertFalse(
+                        serve._onnx_encoder_cache_valid(
+                            broken,
+                            missing_encoder,
+                            feature_mode="concat",
+                            feature_layers=2,
+                        )
+                    )
+
+    def test_embedded_onnx_without_external_data_passes_validation_and_loader(self):
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+        import types
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                missing_encoder = str(root / "host-only-encoder")
+                cache = root / "onnx-cache"
+                enc_dir = serve._encoder_cache_dir(cache, missing_encoder)
+                meta = self._valid_meta(missing_encoder)
+                meta.pop("feature_mode")
+                meta.pop("feature_layers")
+                meta.update(hidden_size=8, external_data=False)
+                self._write_cache(enc_dir, meta, data=False)
+
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {
+                                "task": "pii_mask",
+                                "rank": 4,
+                                "mask_threshold": 0.5,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertFalse((enc_dir / "encoder.onnx.data").exists())
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    self.assertTrue(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+                self.assertIsInstance(runtime["head"], serve._OnnxMaskHeadAdapter)
+                self.assertEqual(runtime["encoder_id"], missing_encoder)
+
+                external_meta = dict(meta, external_data=True)
+                self._write_cache(enc_dir, external_meta, data=False)
+                self.assertFalse(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    self.assertRaisesRegex(RuntimeError, "encoder.onnx.data"),
+                ):
+                    serve._load_onnx_runtime(ckpt, 1)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_existing_empty_local_encoder_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "empty-local-encoder"
+            source.mkdir()
+            cache = root / "cache"
+            self._write_cache(
+                cache,
+                self._valid_meta(str(source)),
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
 
 
 class OnnxEndToEndParityTests(unittest.TestCase):
@@ -5729,6 +6540,1014 @@ class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
         self.assertEqual(logits.shape, (1, 4, 23))
         self.assertTrue(bool(__import__("numpy").isfinite(logits).all()))
         self.assertEqual(len(head.decode_row(logits[0])), 4)
+
+
+
+class PythonWorkerOptimizationParityTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_gelu_and_layernorm_inplace_helpers_are_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            _gelu_numpy,
+            _gelu_numpy_inplace,
+            _layernorm_numpy,
+            _layernorm_numpy_inplace,
+        )
+
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(3, 5, 17)) * 4.0
+        original = x.copy()
+        expected = _gelu_numpy(x)
+        self.assertTrue(np.array_equal(x, original))
+        actual = _gelu_numpy_inplace(x.astype(np.float64).copy())
+        self.assertTrue(np.array_equal(expected, actual))
+        edge = np.array(
+            [-np.inf, -1.0, 0.0, 1.0, np.inf, np.nan], dtype=np.float64
+        )
+        with np.errstate(invalid="ignore"):
+            self.assertTrue(
+                np.array_equal(
+                    _gelu_numpy(edge),
+                    _gelu_numpy_inplace(edge.copy()),
+                    equal_nan=True,
+                )
+            )
+
+        weight = rng.normal(size=17)
+        bias = rng.normal(size=17)
+        expected_norm = _layernorm_numpy(x, weight, bias, 1e-5)
+        actual_norm = _layernorm_numpy_inplace(
+            x.astype(np.float64).copy(), weight, bias, 1e-5
+        )
+        self.assertTrue(np.array_equal(expected_norm, actual_norm))
+
+    def test_gelu_helpers_support_scalar_and_zero_d_inputs(self):
+        import math
+
+        import numpy as np
+
+        from pii_mask_head import _gelu_numpy, _gelu_numpy_inplace
+
+        for value in (0.5, np.float64(-1.25), np.array(0.5)):
+            expected = 0.5 * float(np.asarray(value)) * (
+                1.0 + math.erf(float(np.asarray(value)) / math.sqrt(2.0))
+            )
+            with self.subTest(value=repr(value)):
+                self.assertAlmostEqual(float(_gelu_numpy(value)), expected, places=12)
+                self.assertAlmostEqual(
+                    float(_gelu_numpy_inplace(value)), expected, places=12
+                )
+
+    def test_numpy_erf_fallback_is_vectorized_and_matches_math_erf(self):
+        import builtins
+        import math as math_module
+
+        import numpy as np
+
+        import pii_mask_head
+
+        saved_erf = pii_mask_head._ERF_FUNC
+        real_import = builtins.__import__
+
+        def no_scipy_import(name, *args, **kwargs):
+            if name == "scipy" or name.startswith("scipy."):
+                raise ImportError("scipy unavailable for fallback test")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            pii_mask_head._ERF_FUNC = None
+            with patch.object(builtins, "__import__", side_effect=no_scipy_import):
+                erf_func = pii_mask_head._resolve_erf()
+            self.assertIs(erf_func, pii_mask_head._erf_numpy)
+            values = np.linspace(-10.0, 10.0, 20001, dtype=np.float64)
+            expected = np.fromiter(
+                (math_module.erf(float(value)) for value in values),
+                dtype=np.float64,
+                count=values.size,
+            )
+            actual = np.asarray(erf_func(values), dtype=np.float64)
+            max_error = float(np.max(np.abs(actual - expected)))
+            self.assertLess(max_error, 1e-14)
+
+            edges = np.array(
+                [-np.inf, -6.0, 0.0, 6.0, np.inf, np.nan], dtype=np.float64
+            )
+            edge_actual = np.asarray(erf_func(edges), dtype=np.float64)
+            edge_expected = np.array(
+                [math_module.erf(float(value)) for value in edges[:-1]] + [np.nan],
+                dtype=np.float64,
+            )
+            with np.errstate(invalid="ignore"):
+                self.assertTrue(
+                    np.array_equal(edge_actual, edge_expected, equal_nan=True)
+                )
+            scalar = pii_mask_head._gelu_numpy(0.5)
+            expected_scalar = 0.5 * 0.5 * (
+                1.0 + math_module.erf(0.5 / math_module.sqrt(2.0))
+            )
+            self.assertAlmostEqual(float(scalar), expected_scalar, places=12)
+        finally:
+            pii_mask_head._ERF_FUNC = saved_erf
+
+    def test_logsumexp_step_inplace_matches_reference_axes_and_nonfinite(self):
+        import numpy as np
+
+        from pii_mask_head import _logsumexp_numpy, _logsumexp_step_inplace
+
+        rng = np.random.default_rng(11)
+        base = rng.normal(size=(7, 7)) * 3.0
+        for axis in (0, 1):
+            expected = _logsumexp_numpy(base, axis=axis)
+            buffer = base.copy()
+            out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(buffer, axis, out)
+            self.assertTrue(np.array_equal(expected, out))
+
+            edge = base.copy()
+            edge[0, 0] = np.nan
+            edge[1, 2] = np.inf
+            edge[2, 1] = -np.inf
+            expected_edge = _logsumexp_numpy(edge, axis=axis)
+            edge_buffer = edge.copy()
+            edge_out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(edge_buffer, axis, edge_out)
+            self.assertTrue(
+                np.array_equal(expected_edge, edge_out, equal_nan=True)
+            )
+
+    def test_crf_head_cached_matrices_match_public_crf_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            _effective_crf_matrices,
+            bio_allowed_masks,
+            crf_marginal_pii_probs,
+            viterbi_decode_crf,
+        )
+
+        labels = ["O", "B-X", "I-X", "B-Y", "I-Y"]
+        count = len(labels)
+        allowed, start_allowed, o_index = bio_allowed_masks(labels)
+        allowed = allowed.copy()
+        allowed[1, 4] = True
+        rng = np.random.default_rng(19)
+        transitions = (rng.normal(size=(count, count)) * 0.4).astype(np.float32)
+        start = (rng.normal(size=count) * 0.2).astype(np.float32)
+        end = (rng.normal(size=count) * 0.2).astype(np.float32)
+        weight = (rng.normal(size=(count, 2)) * 0.3).astype(np.float32)
+        bias = (rng.normal(size=count) * 0.1).astype(np.float32)
+        emissions = (rng.normal(size=(6, count)) * 2.0).astype(np.float32)
+
+        def make_head(semantics):
+            return TypedBioCrfHead(
+                {"arch": "linear", "weight": weight, "bias": bias},
+                transitions,
+                start,
+                end,
+                labels,
+                feature_mode="last",
+                feature_layers=1,
+                hidden_dim=2,
+                threshold=0.45,
+                threshold_semantics=semantics,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+                illegal_score=-10000.0,
+            )
+
+        head = make_head("force_o_below_crf_marginal")
+        expected_matrices = _effective_crf_matrices(
+            count,
+            transitions,
+            start,
+            end,
+            allowed,
+            start_allowed,
+            -10000.0,
+            labels,
+        )
+        self.assertTrue(
+            np.array_equal(head._crf_transitions_eff, expected_matrices[0])
+        )
+        self.assertTrue(np.array_equal(head._crf_start_eff, expected_matrices[1]))
+        self.assertTrue(np.array_equal(head._crf_end_eff, expected_matrices[2]))
+
+        for semantics in (
+            "force_o_below_crf_marginal",
+            "crf_marginal",
+            "force_o_below",
+        ):
+            head = make_head(semantics)
+            snapshot = emissions.copy()
+            actual = head.decode_scaled_row(emissions)
+            self.assertTrue(np.array_equal(emissions, snapshot))
+            if semantics == "force_o_below":
+                values = np.asarray(emissions, dtype=np.float64)
+                shifted = values - values.max(axis=1, keepdims=True)
+                exp_values = np.exp(shifted)
+                probabilities = exp_values / np.maximum(
+                    exp_values.sum(axis=1, keepdims=True), 1e-300
+                )
+                p_pii_force = 1.0 - probabilities[:, o_index]
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    force_o_mask=p_pii_force < 0.45,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=None,
+                )
+            else:
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=0.45,
+                )
+            self.assertEqual(actual, expected)
+
+        public_probs = crf_marginal_pii_probs(
+            emissions,
+            transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            illegal_score=-10000.0,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertTrue(
+            np.array_equal(
+                head.pii_probs(emissions, apply_temperature=False),
+                public_probs,
+            )
+        )
+        batched = np.stack([emissions, emissions[::-1]], axis=0)
+        batched_probs = head.pii_probs(batched, apply_temperature=False)
+        self.assertTrue(
+            np.array_equal(batched_probs[0], public_probs)
+        )
+        self.assertTrue(
+            np.array_equal(
+                batched_probs[1],
+                crf_marginal_pii_probs(
+                    emissions[::-1],
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    labels=labels,
+                    o_index=o_index,
+                ),
+            )
+        )
+
+    def test_normalize_text_sanitized_helper_parity_and_single_sanitize(self):
+        import pii_mask_norm
+        from pii_mask_norm import (
+            _normalize_text_with_map_sanitized,
+            normalize_text_with_map,
+            sanitize_surrogates,
+        )
+
+        texts = (
+            "a\ud800b😀電話 ９１２３４５６７",
+            "",
+            "我 個 手 機\u200b係",
+            "ｱｲｳ ＡＢＣ！",
+        )
+        for mode in ("none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"):
+            for text in texts:
+                safe = sanitize_surrogates(text)
+                expected = normalize_text_with_map(safe, mode)
+                self.assertEqual(
+                    _normalize_text_with_map_sanitized(safe, mode), expected
+                )
+                if mode != "none":
+                    self.assertEqual(
+                        normalize_text_with_map(text, mode), expected
+                    )
+
+        with patch.object(
+            pii_mask_norm,
+            "sanitize_surrogates",
+            wraps=pii_mask_norm.sanitize_surrogates,
+        ) as spy:
+            safe_text, normalized, mapping = serve._bio_normalize_text(
+                "電話\ud800😀", "nfkc_zw_ws_emoji"
+            )
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(safe_text, "電話\ufffd😀")
+        self.assertEqual(
+            (normalized, mapping),
+            normalize_text_with_map(safe_text, "nfkc_zw_ws_emoji"),
+        )
+
+    def test_mask_span_folded_helpers_and_regexes_match_public_paths(self):
+        from mask_spans import (
+            _WIDTH_FOLD,
+            _find_high_precision_spans_folded,
+            _obfuscated_tld,
+            _snap_atomic_span_boundaries_folded,
+            find_high_precision_spans,
+            snap_atomic_span_boundaries,
+        )
+
+        sample = "電話 ９１２３４５６７ 我係陳大文 生日1990年1月2日 郵件a＠b.com"
+        folded = sample.translate(_WIDTH_FOLD)
+        self.assertEqual(
+            _find_high_precision_spans_folded(folded),
+            find_high_precision_spans(sample),
+        )
+        model_spans = [{"start": 3, "end": 11, "label": "model"}]
+        self.assertEqual(
+            _snap_atomic_span_boundaries_folded(folded, model_spans),
+            snap_atomic_span_boundaries(sample, model_spans),
+        )
+        self.assertEqual(
+            _obfuscated_tld("a(AT)b[dot]example[DOT]com  "), "com"
+        )
+        self.assertEqual(_obfuscated_tld("ExampleCOM "), "examplecom")
+        self.assertEqual(_obfuscated_tld("Example[dot]COM "), "com")
+
+    def test_trim_malloc_only_after_multi_window_batches(self):
+        with patch.object(serve, "_trim_malloc") as trim:
+            serve._trim_malloc_after_batch(0)
+            serve._trim_malloc_after_batch(1)
+            serve._trim_malloc_after_batch(4)
+            trim.assert_not_called()
+            serve._trim_malloc_after_batch(5)
+            trim.assert_called_once_with()
+
+    def test_http11_keepalive_and_daemon_threads(self):
+        import http.client
+        import threading
+
+        self.assertTrue(serve.ThreadingHTTPServer.daemon_threads)
+        self.assertEqual(serve.Handler.protocol_version, "HTTP/1.1")
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            for _ in range(2):
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.version, 11)
+                self.assertFalse(body["ok"])
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+
+class StartupConfigValidationTests(unittest.TestCase):
+    def test_resolve_port_accepts_blank_and_valid_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_PORT": ""}):
+            self.assertEqual(serve.resolve_port(), serve.DEFAULT_PORT)
+        with patch.dict(os.environ, {"JEVLIKE_PORT": " 9001 "}):
+            self.assertEqual(serve.resolve_port(), 9001)
+        for raw in ("not-a-port", "0", "-1", "65536", "1.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_PORT": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_port()
+                self.assertIn("JEVLIKE_PORT", str(ctx.exception))
+                self.assertIn("65535", str(ctx.exception))
+
+    def test_resolve_max_body_accepts_blank_and_positive_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": ""}):
+            self.assertEqual(serve.resolve_max_body(), serve.DEFAULT_MAX_BODY)
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": " 1234 "}):
+            self.assertEqual(serve.resolve_max_body(), 1234)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_MAX_BODY": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_body()
+                self.assertIn("JEVLIKE_MAX_BODY", str(ctx.exception))
+
+    def test_resolve_max_concurrent_requests_accepts_blank_and_positive_and_rejects_bad(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": ""}):
+            self.assertEqual(
+                serve.resolve_max_concurrent_requests(),
+                serve.DEFAULT_MAX_CONCURRENT_REQUESTS,
+            )
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": " 3 "}):
+            self.assertEqual(serve.resolve_max_concurrent_requests(), 3)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": raw}
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_concurrent_requests()
+                self.assertIn("JEVLIKE_MAX_CONCURRENT_REQUESTS", str(ctx.exception))
+
+    def test_validate_mask_env_config_accepts_blank_and_known_modes(self):
+        with patch.dict(
+            os.environ,
+            {
+                "JEVLIKE_CONTEXT_TOKENS": "",
+                "JEVLIKE_MASK_NORMALIZATION": "",
+                "JEVLIKE_WINDOW_FUSION": "",
+            },
+        ):
+            serve.validate_mask_env_config()
+        for normalization in sorted(serve._BIO_NORMALIZATION_MODES):
+            for fusion in sorted(serve._BIO_WINDOW_FUSION_MODES):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_CONTEXT_TOKENS": "",
+                        "JEVLIKE_MASK_NORMALIZATION": normalization,
+                        "JEVLIKE_WINDOW_FUSION": fusion,
+                    },
+                ):
+                    serve.validate_mask_env_config()
+
+    def test_validate_mask_env_config_accepts_valid_context_tokens(self):
+        for raw in ("", "8", "32", "96", "512", " 64 "):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": raw,
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ):
+                serve.validate_mask_env_config()
+                if raw.strip():
+                    self.assertEqual(serve.resolve_mask_context_tokens(), int(raw))
+
+    def test_validate_mask_env_config_rejects_invalid_context_tokens(self):
+        for raw in ("abc", "0", "-1", "7", "12.5", "513", "999999"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": raw,
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.validate_mask_env_config()
+                self.assertIn("JEVLIKE_CONTEXT_TOKENS", str(ctx.exception))
+                self.assertIn(raw, str(ctx.exception))
+                with self.assertRaises(ValueError) as resolve_ctx:
+                    serve.resolve_mask_context_tokens()
+                self.assertIn("JEVLIKE_CONTEXT_TOKENS", str(resolve_ctx.exception))
+
+    def test_validate_mask_env_config_rejects_unknown_modes(self):
+        for key in ("JEVLIKE_MASK_NORMALIZATION", "JEVLIKE_WINDOW_FUSION"):
+            with self.subTest(key=key), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": "",
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                    key: "bogus",
+                },
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.validate_mask_env_config()
+                self.assertIn(key, str(ctx.exception))
+                self.assertIn("bogus", str(ctx.exception))
+
+    def test_main_rejects_bad_safety_env_before_loading_runtime(self):
+        import io
+        import sys
+
+        base_env = {
+            "JEVLIKE_PORT": "",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
+            "JEVLIKE_CONTEXT_TOKENS": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        cases = [
+            ("JEVLIKE_PORT", "not-a-port"),
+            ("JEVLIKE_PORT", "0"),
+            ("JEVLIKE_PORT", "65536"),
+            ("JEVLIKE_MAX_BODY", "not-a-number"),
+            ("JEVLIKE_MAX_BODY", "0"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "not-a-number"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "0"),
+            ("JEVLIKE_CONTEXT_TOKENS", "abc"),
+            ("JEVLIKE_CONTEXT_TOKENS", "0"),
+            ("JEVLIKE_CONTEXT_TOKENS", "7"),
+            ("JEVLIKE_CONTEXT_TOKENS", "513"),
+            ("JEVLIKE_MASK_NORMALIZATION", "bogus"),
+            ("JEVLIKE_WINDOW_FUSION", "bogus"),
+        ]
+        for var, value in cases:
+            stderr_buf = io.StringIO()
+            with (
+                self.subTest(var=var, value=value),
+                patch.dict(os.environ, {**base_env, var: value}),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "load_runtime") as mock_load,
+                patch.object(serve, "ThreadingHTTPServer") as mock_server,
+                patch.object(sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    serve.main()
+                self.assertEqual(ctx.exception.code, 1)
+                mock_load.assert_not_called()
+                mock_server.assert_not_called()
+                output = stderr_buf.getvalue()
+                self.assertIn("[ERROR]", output)
+                self.assertIn(var, output)
+                self.assertIn("必須", output)
+
+    def test_cli_reports_clear_config_error_for_bad_port(self):
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        case_env = {
+            "JEVLIKE_PORT": "not-a-port",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
+            "JEVLIKE_CONTEXT_TOKENS": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        for key in list(env):
+            if key in (
+                "JEVLIKE_PORT",
+                "JEVLIKE_MAX_BODY",
+                "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+                "JEVLIKE_CONTEXT_TOKENS",
+                "JEVLIKE_MASK_NORMALIZATION",
+                "JEVLIKE_WINDOW_FUSION",
+            ):
+                env.pop(key, None)
+        env.update(case_env)
+        proc = subprocess.run(
+            [sys.executable, str(serve.ROOT / "jevlike_serve.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("JEVLIKE_PORT", proc.stderr)
+        self.assertIn("must be an integer", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+class WorkerHardeningTests(unittest.TestCase):
+    def _start_server(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def _stop_server(self, server):
+        server.shutdown()
+        server.server_close()
+
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _parse_response(self, raw):
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split(b" ", 2)[1])
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(b":")
+            headers[name.decode().strip().lower()] = value.decode().strip()
+        return status, headers, body
+
+    def _request(self, port, method, path, *, headers=None, body=b""):
+        lines = [f"{method} {path} HTTP/1.1", "Connection: close"]
+        merged = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+        for name, value in merged.items():
+            lines.append(f"{name}: {value}")
+        if body:
+            lines.append(f"Content-Length: {len(body)}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        return self._parse_response(self._exchange(port, raw))
+
+    def test_rejects_bad_host_browser_origin_and_non_json_content_type(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "127.0.0.1"}
+                )
+                self.assertEqual(status, 200)
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.example"}
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": "https://evil.example"},
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(status, 200)
+                body = b'{"messages":["hi"]}'
+                json_headers = {"Content-Type": "application/json"}
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Origin": "https://evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Host": "evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "text/plain"},
+                    body=body,
+                )
+                self.assertEqual(status, 415)
+                status, _, _ = self._request(port, "POST", "/v1/mask", body=body)
+                self.assertEqual(status, 415)
+        finally:
+            self._stop_server(server)
+
+    def test_allows_docker_bridge_host_header_but_rejects_evil_host(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Host": "host.docker.internal:8766"},
+                )
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["ok"])
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.com"}
+                )
+                self.assertEqual(status, 403)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_drain_waits_for_in_flight_request(self):
+        import threading
+        import time
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        def request():
+            result["response"] = self._request(
+                port,
+                "POST",
+                "/v1/mask",
+                headers={"Content-Type": "application/json"},
+                body=b'{"messages":["hi"]}',
+            )
+
+        def drain():
+            result["drained"] = serve._ACTIVE_REQUESTS.wait_idle(5)
+            result["drained_event"].set()
+
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                result["drained_event"] = threading.Event()
+                request_thread = threading.Thread(target=request, daemon=True)
+                request_thread.start()
+                self.assertTrue(started.wait(5))
+                server.shutdown()
+                drain_thread = threading.Thread(target=drain, daemon=True)
+                drain_thread.start()
+                time.sleep(0.1)
+                self.assertFalse(result["drained_event"].is_set())
+                release.set()
+                request_thread.join(5)
+                drain_thread.join(5)
+                self.assertTrue(result["drained_event"].is_set())
+                self.assertTrue(result["drained"])
+                self.assertEqual(result["response"][0], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_health_redacts_paths_for_unauthenticated_and_shows_full_when_authenticated(self):
+        server, port = self._start_server()
+        try:
+            secret_path = Path("/secret/private/model-checkpoint.pt")
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_TOKENIZER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload["ok"])
+                self.assertTrue(payload["pii_mask"])
+                self.assertNotIn("pii_mask_checkpoint", payload)
+                self.assertNotIn("encoder", payload)
+                self.assertNotIn(b"/secret/private", body)
+                self.assertNotIn(b"secret/encoder-id", body)
+
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_TOKENIZER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", "secret"),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"/secret/private", body)
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Authorization": "Bearer secret"},
+                )
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertEqual(payload["pii_mask_checkpoint"], str(secret_path))
+                self.assertEqual(payload["encoder"], "secret/encoder-id")
+                self.assertEqual(payload["backend"], "onnx")
+        finally:
+            self._stop_server(server)
+
+    def test_returns_503_with_retry_after_when_semaphore_saturated(self):
+        import threading
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        first_result = {}
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(1)),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                def first_request():
+                    status, _headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/mask",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"messages":["hi"]}',
+                    )
+                    first_result["status"] = status
+                    first_result["body"] = body
+
+                thread = threading.Thread(target=first_request, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(5))
+                status, headers, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"messages":["hi"]}',
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("retry-after"), "2")
+                self.assertEqual(json.loads(body), {"error": "mask worker busy"})
+                release.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(first_result["status"], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_invalid_body_is_rejected_before_semaphore_acquire(self):
+        import threading
+
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(0)),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b"not-json",
+                )
+                self.assertEqual(status, 422)
+                self.assertEqual(json.loads(body), {"error": "invalid json"})
+                status, headers, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"messages":["hi"]}',
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("retry-after"), "2")
+                self.assertEqual(json.loads(body), {"error": "mask worker busy"})
+        finally:
+            self._stop_server(server)
+
+    def test_slow_request_body_does_not_hold_mask_semaphore(self):
+        import socket
+        import threading
+        import time
+
+        server, port = self._start_server()
+        slow_body = b'{"messages":["hi"]}'
+        prefix = b'{"messages":["h'
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(1)),
+                patch.object(
+                    serve,
+                    "mask_payload",
+                    return_value={
+                        "ok": True,
+                        "model": "jevlike",
+                        "method": "jevlike_pii_head",
+                        "messages": [{"spans": []}],
+                    },
+                ),
+            ):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as slow_sock:
+                    header = (
+                        "POST /v1/mask HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(slow_body)}\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                    ).encode()
+                    slow_sock.sendall(header + prefix)
+                    deadline = time.monotonic() + 2.0
+                    while (
+                        serve._ACTIVE_REQUESTS.active < 1
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.01)
+                    time.sleep(0.2)
+
+                    status, _, _ = self._request(
+                        port,
+                        "POST",
+                        "/v1/mask",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"messages":["second"]}',
+                    )
+                    self.assertEqual(status, 200)
+
+                    slow_sock.sendall(slow_body[len(prefix) :])
+                    chunks = []
+                    while True:
+                        chunk = slow_sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    status, _, _ = self._parse_response(b"".join(chunks))
+                    self.assertEqual(status, 200)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_handlers_call_server_shutdown_in_helper_thread(self):
+        import threading
+        import time
+
+        called = threading.Event()
+        threads = []
+
+        class FakeServer:
+            def shutdown(self):
+                threads.append(threading.current_thread().name)
+                called.set()
+
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return lambda *_args: None
+
+        with patch.object(serve.signal, "signal", side_effect=fake_signal):
+            restore = serve._install_shutdown_handlers(FakeServer())
+            installed[serve.signal.SIGTERM](serve.signal.SIGTERM, None)
+            self.assertTrue(called.wait(2))
+            self.assertEqual(len(threads), 1)
+            self.assertNotEqual(threads[0], threading.current_thread().name)
+            installed[serve.signal.SIGINT](serve.signal.SIGINT, None)
+            time.sleep(0.05)
+            self.assertEqual(len(threads), 1)
+            restore()
 
 
 if __name__ == "__main__":
