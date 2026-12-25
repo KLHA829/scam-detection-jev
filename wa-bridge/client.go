@@ -31,13 +31,15 @@ import (
 )
 
 const (
-	defaultSyncRetryDelay        = 2 * time.Second
-	maxSyncAttempts              = 5
-	defaultPairingRetryDelay     = 2 * time.Second
-	maxPairingRetryDelay         = 30 * time.Second
-	maxArchiveTransitionsPerChat = 64
-	metaKeyContactImportRevision = "lid_contact_import_revision"
-	lidContactImportRevision     = "1"
+	defaultSyncRetryDelay         = 2 * time.Second
+	maxSyncAttempts               = 5
+	defaultPairingRetryDelay      = 2 * time.Second
+	maxPairingRetryDelay          = 30 * time.Second
+	maxArchiveTransitionsPerChat  = 64
+	metaKeyContactImportRevision  = "lid_contact_import_revision"
+	lidContactImportRevision      = "1"
+	incrementalContactSyncTimeout = 30 * time.Second
+	fullContactSyncTimeout        = 2 * time.Minute
 )
 
 type putArchiveTransition struct {
@@ -373,6 +375,7 @@ func (b *WhatsmeowBridge) currentClient() *whatsmeow.Client {
 func (b *WhatsmeowBridge) newWhatsmeowClient(deviceStore *store.Device) *whatsmeow.Client {
 	cli := whatsmeow.NewClient(deviceStore, b.log.Sub("client"))
 	cli.EmitAppStateEventsOnFullSync = true
+	cli.ManualHistorySyncDownload = true
 	b.attachClientEventHandler(cli)
 	return cli
 }
@@ -958,6 +961,13 @@ func (b *WhatsmeowBridge) isGenActive(gen uint64) bool {
 	return active
 }
 
+func (b *WhatsmeowBridge) contactSyncAttemptTimeout(fullSync bool) time.Duration {
+	if fullSync {
+		return fullContactSyncTimeout
+	}
+	return incrementalContactSyncTimeout
+}
+
 func (b *WhatsmeowBridge) syncContacts(ctx context.Context, gen uint64) {
 	delay := b.syncRetryDelay
 	if delay <= 0 {
@@ -973,7 +983,13 @@ func (b *WhatsmeowBridge) syncContacts(ctx context.Context, gen uint64) {
 		b.bridgeFetchInFlight = true
 		b.mu.Unlock()
 
-		syncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		forcedFullSync, forceErr := b.shouldForceFullContactImport(ctx, fullSync)
+		if forceErr != nil {
+			b.log.Warnf("contact app state sync attempt %d/%d: determine full-sync timeout failed, using full timeout: %v", attempt+1, maxSyncAttempts, forceErr)
+			forcedFullSync = true
+		}
+
+		syncCtx, cancel := context.WithTimeout(ctx, b.contactSyncAttemptTimeout(fullSync || forcedFullSync))
 		err := b.fetchContactsFn(syncCtx, fullSync)
 		cancel()
 
@@ -1807,6 +1823,10 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	return extractedMessage{msgType: "unknown"}
 }
 
+func isIgnoredChat(info types.MessageInfo) bool {
+	return info.IsGroup || info.Chat.Server == types.NewsletterServer || info.Chat.Server == types.BroadcastServer
+}
+
 func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
@@ -1837,7 +1857,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 				senderID := canonicalJID(evt.Info.Sender)
 				isGroup := evt.Info.IsGroup
 				isChannel := evt.Info.Chat.Server == types.NewsletterServer
-				if !isGroup && !isChannel && chatID != "" {
+				if !isIgnoredChat(evt.Info) && chatID != "" {
 					b.hub.Publish(BridgeEvent{
 						Type: "message_revoke",
 						Data: map[string]any{
@@ -1861,10 +1881,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	senderID := canonicalJID(evt.Info.Sender)
 	isGroup := evt.Info.IsGroup
 	isChannel := evt.Info.Chat.Server == types.NewsletterServer
-	// The bot only acts on DMs. Storing or publishing group and channel traffic would only
-	// crowd DMs out of the message cache (archive ranges, forwards, edit lookups), the SSE
-	// replay ring and the journal.
-	if isGroup || isChannel {
+	// The bot only acts on DMs. Storing or publishing group, channel and broadcast/status
+	// traffic would only crowd DMs out of the message cache (archive ranges, forwards, edit
+	// lookups), the SSE replay ring and the journal.
+	if isIgnoredChat(evt.Info) {
 		return
 	}
 
