@@ -86,7 +86,8 @@ Explicitly asymmetric, per AGENTS.md invariants and DESIGN_DECISIONS.md:
   LLM errors, `unknown`, and low confidence never archive or block (fail
   closed); on the default context-LLM path, however, an unsaved sender with
   `pitch: true` can still receive a non-archiving `（可疑推銷）` label
-  without meeting the archive confidence threshold (`lib/context-llm.js`).
+  without meeting the archive confidence threshold when the operator opts in
+  with `PITCH_LABEL_ENABLED=true` (default `false`; `lib/context-llm.js`).
 - Measured today by `node scripts/legit-fpr.js`: ~300 legitimate messages
   (family, banks, delivery, clinics, government, forwarded anti-scam
   warnings; Chinese, English, and mixed) run through the real inbound
