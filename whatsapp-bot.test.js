@@ -16,6 +16,8 @@ const { processIncomingMessage } = require('./lib/handle-incoming');
 const {
   handleWaMessage,
   main,
+  attachHandlers: attachBotHandlers,
+  createGracefulShutdown,
   runStartupPreflight,
   resolveInboundMaxConcurrency,
   createConcurrencyLimiter,
@@ -1301,5 +1303,406 @@ describe('startup preflight', () => {
       (err) => err.code === 'llm_url_missing',
     );
     assert.equal(initialized, false);
+  });
+});
+
+describe('graceful shutdown and QR cleanup', () => {
+  function makeEmitterTransport(initialWid = null) {
+    const handlers = new Map();
+    return {
+      on(event, fn) {
+        const list = handlers.get(event) || [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of handlers.get(event) || []) fn(...args);
+      },
+      getSelfWid() {
+        return initialWid;
+      },
+      getSessionId() {
+        return 'session-1';
+      },
+    };
+  }
+
+  function makeSignalTarget() {
+    const listeners = new Map();
+    return {
+      on(event, fn) {
+        const list = listeners.get(event) || [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+      off(event, fn) {
+        const list = listeners.get(event) || [];
+        listeners.set(event, list.filter((item) => item !== fn));
+      },
+      once(event, fn) {
+        const wrapped = (...args) => {
+          this.off(event, wrapped);
+          fn(...args);
+        };
+        this.on(event, wrapped);
+      },
+      emit(event, ...args) {
+        for (const fn of [...(listeners.get(event) || [])]) fn(...args);
+      },
+      listenerCount(event) {
+        return (listeners.get(event) || []).length;
+      },
+    };
+  }
+
+  function withTimeout(promise, ms = 1000) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('timed out waiting for shutdown')), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  it('attachHandlers stop clears timers, stops heartbeat, removes QR, and is idempotent', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-cleanup-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    const createdIntervals = [];
+    const clearedIntervals = [];
+    global.setInterval = (...args) => {
+      const handle = origSetInterval(...args);
+      createdIntervals.push(handle);
+      return handle;
+    };
+    global.clearInterval = (handle) => {
+      clearedIntervals.push(handle);
+      return origClearInterval(handle);
+    };
+
+    try {
+      const heartbeatStops = [];
+      const transport = makeEmitterTransport('85211111111@c.us');
+      const { stop } = attachBotHandlers(transport, {
+        env: { WA_QR_OUT_PATH: outPath },
+        caregiverAlert: {
+          startHeartbeat: () => () => heartbeatStops.push('stopped'),
+        },
+      });
+      assert.equal(typeof stop, 'function');
+
+      transport.emit('qr', 'pairing-payload');
+      assert.equal(fs.existsSync(outPath), true);
+
+      stop();
+      stop();
+
+      assert.equal(createdIntervals.length >= 1, true);
+      assert.equal(createdIntervals.every((handle) => clearedIntervals.includes(handle)), true);
+      assert.deepEqual(heartbeatStops, ['stopped']);
+      assert.equal(fs.existsSync(outPath), false);
+    } finally {
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
+
+  it('shutdown stops cleanup and watcher, removes QR, destroys transport, and deduplicates signals', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const calls = [];
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        async destroy() {
+          calls.push('destroy');
+        },
+      },
+      cleanup: {
+        stop() {
+          calls.push('cleanup');
+        },
+      },
+      stopWatcher() {
+        calls.push('watcher');
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+
+    const first = shutdown('SIGTERM');
+    const duplicate = shutdown('SIGINT');
+    assert.equal(first, duplicate);
+    const code = await withTimeout(first);
+    assert.equal(code, 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+    assert.equal(fs.existsSync(outPath), false);
+
+    const again = await shutdown('SIGTERM');
+    assert.equal(again, 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+  });
+
+  it('shutdown isolates a failing cleanup step and still removes QR without cleanup', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-fail-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const calls = [];
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        async destroy() {
+          calls.push('destroy');
+        },
+      },
+      cleanup: {
+        stop() {
+          calls.push('cleanup');
+          throw new Error('cleanup boom');
+        },
+      },
+      stopWatcher() {
+        calls.push('watcher');
+        throw new Error('watcher boom');
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+
+    assert.equal(await withTimeout(shutdown('SIGTERM')), 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('shutdown bounds a never-resolving destroy and reports failure', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-timeout-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const exits = [];
+    const started = Date.now();
+    const shutdown = createGracefulShutdown({
+      transport: {
+        destroy: () => new Promise(() => {}),
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 20,
+      onExit: (code) => exits.push(code),
+    });
+
+    const code = await withTimeout(shutdown('SIGTERM'), 1000);
+    assert.equal(code, 1);
+    assert.deepEqual(exits, [1]);
+    assert.equal(fs.existsSync(outPath), false);
+    assert.equal(Date.now() - started < 1000, true);
+  });
+
+  it('shutdown reports a rejecting destroy as failure', async () => {
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        destroy: async () => {
+          throw new Error('destroy boom');
+        },
+      },
+      env: {},
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+    assert.equal(await withTimeout(shutdown('SIGTERM')), 1);
+    assert.deepEqual(exits, [1]);
+  });
+
+  it('main cleans up watcher, timers, listeners, and QR when initialize rejects', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-init-fail-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const watcherStops = [];
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {
+      throw new Error('initialize failed');
+    };
+
+    await assert.rejects(
+      main({
+        env: {
+          LLM_REVIEW_ENABLED: 'false',
+          WA_QR_OUT_PATH: outPath,
+          RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+          LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+          BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+          USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+          OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+          REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+        },
+        maskClient: {
+          baseURL: 'http://mask.test',
+          async health() { return { ok: true, pii_mask: true }; },
+          async maskMessages() { return { messages: [{ spans: [] }] }; },
+        },
+        transport,
+        signalTarget,
+        stopWatcher: () => watcherStops.push('stopped'),
+      }),
+      /initialize failed/,
+    );
+
+    assert.deepEqual(watcherStops, ['stopped']);
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('main handles an injected SIGTERM through signalTarget cleanly', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-sigterm-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const watcherStops = [];
+    const destroys = [];
+    let exitCode;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {};
+    transport.destroy = async () => {
+      destroys.push('destroy');
+    };
+
+    await main({
+      env: {
+        LLM_REVIEW_ENABLED: 'false',
+        WA_QR_OUT_PATH: outPath,
+        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+      },
+      maskClient: {
+        baseURL: 'http://mask.test',
+        async health() { return { ok: true, pii_mask: true }; },
+        async maskMessages() { return { messages: [{ spans: [] }] }; },
+      },
+      transport,
+      signalTarget,
+      stopWatcher: () => watcherStops.push('stopped'),
+      shutdownTimeoutMs: 100,
+      onExit: (code) => {
+        exitCode = code;
+        resolveExit(code);
+      },
+    });
+
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 1);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 1);
+
+    signalTarget.emit('SIGTERM');
+    signalTarget.emit('SIGTERM');
+
+    await withTimeout(exited);
+    assert.equal(exitCode, 0);
+    assert.deepEqual(watcherStops, ['stopped']);
+    assert.deepEqual(destroys, ['destroy']);
+    assert.equal(fs.existsSync(outPath), false);
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+  });
+
+  it('keeps its signal listener attached while a transport once-listener runs during shutdown', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-coordinated-signal-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const events = [];
+    let listenersSeenByTransport = 0;
+    let standaloneExit = false;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {
+      signalTarget.once('SIGTERM', () => {
+        listenersSeenByTransport = signalTarget.listenerCount('SIGTERM');
+        if (listenersSeenByTransport === 0) standaloneExit = true;
+        events.push('transport-signal');
+      });
+    };
+    transport.destroy = async () => {
+      events.push('destroy-start');
+      await Promise.resolve();
+      events.push('destroy-end');
+    };
+
+    await main({
+      env: {
+        LLM_REVIEW_ENABLED: 'false',
+        WA_QR_OUT_PATH: outPath,
+        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+      },
+      maskClient: {
+        baseURL: 'http://mask.test',
+        async health() { return { ok: true, pii_mask: true }; },
+        async maskMessages() { return { messages: [{ spans: [] }] }; },
+      },
+      transport,
+      signalTarget,
+      stopWatcher: () => events.push('watcher-stop'),
+      shutdownTimeoutMs: 100,
+      onExit: (code) => {
+        events.push(`exit:${code}`);
+        assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+        assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+        resolveExit(code);
+      },
+    });
+
+    signalTarget.emit('SIGTERM');
+
+    await withTimeout(exited);
+    assert.equal(listenersSeenByTransport > 0, true);
+    assert.equal(standaloneExit, false);
+    assert.deepEqual(events, [
+      'watcher-stop',
+      'transport-signal',
+      'destroy-start',
+      'destroy-end',
+      'exit:0',
+    ]);
+    assert.equal(fs.existsSync(outPath), false);
   });
 });
