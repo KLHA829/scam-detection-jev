@@ -34,6 +34,24 @@ scripts/download_pii_mask_ckpt.sh
 
 檢查點只含 PII mask head（`state_dict` + `config`），不含 encoder 權重。
 
+## Python 依賴檔案角色 / Requirements file roles
+
+| 檔案 | 用途 |
+|------|------|
+| `requirements.txt` | PyTorch 路徑（macOS 13 / 開發 / 訓練）：`transformers`、`jevlike`。CPU `torch` **唔喺呢個檔入面**，係前置條件：要先用 `pip install torch --index-url https://download.pytorch.org/whl/cpu` 另外安裝。 |
+| `requirements-onnx.txt` | 匯出/開發路徑：`-r requirements.txt` 加 `onnxruntime`、`onnx`（同樣要先另外安裝 CPU `torch`，因為兩個檔都唔包含 `torch`）；第一次用嚟執行 `scripts/export_pii_mask_onnx.py` 產生 ONNX cache。 |
+| `requirements-onnx-runtime.txt` | PyTorch-free 執行路徑：只裝 `onnxruntime`、`tokenizers`、`numpy`，用嚟 serve 已預先匯出嘅 ONNX cache（例如 `Dockerfile.mask` / Raspberry Pi runtime）；**唔會裝 `torch`**。 |
+
+預先匯出 ONNX cache（開發機，需要 `requirements-onnx.txt`）：
+
+```bash
+python scripts/export_pii_mask_onnx.py \
+  --checkpoint models/jevlike_hf_pii_mask.pt \
+  --cache-dir ./onnx-cache
+```
+
+之後 runtime 只需設定 `JEVLIKE_ONNX_CACHE_DIR` 指向該 cache，並用 `requirements-onnx-runtime.txt`（或 `Dockerfile.mask`）即可啟動，唔需要安裝 PyTorch。Cache 未齊而環境又冇裝 `torch` 時，worker 會拒絕啟動並提示先掛載/匯出 cache，唔會靜默 fallback。
+
 ## 脫敏頭 / PII mask head
 
 `POST /v1/mask` 只用 `models/jevlike_hf_pii_mask.pt`（或 `JEVLIKE_MASK_CKPT`）呢個 PII mask head。頭未載入或缺失時 worker 會拒絕啟動，bot 亦不會把原文送出去。識別字規則只係訓練標註同離線 stub，不會喺線上同頭的結果合併。`jevlike-pii-mask-v5-conv-crf` 係 Conv-MLP + BioCRF checkpoint；舊 `v4-bio` 同 `hn2` 係之前嘅 fallback releases。

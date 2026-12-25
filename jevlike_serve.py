@@ -25,13 +25,16 @@ import json
 import math
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from mask_spans import (  # noqa: F401 - re-exported for scam-detection-jev-lab
     _NAME_TOKEN,
@@ -52,6 +55,10 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
+DEFAULT_MAX_BODY = 65536
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 10.0
+HOST_HEADER_ALIASES = frozenset({"host.docker.internal"})
 
 
 def env_str(name: str, default: str) -> str:
@@ -67,6 +74,78 @@ def env_int(name: str, default: int) -> int:
     if raw is None or str(raw).strip() == "":
         return default
     return int(str(raw).strip())
+
+
+def _initial_env_int(name: str, default: int) -> int:
+    try:
+        return env_int(name, default)
+    except ValueError:
+        return default
+
+
+def resolve_port() -> int:
+    raw = env_str("JEVLIKE_PORT", str(DEFAULT_PORT))
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_PORT 必須係 1 至 65535 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_PORT must be an integer between 1 and 65535 (got {raw!r})."
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"JEVLIKE_PORT 必須係 1 至 65535 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_PORT must be an integer between 1 and 65535 (got {raw!r})."
+        )
+    return port
+
+
+def resolve_max_body() -> int:
+    raw = env_str("JEVLIKE_MAX_BODY", str(DEFAULT_MAX_BODY))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_MAX_BODY 必須係正整數位元組（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_BODY must be a positive integer number of bytes (got {raw!r})."
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"JEVLIKE_MAX_BODY 必須係正整數位元組（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_BODY must be a positive integer number of bytes (got {raw!r})."
+        )
+    return value
+
+
+def resolve_max_concurrent_requests() -> int:
+    raw = env_str(
+        "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+        str(DEFAULT_MAX_CONCURRENT_REQUESTS),
+    )
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS 必須係正整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS must be a positive integer (got {raw!r})."
+        ) from exc
+    if value <= 0:
+        raise ValueError(
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS 必須係正整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_MAX_CONCURRENT_REQUESTS must be a positive integer (got {raw!r})."
+        )
+    return value
+
+
+def _initial_max_concurrent_requests() -> int:
+    try:
+        value = env_int(
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        )
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return value if value > 0 else DEFAULT_MAX_CONCURRENT_REQUESTS
 
 
 def unloaded_env_file_keys(env_file: Path = ROOT / ".env") -> list[str]:
@@ -90,9 +169,46 @@ ENCODER_DOWNLOAD_NOTE = (
 
 DEVICE = os.environ.get("JEVLIKE_DEVICE", "cpu")
 HOST = env_str("JEVLIKE_HOST", DEFAULT_HOST)
-PORT = env_int("JEVLIKE_PORT", DEFAULT_PORT)
+PORT = _initial_env_int("JEVLIKE_PORT", DEFAULT_PORT)
 API_KEY = env_str("JEVLIKE_API_KEY", "")
-MAX_BODY = env_int("JEVLIKE_MAX_BODY", 65536)
+MAX_BODY = _initial_env_int("JEVLIKE_MAX_BODY", DEFAULT_MAX_BODY)
+MAX_CONCURRENT_REQUESTS = _initial_max_concurrent_requests()
+_MASK_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+
+
+class ActiveRequestTracker:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._active = 0
+
+    def begin(self) -> None:
+        with self._condition:
+            self._active += 1
+
+    def end(self) -> None:
+        with self._condition:
+            self._active -= 1
+            if self._active <= 0:
+                self._active = 0
+                self._condition.notify_all()
+
+    @property
+    def active(self) -> int:
+        with self._condition:
+            return self._active
+
+    def wait_idle(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._condition:
+            while self._active > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+
+_ACTIVE_REQUESTS = ActiveRequestTracker()
 
 _ENCODER = None
 _TOKENIZER = None
@@ -155,8 +271,29 @@ def _trim_malloc() -> None:
         pass
 
 
+_MALLOC_TRIM_WINDOW_THRESHOLD = 4
+
+
+def _trim_malloc_after_batch(window_count: int) -> None:
+    if window_count > _MALLOC_TRIM_WINDOW_THRESHOLD:
+        _trim_malloc()
+
+
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _onnx_deps_available() -> bool:
-    return all(importlib.util.find_spec(name) is not None for name in ("onnxruntime", "tokenizers", "numpy"))
+    return all(_module_available(name) for name in ("onnxruntime", "tokenizers", "numpy"))
+
+
+def _missing_onnx_export_deps() -> list[str]:
+    return [name for name in ("torch", "transformers", "onnx") if not _module_available(name)]
 
 
 def _encoder_cache_dir(cache_dir: Path, encoder_id: str) -> Path:
@@ -544,6 +681,13 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
         )
     )
     if not cache_ready:
+        missing = _missing_onnx_export_deps()
+        if missing:
+            raise RuntimeError(
+                f"ONNX cache is not ready at {cache_dir} and export dependencies are missing "
+                f"({', '.join(missing)}). Mount pre-exported ONNX artifacts in "
+                "JEVLIKE_ONNX_CACHE_DIR, or install requirements-onnx.txt to export on first run."
+            )
         summary = _run_onnx_export(path, cache_dir)
         encoder = summary.get("encoder_id") or encoder
         cache_encoder_id = str(summary.get("encoder_cache_id") or cache_encoder_id)
@@ -558,7 +702,10 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
     if tokenizer_meta.get("format_version") != 1:
         raise RuntimeError(f"invalid ONNX tokenizer metadata: {enc_dir / 'tokenizer_meta.json'}")
-    for artifact in (enc_dir / "encoder.onnx", enc_dir / "encoder.onnx.data", enc_dir / "tokenizer.json", head_npz):
+    artifacts = [enc_dir / "encoder.onnx", enc_dir / "tokenizer.json", head_npz]
+    if tokenizer_meta.get("external_data") is not False:
+        artifacts.append(enc_dir / "encoder.onnx.data")
+    for artifact in artifacts:
         if not artifact.is_file():
             raise RuntimeError(f"missing ONNX cache artifact: {artifact}")
 
@@ -911,6 +1058,7 @@ def load_runtime() -> None:
     )
     runtime = None
     selected = "torch"
+    onnx_error = None
     if use_onnx:
         if device_name != "cpu":
             raise ValueError("JEVLIKE_BACKEND=onnx requires JEVLIKE_DEVICE=cpu")
@@ -922,8 +1070,18 @@ def load_runtime() -> None:
         except Exception as exc:
             if backend == "onnx":
                 raise
+            onnx_error = exc
             print(f"[WARN] ONNX backend unavailable; falling back to PyTorch: {exc}", file=sys.stderr, flush=True)
     if runtime is None:
+        if not _module_available("torch"):
+            if onnx_error is not None:
+                raise onnx_error
+            raise RuntimeError(
+                "PyTorch is not installed. Install CPU PyTorch separately "
+                "(`pip install torch --index-url https://download.pytorch.org/whl/cpu`) for the "
+                "PyTorch backend, or serve pre-exported ONNX artifacts with "
+                "requirements-onnx-runtime.txt and JEVLIKE_BACKEND=onnx."
+            )
         runtime = _load_torch_runtime(path, device_name, threads)
 
     _ENCODER = runtime["encoder"]
@@ -949,8 +1107,23 @@ def load_runtime() -> None:
 _MASK_MESSAGE_CAP = 10
 _MASK_WINDOW_BATCH = 16
 _MAX_MASK_WINDOWS = 128
+_MASK_CONTEXT_TOKENS_MIN = 8
+_MASK_CONTEXT_TOKENS_MAX = 512
+_PII_MASK_RUNTIME_ERROR = "PII mask runtime is not fully initialized"
 
 
+def _mask_runtime_ready() -> bool:
+    return (
+        _MASK_HEAD is not None
+        and _ENCODER is not None
+        and _TOKENIZER is not None
+        and _DEVICE is not None
+    )
+
+
+def _require_mask_runtime() -> None:
+    if not _mask_runtime_ready():
+        raise RuntimeError(_PII_MASK_RUNTIME_ERROR)
 
 
 class MaskTruncated(Exception):
@@ -1037,12 +1210,31 @@ _BIO_NORMALIZATION_MODES = frozenset({"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"})
 _BIO_WINDOW_FUSION_MODES = frozenset({"union", "center_logit"})
 
 
+def _parse_mask_context_tokens(raw: str) -> int:
+    value_text = str(raw).strip()
+    try:
+        value = int(value_text)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_CONTEXT_TOKENS 必須係 {_MASK_CONTEXT_TOKENS_MIN} 至 {_MASK_CONTEXT_TOKENS_MAX} 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_CONTEXT_TOKENS must be an integer between {_MASK_CONTEXT_TOKENS_MIN} and "
+            f"{_MASK_CONTEXT_TOKENS_MAX} (got {raw!r})."
+        ) from exc
+    if not _MASK_CONTEXT_TOKENS_MIN <= value <= _MASK_CONTEXT_TOKENS_MAX:
+        raise ValueError(
+            f"JEVLIKE_CONTEXT_TOKENS 必須係 {_MASK_CONTEXT_TOKENS_MIN} 至 {_MASK_CONTEXT_TOKENS_MAX} 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_CONTEXT_TOKENS must be an integer between {_MASK_CONTEXT_TOKENS_MIN} and "
+            f"{_MASK_CONTEXT_TOKENS_MAX} (got {raw!r})."
+        )
+    return value
+
+
 def resolve_mask_context_tokens() -> int:
     raw = os.environ.get("JEVLIKE_CONTEXT_TOKENS")
     if raw is not None and str(raw).strip():
-        return max(8, int(str(raw).strip()))
+        return _parse_mask_context_tokens(raw)
     if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        return max(8, int(_MASK_CFG["context_tokens"]))
+        return max(_MASK_CONTEXT_TOKENS_MIN, int(_MASK_CFG["context_tokens"]))
     return 96
 
 
@@ -1068,11 +1260,36 @@ def resolve_bio_window_fusion(head=None) -> str:
     return mode
 
 
+def validate_mask_env_config() -> None:
+    context_tokens = env_str("JEVLIKE_CONTEXT_TOKENS", "")
+    if context_tokens:
+        _parse_mask_context_tokens(context_tokens)
+    normalization = env_str("JEVLIKE_MASK_NORMALIZATION", "")
+    if normalization and normalization not in _BIO_NORMALIZATION_MODES:
+        allowed = ", ".join(sorted(_BIO_NORMALIZATION_MODES))
+        raise ValueError(
+            f"JEVLIKE_MASK_NORMALIZATION 必須係 {allowed} 之一（收到 {normalization!r}）。\n"
+            f"JEVLIKE_MASK_NORMALIZATION must be one of {allowed} (got {normalization!r})."
+        )
+    window_fusion = env_str("JEVLIKE_WINDOW_FUSION", "")
+    if window_fusion and window_fusion not in _BIO_WINDOW_FUSION_MODES:
+        allowed = ", ".join(sorted(_BIO_WINDOW_FUSION_MODES))
+        raise ValueError(
+            f"JEVLIKE_WINDOW_FUSION 必須係 {allowed} 之一（收到 {window_fusion!r}）。\n"
+            f"JEVLIKE_WINDOW_FUSION must be one of {allowed} (got {window_fusion!r})."
+        )
+
+
 def _bio_normalize_text(text, normalization: str):
-    from pii_mask_norm import normalize_text_with_map, sanitize_surrogates
+    from pii_mask_norm import (
+        _normalize_text_with_map_sanitized,
+        sanitize_surrogates,
+    )
 
     safe_text = sanitize_surrogates("" if text is None else str(text))
-    normalized_text, norm_map = normalize_text_with_map(safe_text, normalization or "none")
+    normalized_text, norm_map = _normalize_text_with_map_sanitized(
+        safe_text, normalization or "none"
+    )
     return safe_text, normalized_text, norm_map
 
 
@@ -1099,7 +1316,9 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
             boundaries.append(boundaries[-1] + len(window_offsets))
             logits_parts.append(window_logits[win_idx])
         if logits_parts:
-            row_logits = np.concatenate(logits_parts, axis=0).astype(np.float32)
+            row_logits = np.concatenate(logits_parts, axis=0).astype(
+                np.float32, copy=False
+            )
         else:
             row_logits = np.zeros((0, head.num_classes), dtype=np.float32)
         scaled_logits = head.apply_temperature(row_logits)
@@ -1125,12 +1344,13 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
     return results
 
 
-def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
+def _run_model_mask_spans_batch_bio_onnx(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX typed-BIO inference path; intentionally does not import torch."""
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+    _require_mask_runtime()
     if not texts:
-        return []
+        return [], 0
     import numpy as np
 
     tokenizer = _TOKENIZER
@@ -1165,7 +1385,6 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
             raise MaskTruncated("mask truncated")
 
         first_window = len(windows)
-        trimmed_window_offsets = []
         for row, encoded in enumerate(encoded_windows):
             row_ids = np.asarray(encoded.ids, dtype=np.int64)
             row_mask = np.asarray(encoded.attention_mask, dtype=np.int64)
@@ -1186,7 +1405,6 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
                     "offsets": offsets,
                 }
             )
-            trimmed_window_offsets.append(offsets)
         prepared.append(
             {
                 "safe_text": safe_text,
@@ -1231,14 +1449,22 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
                     row_logits = logits[row, : item["width"]]
                 window_logits[win_idx] = np.asarray(row_logits, dtype=np.float32)
 
-    return _decode_bio_prepared(prepared, windows, window_logits, head)
+    results = _decode_bio_prepared(prepared, windows, window_logits, head)
+    return results, len(windows)
 
 
-def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_onnx(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_bio_torch(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
+    _require_mask_runtime()
     if not texts:
-        return []
+        return [], 0
     import numpy as np
     import torch
 
@@ -1286,7 +1512,6 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
         input_ids = encoded["input_ids"].detach().cpu()
         attention_mask = encoded["attention_mask"].detach().cpu()
         first_window = len(windows)
-        trimmed_window_offsets = []
         for row in range(n_windows):
             width = int(attention_mask[row].sum().item())
             if width <= 0:
@@ -1307,7 +1532,6 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
                     "offsets": row_offsets,
                 }
             )
-            trimmed_window_offsets.append(row_offsets)
         prepared.append(
             {
                 "safe_text": safe_text,
@@ -1381,16 +1605,24 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
                         row_logits = logits[row, : item["width"]]
                     window_logits[win_idx] = row_logits
 
-    return _decode_bio_prepared(prepared, windows, window_logits, head)
+    results = _decode_bio_prepared(prepared, windows, window_logits, head)
+    return results, len(windows)
 
 
-def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
+def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_torch(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_onnx(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX inference path; intentionally does not import torch."""
     global _MASK_OPTION_CACHE
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+    _require_mask_runtime()
     if not texts:
-        return []
+        return [], 0
     import numpy as np
 
     from pii_mask_head import (
@@ -1494,14 +1726,19 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
             _MASK_THRESHOLD,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
+    return results, len(windows)
+
+
+def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_onnx(texts)
+    _trim_malloc_after_batch(window_count)
     return results
 
 
 def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
     """Character spans for a batch of messages from the fine-tuned mask head."""
     global _MASK_OPTION_CACHE
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+    _require_mask_runtime()
     if not texts:
         return []
     from pii_mask_head import TypedBioCrfHead, TypedBioLinearHead
@@ -1516,6 +1753,16 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
         and isinstance(_TOKENIZER, _FastTokenizerAdapter)
     ):
         return _model_mask_spans_batch_onnx(texts)
+    results, window_count = _run_model_mask_spans_batch_attention(texts)
+    _trim_malloc_after_batch(window_count)
+    return results
+
+
+def _run_model_mask_spans_batch_attention(
+    texts: list[str],
+) -> tuple[list[list[dict]], int]:
+    global _MASK_OPTION_CACHE
+    _require_mask_runtime()
     import torch
 
     from pii_mask_head import (
@@ -1655,19 +1902,18 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
             _MASK_THRESHOLD,
         )
         results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
-    return results
+    return results, len(windows)
 
 
 def model_mask_spans(text: str) -> list[dict]:
-    """Character spans from the fine-tuned mask head. Empty when it is not loaded."""
+    """Character spans from the fine-tuned mask head. Fails closed when not loaded."""
     return model_mask_spans_batch([text])[0]
 
 
 def mask_payload(messages: list) -> dict:
     if len(messages) > _MASK_MESSAGE_CAP:
         raise ValueError("at most 10 messages")
-    if _MASK_HEAD is None:
-        raise RuntimeError("pii mask head is not loaded")
+    _require_mask_runtime()
     if any(not isinstance(item, str) for item in messages):
         raise ValueError("message must be a string")
     rows = [{"spans": spans} for spans in model_mask_spans_batch(messages)]
@@ -1692,63 +1938,229 @@ def authorized(handler: BaseHTTPRequestHandler) -> bool:
     )
 
 
+def _host_header_hostname(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        return raw[1:end]
+    host, sep, port = raw.rpartition(":")
+    if sep and port.isdigit():
+        return host
+    return raw
+
+
+def _host_header_port(value: str) -> int | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        rest = raw[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return int(rest[1:])
+        return None
+    _, sep, port = raw.rpartition(":")
+    if sep and port.isdigit():
+        return int(port)
+    return None
+
+
+def _host_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    if not is_loopback_host(HOST):
+        return True
+    value = handler.headers.get("Host") or ""
+    hostname = _host_header_hostname(value).lower()
+    return is_loopback_host(hostname) or hostname in HOST_HEADER_ALIASES
+
+
+def _origin_header_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    origin = handler.headers.get("Origin")
+    if origin is None or not str(origin).strip():
+        return True
+    raw = str(origin).strip()
+    if raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if not is_loopback_host(parsed.hostname):
+        return False
+    host_header = str(handler.headers.get("Host") or "").strip().lower()
+    if parsed.netloc.lower() == host_header:
+        return True
+    host_name = _host_header_hostname(host_header).lower()
+    host_port = _host_header_port(host_header)
+    if origin_port is None:
+        origin_port = 443 if scheme == "https" else 80
+    return parsed.hostname.lower() == host_name and (
+        host_port is None or origin_port == host_port
+    )
+
+
+def _is_json_content_type(handler: BaseHTTPRequestHandler) -> bool:
+    content_type = handler.headers.get("Content-Type") or ""
+    if not isinstance(content_type, str):
+        return False
+    return content_type.split(";", 1)[0].strip().lower() == "application/json"
+
+
+ThreadingHTTPServer.daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     timeout = 30
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("[INFO] " + (fmt % args) + "\n")
 
-    def _send(self, status: int, payload: dict | list) -> None:
+    def _send(
+        self,
+        status: int,
+        payload: dict | list,
+        *,
+        close: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        if close:
+            self.close_connection = True
+            self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
+    def _reject_forbidden_request(self) -> bool:
+        if not _host_header_allowed(self):
+            self._send(403, {"error": "forbidden host"}, close=True)
+            return True
+        if not _origin_header_allowed(self):
+            self._send(403, {"error": "forbidden origin"}, close=True)
+            return True
+        return False
+
+    def _health_payload(self) -> dict:
+        ready = _mask_runtime_ready()
+        payload = {
+            "ok": ready,
+            "model": "jevlike",
+            "pii_mask": ready,
+            "pii_mask_threshold": _MASK_THRESHOLD if ready else None,
+            "mask_temperature": _MASK_TEMPERATURE if ready else None,
+        }
+        if API_KEY.strip() and authorized(self):
+            payload.update(
+                {
+                    "encoder": _ENCODER_ID,
+                    "device": None if _DEVICE is None else str(_DEVICE),
+                    "context_tokens": None if _MASK_CFG is None else _MASK_CFG.get("context_tokens"),
+                    "pii_mask_checkpoint": None if _MASK_PATH is None else str(_MASK_PATH),
+                    "backend": _BACKEND,
+                }
+            )
+        return payload
+
+    def _content_length_values(self) -> list[str]:
+        return [str(value) for value in (self.headers.get_all("content-length") or [])]
+
+    def _parse_content_length(self) -> int | None:
+        values = self._content_length_values()
+        if not values:
+            return 0
+        if len(values) != 1:
+            return None
+        raw = values[0].strip()
+        if "," in raw:
+            return None
+        try:
+            length = int(raw)
+        except ValueError:
+            return None
+        if length < 0:
+            return None
+        return length
+
+    def _has_unconsumed_body_headers(self) -> bool:
+        transfer_encoding = self.headers.get("transfer-encoding")
+        return bool(transfer_encoding and transfer_encoding.strip()) or bool(
+            self._content_length_values()
+        )
+
     def do_GET(self) -> None:
+        _ACTIVE_REQUESTS.begin()
+        try:
+            self._handle_get()
+        finally:
+            _ACTIVE_REQUESTS.end()
+
+    def _handle_get(self) -> None:
+        if self._reject_forbidden_request():
+            return
         path = self.path.split("?", 1)[0]
         if path not in ("/health", "/healthz"):
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "not found"}, close=True)
             return
-        ready = _ENCODER is not None and _MASK_HEAD is not None
+        if self._content_length_values() and self._parse_content_length() is None:
+            self._send(400, {"error": "bad_content_length"}, close=True)
+            return
         self._send(
             200,
-            {
-                "ok": ready,
-                "model": "jevlike",
-                "encoder": _ENCODER_ID,
-                "device": None if _DEVICE is None else str(_DEVICE),
-                "context_tokens": None if _MASK_CFG is None else _MASK_CFG.get("context_tokens"),
-                "pii_mask": _MASK_HEAD is not None,
-                "pii_mask_checkpoint": None if _MASK_PATH is None else str(_MASK_PATH),
-                "pii_mask_threshold": _MASK_THRESHOLD if _MASK_HEAD is not None else None,
-                "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
-                "backend": _BACKEND,
-            },
+            self._health_payload(),
+            close=self._has_unconsumed_body_headers(),
         )
 
     def do_POST(self) -> None:
+        _ACTIVE_REQUESTS.begin()
+        try:
+            self._handle_post()
+        finally:
+            _ACTIVE_REQUESTS.end()
+
+    def _handle_post(self) -> None:
+        if self._reject_forbidden_request():
+            return
         if not authorized(self):
-            self._send(401, {"error": "unauthorized"})
+            self._send(401, {"error": "unauthorized"}, close=True)
             return
         path = self.path.split("?", 1)[0]
         if path != "/v1/mask":
-            self._send(404, {"error": "not found"})
+            self._send(404, {"error": "not found"}, close=True)
             return
-        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
-            self._send(411, {"error": "length_required"})
+        transfer_encoding = self.headers.get("transfer-encoding")
+        if transfer_encoding is not None:
+            if "chunked" in transfer_encoding.lower():
+                self._send(411, {"error": "length_required"}, close=True)
+            else:
+                self._send(400, {"error": "unsupported_transfer_encoding"}, close=True)
             return
-        try:
-            length = int(self.headers.get("content-length") or 0)
-        except ValueError:
-            self._send(400, {"error": "bad_content_length"})
-            return
-        if length < 0:
-            self._send(400, {"error": "bad_content_length"})
+        length = self._parse_content_length()
+        if length is None:
+            self._send(400, {"error": "bad_content_length"}, close=True)
             return
         if length > MAX_BODY:
-            self._send(413, {"error": "payload_too_large"})
+            self._send(413, {"error": "payload_too_large"}, close=True)
+            return
+        if not _is_json_content_type(self):
+            self._send(
+                415,
+                {"error": "unsupported media type"},
+                close=self._has_unconsumed_body_headers(),
+            )
             return
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -1765,15 +2177,26 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(messages, list):
             self._send(422, {"error": "messages must be a list"})
             return
+        if not _MASK_SEMAPHORE.acquire(blocking=False):
+            self._send(
+                503,
+                {"error": "mask worker busy"},
+                headers={"Retry-After": "2"},
+                close=self._has_unconsumed_body_headers(),
+            )
+            return
         try:
-            self._send(200, mask_payload(messages))
-        except ValueError as exc:
-            self._send(422, {"error": str(exc)})
-        except RuntimeError:
-            self._send(503, {"error": "pii mask head is not loaded"})
-        except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
-            traceback.print_exc()
-            self._send(500, {"error": "mask failed"})
+            try:
+                self._send(200, mask_payload(messages))
+            except ValueError as exc:
+                self._send(422, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send(503, {"error": str(exc)})
+            except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
+                traceback.print_exc()
+                self._send(500, {"error": "mask failed"})
+        finally:
+            _MASK_SEMAPHORE.release()
 
 
 def _normalize_bind_host(host: str) -> str:
@@ -1805,9 +2228,44 @@ def validate_bind_auth(host: str, api_key: str | None = None) -> None:
     )
 
 
+def _install_shutdown_handlers(server):
+    stopping = threading.Event()
+
+    def request_shutdown(_signum, _frame) -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        threading.Thread(
+            target=server.shutdown,
+            name="jevlike-shutdown",
+            daemon=True,
+        ).start()
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, request_shutdown)
+        except (ValueError, OSError):
+            pass
+
+    def restore() -> None:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    return restore
+
+
 def main() -> None:
+    global PORT, MAX_BODY, MAX_CONCURRENT_REQUESTS, _MASK_SEMAPHORE
     try:
         validate_bind_auth(HOST)
+        port = resolve_port()
+        max_body = resolve_max_body()
+        max_concurrent = resolve_max_concurrent_requests()
+        validate_mask_env_config()
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1) from exc
@@ -1850,12 +2308,28 @@ def main() -> None:
             flush=True,
         )
         raise
+    PORT = port
+    MAX_BODY = max_body
+    MAX_CONCURRENT_REQUESTS = max_concurrent
+    _MASK_SEMAPHORE = threading.BoundedSemaphore(max_concurrent)
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    restore_signals = _install_shutdown_handlers(server)
     print(
         f"[INFO] pii mask worker listening on http://{HOST}:{PORT}/v1/mask",
         flush=True,
     )
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        if not _ACTIVE_REQUESTS.wait_idle(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS):
+            print(
+                "[WARN] shutdown drain timeout: in-flight requests did not finish within "
+                f"{DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS:g}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        restore_signals()
 
 
 if __name__ == "__main__":

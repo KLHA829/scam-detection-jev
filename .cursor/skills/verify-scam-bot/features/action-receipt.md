@@ -1,12 +1,12 @@
 # Action receipt
 
-After every completed archive or block, the bot messages the operator's own chat. The message names the chat-list contact, the phone, the local reason (link reason, archive reason, LLM 覆核信心 when present). It has no score line: live inbound uses mask→LLM, so neither the receipt nor the guided card shows `分數` or `封存線`. Choosing 冇問題，唔使理 does not send that receipt.
+After every completed archive or block, the bot messages the operator's own chat. Every bot self-chat message starts with `🤖 ` so the owner can tell automated notices apart from personal notes. The message names the chat-list contact, the phone, the local reason (link reason, archive reason, LLM 覆核信心 when present). It has no score line: live inbound uses mask→LLM, so neither the receipt nor the guided card shows `分數` or `封存線`. Choosing 冇問題，唔使理 does not send that receipt.
 
 ## Sub-features
 
-- `receipt-archive` starts with `已封存，未封鎖` and includes `邊個：` and `電話：`.
-- `receipt-block` starts with `已封鎖並封存` when the block finished, or `封鎖未完成，對話已嘗試封存` when the block did not.
-- `receipt-archive-failed` starts with `封存未完成`, or `已封鎖，封存未完成` when the block finished and the archive did not. The receipt still goes out.
+- `receipt-archive` starts with `🤖 已封存，未封鎖` and includes `邊個：` and `電話：`.
+- `receipt-block` starts with `🤖 已封鎖並封存` when the block finished, or `🤖 封鎖未完成，對話已嘗試封存` when the block did not.
+- `receipt-archive-failed` starts with `🤖 封存未完成`, or `🤖 已封鎖，封存未完成` when the block finished and the archive did not. The receipt still goes out.
 - `receipt-phone-missing` writes `電話：搵唔到號碼` when the number was not resolved, and still names the chat.
 - `receipt-guide` sends the local receipt with an independent check and any recovery poll first. Then it masks the transcript and requests a reason key. A valid reason can add one separate `AI 點睇` message.
 - Failed masking, missing models, free-form output and stale responses produce no follow-up. Failed operator actions show a Cantonese retry message and the technical error stays in local logs.
@@ -14,7 +14,7 @@ After every completed archive or block, the bot messages the operator's own chat
 - The raw-text recent-context store defaults to 1000 chats (`maxChats` constructor option, minimum 1). Each chat keeps an independent mixed inbound/user model window and inbound-only receipt window. Pushing refreshes recency; exceeding the cap preferentially drops a chat whose windows are both empty, otherwise the least-recently-pushed chat, never the current one. Reads do not refresh recency. Removing a thread's final bodies releases those body slots while bounded first-contact metadata remains until evicted.
 - `receipt-queue-isolation` prepares automatic explanations outside the WhatsApp write queue. Another chat's link-rule archive does not wait for that mask call; each receipt follows its archive attempt, and a block receipt and its unblock poll stay together in the write queue.
 - `ignore-skips-queue` keeps an ignored message without a first-contact warning out of the WhatsApp write queue, so it does not wait for another chat's paced block or archive.
-- `receipt-leave` answers 冇問題，唔使理 with `好，唔使理。我冇封鎖，亦冇收埋對話。` and does not include the chat-list name.
+- `receipt-leave` answers 冇問題，唔使理 with `🤖 好，唔使理。我冇封鎖，亦冇收埋對話。` and does not include the chat-list name.
 
 ## How to get to it (user POV)
 
@@ -62,7 +62,7 @@ node --test --test-reporter tap \
   lib/action-notice.test.js
 ```
 
-Exit code `0`. The 收埋先，唔封鎖 text matches `已封存，未封鎖` and `邊個：阿明`. The 冇問題，唔使理 text is exactly `好，唔使理。我冇封鎖，亦冇收埋對話。`
+Exit code `0`. The 收埋先，唔封鎖 text matches `🤖 已封存，未封鎖` and `邊個：阿明`. The 冇問題，唔使理 text is exactly `🤖 好，唔使理。我冇封鎖，亦冇收埋對話。`
 
 - **Proof.** Save TAP to `evidence/<UTC-stamp>-action-receipt/node-test.txt`. The archive/block cases show the headline and the `邊個：` line. The leave case shows the one-line text.
 
