@@ -243,6 +243,22 @@ func TestContactSyncFailClosedGate(t *testing.T) {
 	}
 }
 
+func TestNewWhatsmeowClientDisablesAutomaticHistoryDownload(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "history-sync.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	if !bridge.client.EmitAppStateEventsOnFullSync {
+		t.Fatal("expected EmitAppStateEventsOnFullSync=true so full sync emits lid_contact rows")
+	}
+	if !bridge.client.ManualHistorySyncDownload {
+		t.Fatal("expected ManualHistorySyncDownload=true so pair/reconnect does not auto-download history blobs")
+	}
+}
+
 func TestLidContactMutationSavedInFullSync(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "lid-contact-sync.db")
@@ -360,6 +376,69 @@ func TestContactRecoveryResyncsFailClosed(t *testing.T) {
 	}
 	if !bridge.Health().ContactsSynced {
 		t.Fatal("successful recovery resync should reopen the contact gate")
+	}
+}
+
+func TestContactSyncAttemptTimeout(t *testing.T) {
+	bridge := &WhatsmeowBridge{}
+	if got := bridge.contactSyncAttemptTimeout(false); got != 30*time.Second {
+		t.Fatalf("contactSyncAttemptTimeout(false) = %v, want 30s", got)
+	}
+	if got := bridge.contactSyncAttemptTimeout(true); got != 2*time.Minute {
+		t.Fatalf("contactSyncAttemptTimeout(true) = %v, want 2m", got)
+	}
+}
+
+func TestSyncContactsTimeoutMatchesFullSyncAttempt(t *testing.T) {
+	cases := []struct {
+		name         string
+		seedRevision bool
+		needsFull    bool
+		want         time.Duration
+	}{
+		{name: "full_sync_flag", seedRevision: true, needsFull: true, want: fullContactSyncTimeout},
+		{name: "cold_start_forced_full", seedRevision: false, needsFull: false, want: fullContactSyncTimeout},
+		{name: "incremental", seedRevision: true, needsFull: false, want: incrementalContactSyncTimeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), tc.name+".db"), "ERROR")
+			if err != nil {
+				t.Fatalf("NewWhatsmeowBridge: %v", err)
+			}
+			defer func() { _ = bridge.Close() }()
+			if tc.seedRevision {
+				if err := bridge.store.SetMeta(ctx, metaKeyContactImportRevision, lidContactImportRevision); err != nil {
+					t.Fatalf("SetMeta: %v", err)
+				}
+			}
+
+			var attemptCtx context.Context
+			bridge.fetchContactsFn = func(fetchCtx context.Context, _ bool) error {
+				attemptCtx = fetchCtx
+				return nil
+			}
+			bridge.mu.Lock()
+			bridge.connected = true
+			bridge.loggedIn = true
+			bridge.connGen = 1
+			bridge.syncNeedsFull = tc.needsFull
+			bridge.mu.Unlock()
+
+			bridge.syncContacts(ctx, 1)
+			if attemptCtx == nil {
+				t.Fatal("expected a contact sync attempt")
+			}
+			deadline, ok := attemptCtx.Deadline()
+			if !ok {
+				t.Fatal("contact sync attempt context has no deadline")
+			}
+			remaining := time.Until(deadline)
+			if remaining > tc.want || remaining < tc.want-5*time.Second {
+				t.Fatalf("contact sync attempt deadline remaining = %v, want ~%v", remaining, tc.want)
+			}
+		})
 	}
 }
 
@@ -2988,6 +3067,110 @@ func TestGroupAndChannelTrafficDoesNotEvictDMMessages(t *testing.T) {
 	}
 	if got := orderedMessageIDs(t, bridge.db); len(got) != 1 || got[0] != "dm-1" {
 		t.Fatalf("bridge_messages must hold only DM rows, got %v", got)
+	}
+}
+
+func TestStatusBroadcastTrafficIgnoredBeforeStorageAndEvents(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "broadcast.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(16)
+	defer cancel()
+
+	statusChat := types.StatusBroadcastJID
+	sender := types.NewJID("85261117777", types.DefaultUserServer)
+	dm := types.NewJID("85261115555", types.DefaultUserServer)
+	base := time.Now()
+	text := func(body string) *waE2E.Message { return &waE2E.Message{Conversation: proto.String(body)} }
+
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: statusChat, Sender: sender},
+			ID:            "status-1",
+			Timestamp:     base,
+		},
+		Message: text("my status update"),
+	})
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: statusChat, Sender: sender},
+			ID:            "status-edit-1",
+			Timestamp:     base.Add(time.Second),
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           &waCommon.MessageKey{ID: proto.String("status-1")},
+			EditedMessage: text("my status update (edited)"),
+		}},
+	})
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: statusChat, Sender: sender},
+			ID:            "status-revoke-1",
+			Timestamp:     base.Add(2 * time.Second),
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key:  &waCommon.MessageKey{ID: proto.String("status-1"), FromMe: proto.Bool(false)},
+		}},
+	})
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: dm, Sender: dm},
+			ID:            "dm-1",
+			Timestamp:     base.Add(3 * time.Second),
+		},
+		Message: text("hello"),
+	})
+
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "message" || !ok {
+			t.Fatalf("expected only the DM message event, got %+v", evt)
+		}
+		if data["id"] != "dm-1" || data["chatId"] != canonicalJID(dm) {
+			t.Fatalf("unexpected event data: %+v", data)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for DM message event")
+	}
+	select {
+	case evt, ok := <-ch:
+		if ok {
+			t.Fatalf("status@broadcast traffic must not be published, got %+v", evt)
+		}
+	default:
+	}
+
+	if got := orderedMessageIDs(t, bridge.db); len(got) != 1 || got[0] != "dm-1" {
+		t.Fatalf("bridge_messages must hold only the DM row, got %v", got)
+	}
+	if _, found, err := bridge.store.GetMessage(ctx, "status-1"); err != nil || found {
+		t.Fatalf("status@broadcast message must not be stored, got found=%v err=%v", found, err)
+	}
+
+	var journalEvents int
+	if err := bridge.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM bridge_event_journal WHERE type IN ('message', 'message_edit', 'message_revoke')`,
+	).Scan(&journalEvents); err != nil {
+		t.Fatalf("count message journal events: %v", err)
+	}
+	if journalEvents != 1 {
+		t.Fatalf("bridge_event_journal must contain only the DM message event, got %d", journalEvents)
+	}
+	var journalData string
+	if err := bridge.db.QueryRowContext(ctx,
+		`SELECT data_json FROM bridge_event_journal WHERE type = 'message'`,
+	).Scan(&journalData); err != nil {
+		t.Fatalf("read DM journal event: %v", err)
+	}
+	if !strings.Contains(journalData, "dm-1") || strings.Contains(journalData, "status") {
+		t.Fatalf("unexpected DM journal payload: %s", journalData)
 	}
 }
 
