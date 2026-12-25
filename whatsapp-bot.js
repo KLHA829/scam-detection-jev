@@ -34,15 +34,17 @@ const { createCaregiverAlert } = require('./lib/caregiver-alert');
 const { createScreeningStatus } = require('./lib/screening-status');
 const { createReviewQueue } = require('./lib/review-queue');
 const { deliverGuidedReview, invalidatePendingGuidedReview, POLL_FALLBACK } = require('./lib/deliver-review');
+const { MENU_PAGES } = require('./lib/review-prompt');
 const { receiptContextTurnsFromEnv } = require('./lib/review-guide');
 const { chatListName } = require('./lib/action-notice');
-const { serializedId, messageIdOf } = require('./lib/self-chat');
+const { serializedId, messageIdOf, hasActiveMenuPollKind } = require('./lib/self-chat');
 const { sendBotText, sendBotPoll, prefixBotMessage } = require('./lib/bot-message');
 const { shouldIgnoreMessage } = require('./lib/filters');
 const { createImageShadow } = require('./lib/image-shadow');
 const {
   selfWid,
   sendActionNotice,
+  sendMenuPoll,
   recoverGuidedActions,
   sendSetupPoll,
   sendSetupReminderIfDue,
@@ -549,6 +551,18 @@ async function handleWaMessage(msg, {
         return sent;
       },
     });
+    if (delivered?.skipped === 'queue_full' && isCurrent() && operator) {
+      await pacer.exclusive(async () => {
+        if (!isCurrent()) return;
+        if (hasActiveMenuPollKind(operator, 'clear_reviews')) return;
+        await sendMenuPoll(
+          transport,
+          MENU_PAGES.clear_reviews,
+          operator,
+          { reviewQueue, env },
+        );
+      });
+    }
     if ((delivered?.warningOnly || delivered?.pollId) && isCurrent()) {
       if (inbound) inbound.receiptSent = true;
       if (result.cooldownEligible) recordChatLlmReviewSuccess(chatId, { store: llmCooldownStore });
