@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 ONNX_CACHE_FORMAT_VERSION = 1
@@ -40,6 +41,58 @@ LURE_WORDS = (
     "otp",
     "code",
     "CODE",
+    "滙豐",
+    "匯豐",
+    "恒生",
+    "恆生",
+    "中銀",
+    "中银",
+    "渣打",
+    "星展",
+    "花旗",
+    "東亞",
+    "东亚",
+    "八達通",
+    "八达通",
+    "支付寶",
+    "支付宝",
+    "順豐",
+    "顺丰",
+    "易通行",
+    "香港郵政",
+    "香港邮政",
+    "警察",
+    "警務處",
+    "警务处",
+    "反詐騙協調中心",
+    "反诈骗协调中心",
+    "海關",
+    "海关",
+    "入境處",
+    "入境处",
+    "稅務局",
+    "税务局",
+    "衛生署",
+    "衞生署",
+    "卫生署",
+    "醫管局",
+    "医管局",
+    "金管局",
+    "廉政公署",
+    "HSBC",
+    "hsbc",
+    "BOCHK",
+    "bochk",
+    "DBS",
+    "dbs",
+    "HKMA",
+    "hkma",
+    "AlipayHK",
+    "alipayhk",
+    "Octopus",
+    "octopus",
+    "Carousell",
+    "carousell",
 )
 
 
@@ -47,6 +100,28 @@ _LURE_STOP_BEFORE = set(",，。:：;；!！?？()（）\"'「」『』")
 _NAME_PREFIX_CHARS = set(
     "陳李黃張劉周吳鄭王何梁馬羅蔡楊許謝郭洪曾邱廖賴徐朱葉沈韓馮鄧曹彭鍾蔣蕭潘譚汪陸蘇盧唐孫魏方石余姚戴宋范杜丁傅江夏高林胡袁于董程呂阮莊簡連康雷畢翁游伍古屈甄聶湯岑霍龍莫嚴龔區丘韋麥尹駱黎尤陽馬官葛狐甫容徒轅阿abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-"
 )
+_DOMAIN_DOT_RE = re.compile(r"[A-Za-z0-9-]\.[A-Za-z]{2,}")
+_ASCII_WORD_EDGE_CHARS = frozenset("_-")
+
+
+def _is_ascii_identifier_char(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _ascii_word_edge_break(text: str, idx: int, end: int) -> bool:
+    if idx > 0:
+        left = text[idx - 1]
+        if _is_ascii_identifier_char(left) or left in _ASCII_WORD_EDGE_CHARS:
+            return True
+        if left == "." and idx >= 2 and _is_ascii_identifier_char(text[idx - 2]):
+            return True
+    if end < len(text):
+        right = text[end]
+        if _is_ascii_identifier_char(right) or right in _ASCII_WORD_EDGE_CHARS:
+            return True
+        if right == "." and end + 1 < len(text) and _is_ascii_identifier_char(text[end + 1]):
+            return True
+    return False
 
 
 def _enclosing_flagged_span(flags: list[bool], idx: int, end: int) -> tuple[int, int]:
@@ -72,7 +147,14 @@ def clear_lure_chars(text: str, flags: list[bool]) -> list[bool]:
             end = idx + len(word)
             run_start, run_end = _enclosing_flagged_span(flags, idx, end)
             span_slice = text[run_start:run_end]
-            inside_url_or_email = "@" in span_slice or "/" in span_slice
+            inside_url_or_email = (
+                "@" in span_slice
+                or "/" in span_slice
+                or _DOMAIN_DOT_RE.search(span_slice) is not None
+            )
+            ascii_boundary_break = word.isascii() and _ascii_word_edge_break(
+                text, idx, end
+            )
             preceded_by_name_char = (
                 idx > 0
                 and flags[idx - 1]
@@ -88,7 +170,11 @@ def clear_lure_chars(text: str, flags: list[bool]) -> list[bool]:
                     )
                 )
             )
-            if not inside_url_or_email and not preceded_by_name_char:
+            if (
+                not inside_url_or_email
+                and not preceded_by_name_char
+                and not ascii_boundary_break
+            ):
                 for pos in range(idx, end):
                     if pos < len(flags) and not text[pos].isdigit():
                         flags[pos] = False
