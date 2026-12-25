@@ -182,6 +182,7 @@ type WhatsmeowBridge struct {
 	pairingOpMu           sync.RWMutex
 	pairingWG             sync.WaitGroup
 	syncWG                sync.WaitGroup
+	eventWG               sync.WaitGroup
 	closeOnce             sync.Once
 	closeErr              error
 
@@ -378,11 +379,20 @@ func (b *WhatsmeowBridge) newWhatsmeowClient(deviceStore *store.Device) *whatsme
 
 func (b *WhatsmeowBridge) attachClientEventHandler(cli *whatsmeow.Client) {
 	cli.AddEventHandler(func(rawEvt any) {
-		if b.currentClient() != cli {
-			return
-		}
-		b.handleEvent(rawEvt)
+		b.dispatchClientEvent(cli, rawEvt)
 	})
+}
+
+func (b *WhatsmeowBridge) dispatchClientEvent(cli *whatsmeow.Client, rawEvt any) {
+	b.mu.RLock()
+	if b.closing || b.client != cli {
+		b.mu.RUnlock()
+		return
+	}
+	b.eventWG.Add(1)
+	b.mu.RUnlock()
+	defer b.eventWG.Done()
+	b.handleEvent(rawEvt)
 }
 
 func (b *WhatsmeowBridge) shouldForceFullContactImport(ctx context.Context, requestedFullSync bool) (bool, error) {
@@ -878,6 +888,7 @@ func (b *WhatsmeowBridge) closeInternal() error {
 	}
 	b.pairingWG.Wait()
 	b.syncWG.Wait()
+	b.eventWG.Wait()
 	var journalErr error
 	if b.hub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
