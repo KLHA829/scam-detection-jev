@@ -1,0 +1,72 @@
+# /etc/systemd/system/jevlike-mask.service
+#
+# Local PII mask worker for scam-detection-jev (Raspberry Pi / Linux mini-PC).
+# Install under /opt/scam-detection-jev, create the unprivileged `scambot` user,
+# and create /var/lib/scam-detection-jev/mask-cache owned by scambot before
+# starting. See docs/OPERATIONS.md for the full setup and backup runbook.
+#
+# SECRET ISOLATION:
+#   /etc/scam-detection-jev/mask.env (chmod 600) is for NON-SECRET JEVLIKE_*
+#   mask-worker settings only. NEVER put LLM_REVIEW_API_KEY, OPENAI_API_KEY,
+#   WA_BRIDGE_TOKEN, CAREGIVER_ALERT_WEBHOOK_URL, or HEARTBEAT_PING_URL in
+#   mask.env. Those belong only in /etc/scam-detection-jev/bot.env.
+#
+# ONNX RUNTIME:
+#   The worker selects the inference backend with JEVLIKE_BACKEND=onnx (it has
+#   no JEVLIKE_RUNTIME variable). Pre-export the ONNX cache on a faster machine
+#   (or once during setup) into /var/lib/scam-detection-jev/mask-cache so the
+#   Raspberry Pi can run from requirements-onnx-runtime.txt without PyTorch.
+
+[Unit]
+Description=scam-detection-jev local PII mask worker (jevlike_serve.py)
+Documentation=file:/opt/scam-detection-jev/docs/OPERATIONS.md file:/opt/scam-detection-jev/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=scambot
+Group=scambot
+WorkingDirectory=/opt/scam-detection-jev
+
+# Mask-only environment file (root-owned, chmod 600; systemd reads it as root).
+EnvironmentFile=/etc/scam-detection-jev/mask.env
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=JEVLIKE_HOST=127.0.0.1
+Environment=JEVLIKE_PORT=8765
+Environment=JEVLIKE_DEVICE=cpu
+Environment=JEVLIKE_BACKEND=onnx
+Environment=JEVLIKE_MASK_CKPT=/opt/scam-detection-jev/models/jevlike_hf_pii_mask.pt
+Environment=JEVLIKE_ONNX_CACHE_DIR=/var/lib/scam-detection-jev/mask-cache
+Environment=HF_HOME=/var/lib/scam-detection-jev/mask-cache/huggingface
+
+ExecStart=/opt/scam-detection-jev/.venv/bin/python /opt/scam-detection-jev/jevlike_serve.py
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+# Matches the Compose mask-worker cap (1536m); 1500M is safe on a 4 GB Pi.
+# Raise with a systemd drop-in only if you have verified free RAM.
+MemoryMax=1500M
+
+# Hardening
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/scam-detection-jev/mask-cache
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# Defense in depth: strip bot/LLM/bridge/caregiver secrets even if mask.env
+# is accidentally misconfigured. Only the local mask worker runs here.
+UnsetEnvironment=LLM_REVIEW_API_KEY OPENAI_API_KEY OPENAI_BASE_URL OPENAI_API_BASE WA_BRIDGE_TOKEN CAREGIVER_ALERT_WEBHOOK_URL HEARTBEAT_PING_URL
+
+[Install]
+WantedBy=multi-user.target
