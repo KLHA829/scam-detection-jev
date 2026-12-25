@@ -30,7 +30,7 @@ It is a plain-language summary, not legal advice. / 本頁畀喺屋企自己部�
 - `blocks.jsonl` — local block/unblock history (names, phone numbers, reasons).
 - `recent-context.json` — recent raw inbound/own message turns retained for context.
 - `review-queue.json`, `operator-mode.json`, `llm-review-cooldown.json`, `bot-contact-names.json`, `user-restored-chats.json` — operator choices, pending cards, bot labels and chat state.
-- `.bak` / `.corrupt.*` backups and any saved QR image/text file.
+- `.bak` / `.corrupt.*` backups, saved QR pairing pages (`qr.html`, `qr.svg`, `*.qr.svg`, `wa-qr.*`, or a configured `WA_QR_OUT_PATH` inside the data directory), and `image-hash-inbox` candidate/`.tmp` files (`.candidate.json` / `.tmp`).
 
 Retention helps: `RECENT_CONTEXT_TTL_MS` (default 14 days; `0` disables) prunes old recent-context turns on load/push and removes chats whose turns all expire, and `BLOCK_LOG_RETENTION_DAYS` (default 90 days; `0` keeps all) prunes old `blocks.jsonl` records while keeping the latest active block per chat so a false block can still be unblocked.
 
@@ -41,7 +41,7 @@ npm run wipe-data                 # dry run: lists files, deletes nothing
 npm run wipe-data -- --confirm    # deletes those runtime/PII files
 ```
 
-The wipe tool only touches the listed runtime files (and their backups) in the target data directory (`--dir <path>` for Docker `/data` etc.). It never touches source code, `.git/`, `models/`, or `data/malicious-hosts.json` / `data/threat-feed-hosts.json`. If you also keep a Docker volume, extra copies, device backups, or `.env` credentials, remove those separately; revoke the provider API key at the provider if needed. Wiping `wa-bridge.db` logs WhatsApp out, so you will need to scan a QR code again.
+The wipe tool only touches the listed runtime files (and their backups), QR pairing pages, and `image-hash-inbox` candidate/`.tmp` files in the target data directory (`--dir <path>` for Docker `/data` etc.). It never touches source code, `.git/`, `models/`, `.env`, or `data/malicious-hosts.json` / `data/threat-feed-hosts.json`. If you also keep a Docker volume, extra copies, device backups, or `.env` credentials, remove those separately; revoke the provider API key at the provider if needed. Wiping `wa-bridge.db` logs WhatsApp out, so you will need to scan a QR code again.
 
 **廣東話：** 本機執行狀態同個人資料通常喺資料目錄（一般係專案根目錄，Docker 就係 `/data`）：
 
@@ -50,7 +50,7 @@ The wipe tool only touches the listed runtime files (and their backups) in the t
 - `blocks.jsonl` — 本機封鎖/解除封鎖紀錄（名、電話、原因）。
 - `recent-context.json` — 用嚟做上下文嘅近期原始訊息。
 - `review-queue.json`、`operator-mode.json`、`llm-review-cooldown.json`、`bot-contact-names.json`、`user-restored-chats.json` — 操作選擇、待答卡片、機械人標籤同對話狀態。
-- `.bak` / `.corrupt.*` 備份，以及任何儲存咗嘅 QR 圖/文字檔。
+- `.bak` / `.corrupt.*` 備份、儲存咗嘅 QR 配對頁（`qr.html`、`qr.svg`、`*.qr.svg`、`wa-qr.*`，或者喺資料目錄內設定嘅 `WA_QR_OUT_PATH`），以及 `image-hash-inbox` 候選/`.tmp` 檔案（`.candidate.json` / `.tmp`）。
 
 保留期限有幫助：`RECENT_CONTEXT_TTL_MS`（預設 14 日；`0` 關閉）會喺載入/寫入時清走過期 `recent-context.json` 訊息，訊息全部過期嘅對話亦會移除；`BLOCK_LOG_RETENTION_DAYS`（預設 90 日；`0` 全部保留）會清走過期 `blocks.jsonl` 紀錄，但會保留每個對話最新嘅生效封鎖，方便長者仍然可以解除錯誤封鎖。
 
@@ -61,4 +61,4 @@ npm run wipe-data                 # 只列出檔案，唔會刪除
 npm run wipe-data -- --confirm    # 真正刪除呢啲執行/個人資料檔案
 ```
 
-清除工具只會處理目標資料目錄（Docker `/data` 等可用 `--dir <path>`）入面列出嘅執行檔案同備份；絕對唔會掂原始碼、`.git/`、`models/`，或者 `data/malicious-hosts.json`、`data/threat-feed-hosts.json`。如果你另外有 Docker volume、其他副本、手機/電腦備份或者 `.env` 金鑰，請另行刪除；需要時去供應商網站撤銷 API 金鑰。清除 `wa-bridge.db` 之後 WhatsApp 會登出，要重新掃 QR 碼。
+清除工具只會處理目標資料目錄（Docker `/data` 等可用 `--dir <path>`）入面列出嘅執行檔案同備份、QR 配對頁，以及 `image-hash-inbox` 候選/`.tmp` 檔案；絕對唔會掂原始碼、`.git/`、`models/`、`.env`，或者 `data/malicious-hosts.json`、`data/threat-feed-hosts.json`。如果你另外有 Docker volume、其他副本、手機/電腦備份或者 `.env` 金鑰，請另行刪除；需要時去供應商網站撤銷 API 金鑰。清除 `wa-bridge.db` 之後 WhatsApp 會登出，要重新掃 QR 碼。
