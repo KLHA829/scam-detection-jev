@@ -117,10 +117,19 @@ def _otp_spans(text: str) -> list[dict]:
     )
 
 
+_FORMAT_CHAR_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+
+
 def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
-    """NFKC-fold full-width URL characters while preserving full-width parens as delimiters."""
+    """NFKC-fold full-width URL characters while preserving full-width parens as delimiters.
+
+    Also strips zero-width/bidi format characters and folds common defanged forms
+    (hxxp/hxxps, [.]) while mapping every output character back to its raw span.
+    """
     chunks: list[list] = []
     for idx, ch in enumerate(text):
+        if _FORMAT_CHAR_RE.fullmatch(ch):
+            continue
         folded = ch if ch in ("\uff08", "\uff09") else unicodedata.normalize("NFKC", ch)
         if chunks and ch not in ("\uff08", "\uff09") and chunks[-1][2] not in ("\uff08", "\uff09"):
             combined = unicodedata.normalize("NFKC", chunks[-1][2] + ch)
@@ -130,15 +139,47 @@ def _nfkc_for_url_scan(text: str) -> tuple[str, list[int], list[int]]:
                 chunks[-1][3] = combined
                 continue
         chunks.append([idx, idx + 1, ch, folded])
-    out_parts: list[str] = []
+    chars: list[str] = []
     map_start: list[int] = []
     map_end: list[int] = []
     for start, end, _raw, folded in chunks:
-        out_parts.append(folded)
-        for _ in folded:
+        for folded_char in folded:
+            chars.append(folded_char)
             map_start.append(start)
             map_end.append(end)
-    return "".join(out_parts), map_start, map_end
+    raw_norm = "".join(chars)
+    for i in range(len(chars) - 4):
+        if (
+            chars[i].lower() == "h"
+            and chars[i + 1].lower() == "x"
+            and chars[i + 2].lower() == "x"
+            and chars[i + 3].lower() == "p"
+            and (
+                raw_norm[i + 4] == ":"
+                or (
+                    raw_norm[i + 4] in ("s", "S")
+                    and i + 5 < len(raw_norm)
+                    and raw_norm[i + 5] == ":"
+                )
+            )
+        ):
+            chars[i : i + 4] = ["h", "t", "t", "p"]
+    out_chars: list[str] = []
+    out_start: list[int] = []
+    out_end: list[int] = []
+    i = 0
+    while i < len(chars):
+        if chars[i] == "[" and i + 2 < len(chars) and chars[i + 1] == "." and chars[i + 2] == "]":
+            out_chars.append(".")
+            out_start.append(map_start[i])
+            out_end.append(map_end[i + 2])
+            i += 3
+            continue
+        out_chars.append(chars[i])
+        out_start.append(map_start[i])
+        out_end.append(map_end[i])
+        i += 1
+    return "".join(out_chars), out_start, out_end
 
 
 def _normalize_for_urlparse(raw: str) -> str:
@@ -258,6 +299,7 @@ _ORDER_CONTEXT_RE = re.compile(
     r"\s*[:：#]?\s*$",
     re.I,
 )
+_ORDER_COVERED_RE = re.compile(r"[0-9\s-]+")
 
 
 def _drop_order_reference_spans(text: str, spans: list[dict]) -> list[dict]:
@@ -266,7 +308,7 @@ def _drop_order_reference_spans(text: str, spans: list[dict]) -> list[dict]:
     for span in spans:
         covered = text[span["start"] : span["end"]]
         prefix = text[max(0, span["start"] - 24) : span["start"]]
-        if re.fullmatch(r"[0-9\s-]+", covered) and _ORDER_CONTEXT_RE.search(prefix):
+        if _ORDER_COVERED_RE.fullmatch(covered) and _ORDER_CONTEXT_RE.search(prefix):
             continue
         filtered.append(span)
     return filtered
@@ -548,17 +590,22 @@ def _add_span(spans: list[dict], start: int, end: int, label: str) -> None:
         spans.append({"start": start, "end": end, "label": label})
 
 
+_OBF_DOT_SPLIT_RE = re.compile(
+    r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*",
+    re.I,
+)
+
+
 def _obfuscated_tld(text: str) -> str:
-    tail = re.split(r"[ \t]*(?:\([ \t]*dot[ \t]*\)|\[[ \t]*dot[ \t]*\]|\{[ \t]*dot[ \t]*\}|\.)[ \t]*", text, flags=re.I)[-1]
-    return tail.strip().lower()
+    last_end = 0
+    for match in _OBF_DOT_SPLIT_RE.finditer(text):
+        last_end = match.end()
+    return text[last_end:].strip().lower()
 
 
-def find_high_precision_spans(text: str) -> list[dict]:
-    """Find structurally unambiguous PII checked by math or explicit cues."""
-    body = "" if text is None else str(text)
-    if not body:
+def _find_high_precision_spans_folded(folded: str) -> list[dict]:
+    if not folded:
         return []
-    folded = body.translate(_WIDTH_FOLD)
     spans: list[dict] = []
 
     for match in _HKID_CANDIDATE_RE.finditer(folded):
@@ -601,6 +648,14 @@ def find_high_precision_spans(text: str) -> list[dict]:
         _add_span(spans, start, end, "card")
 
     return merge_mask_spans(spans)
+
+
+def find_high_precision_spans(text: str) -> list[dict]:
+    """Find structurally unambiguous PII checked by math or explicit cues."""
+    body = "" if text is None else str(text)
+    if not body:
+        return []
+    return _find_high_precision_spans_folded(body.translate(_WIDTH_FOLD))
 
 
 # --- Atomic boundary snapping ------------------------------------------------
@@ -697,12 +752,9 @@ def _apply_lure_guard(text: str, spans: list[dict]) -> list[dict]:
     return out
 
 
-def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
-    """Expand model spans clipping an atomic identifier/date/email token."""
-    body = "" if text is None else str(text)
-    if not body or not spans:
+def _snap_atomic_span_boundaries_folded(folded: str, spans: list[dict]) -> list[dict]:
+    if not folded or not spans:
         return []
-    folded = body.translate(_WIDTH_FOLD)
     email_tokens = _token_spans(folded, (_EMAIL_STRICT_RE, _OBFUSCATED_EMAIL_RE))
     date_tokens = _token_spans(folded, (_CN_DATE_TOKEN_RE, _NUMERIC_DATE_TOKEN_RE, _EN_DATE_TOKEN_RE))
     handle_tokens = _token_spans(folded, (_HANDLE_TOKEN_RE,))
@@ -735,6 +787,15 @@ def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
     return _drop_order_reference_spans(folded, snapped)
 
 
+def snap_atomic_span_boundaries(text: str, spans: list[dict]) -> list[dict]:
+    """Expand model spans clipping an atomic identifier/date/email token."""
+    body = "" if text is None else str(text)
+    if not body or not spans:
+        return []
+    folded = body.translate(_WIDTH_FOLD)
+    return _snap_atomic_span_boundaries_folded(folded, spans)
+
+
 # Fold full-width ASCII 1:1 so offsets stay valid; keep U+FF0C (，) as a clause
 # delimiter so dates like "1952-09-08，18歲" do not trigger the decimal guard.
 _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 0xFF0C}
@@ -743,15 +804,15 @@ _WIDTH_FOLD = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F) if code != 
 def _finalize_mask_spans(text: str, model_spans: list[dict]) -> list[dict]:
     """Union explicit fields with successful head output before converting offsets."""
     folded = text.translate(_WIDTH_FOLD)
-    spans = snap_atomic_span_boundaries(folded, model_spans or [])
-    spans.extend(find_high_precision_spans(folded))
+    spans = _snap_atomic_span_boundaries_folded(folded, model_spans or [])
+    spans.extend(_find_high_precision_spans_folded(folded))
     extra = []
     for label, pattern in _FIELD_RULES:
         extra.extend(_spans_from_regex(folded, pattern, label, 1))
     spans.extend(extra)
     spans = merge_mask_spans(spans)
     spans = _drop_order_reference_spans(folded, spans)
-    return _to_utf16_spans(text, merge_mask_spans(spans))
+    return _to_utf16_spans(text, spans)
 
 
 _SURROGATE = re.compile(r"[\ud800-\udfff]")

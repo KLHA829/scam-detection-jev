@@ -2,6 +2,7 @@
 
 const { performance } = require('node:perf_hooks');
 const { handleWaMessage } = require('../../whatsapp-bot');
+const { stripBotPrefix } = require('../../lib/bot-message');
 const { createActionPacer } = require('../../lib/action-pacer');
 
 async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails = false } = {}) {
@@ -17,7 +18,8 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   const transport = {
     getSelfWid: () => 'self@c.us',
     async sendText(_wid, text) {
-      if (text.startsWith('AI 點睇')) {
+      const body = stripBotPrefix(text);
+      if (body.startsWith('AI 點睇')) {
         guides.push(text);
         return { id: `guide-${guides.length}` };
       }

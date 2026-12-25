@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3053,6 +3054,102 @@ func TestEditEventDistinguishesUncachedPreviousBody(t *testing.T) {
 	}
 }
 
+func TestRevokePublishesMessageRevokeEvent(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "bridge.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	ch, cancel := bridge.Events().Subscribe(8)
+	defer cancel()
+
+	chatJID := types.NewJID("85261114444", types.DefaultUserServer)
+	senderJID := types.NewJID("85261114444", types.DefaultUserServer)
+	targetID := "revoked-msg-1"
+	bridge.handleIncomingMessage(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: senderJID},
+			ID:            "revoke-event-1",
+			Timestamp:     time.Now(),
+			PushName:      "Sender",
+		},
+		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+			Key:  &waCommon.MessageKey{ID: proto.String(targetID), FromMe: proto.Bool(false)},
+		}},
+	})
+
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "message_revoke" || !ok {
+			t.Fatalf("expected message_revoke event, got %+v", evt)
+		}
+		if data["id"] != targetID {
+			t.Fatalf("revoked id = %v, want %s", data["id"], targetID)
+		}
+		if data["chatId"] != canonicalJID(chatJID) || data["from"] != canonicalJID(chatJID) {
+			t.Fatalf("revoke chat metadata = chatId %v from %v", data["chatId"], data["from"])
+		}
+		if data["author"] != canonicalJID(senderJID) || data["fromMe"] != false {
+			t.Fatalf("revoke sender metadata = author %v fromMe %v", data["author"], data["fromMe"])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for message_revoke event")
+	}
+}
+
+func TestCloseClosesSubscribersAndWaitsForContactSync(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+
+	bridge.mu.Lock()
+	bridge.connected = true
+	bridge.loggedIn = true
+	bridge.connGen = 1
+	bridge.mu.Unlock()
+
+	started := make(chan struct{})
+	bridge.fetchContactsFn = func(syncCtx context.Context, fullSync bool) error {
+		close(started)
+		<-syncCtx.Done()
+		return syncCtx.Err()
+	}
+	bridge.startSyncContacts(bridge.ctx, 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("contact sync did not start")
+	}
+
+	ch, cancel := bridge.Events().Subscribe(4)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- bridge.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on contact sync or subscriber")
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expected subscriber channel to be closed on Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscriber channel was not closed on Close")
+	}
+}
+
 func TestLoopbackHostValidationAndIPv6Bind(t *testing.T) {
 	for _, allowed := range []string{"127.0.0.1", "localhost", "::1", "[::1]"} {
 		if !isLoopbackHost(allowed) {
@@ -3236,6 +3333,7 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) Health() HealthStatus { return f.health }
+func (f *fakeBackend) StoreID() string      { return f.health.StoreID }
 func (f *fakeBackend) Events() *EventHub    { return f.hub }
 func (f *fakeBackend) GetContact(_ context.Context, rawID string) (*ContactResponse, error) {
 	f.lastCall = "contact:" + rawID
@@ -4294,16 +4392,25 @@ func TestEventHubHistoryBackingStoreBoundedAndCleared(t *testing.T) {
 	for i := 0; i < maxReplayEvents+50; i++ {
 		hub.Publish(BridgeEvent{Type: "test", Data: "chat@c.us"})
 	}
-	if got := len(hub.history); got != maxReplayEvents {
-		t.Fatalf("history length = %d, want %d", got, maxReplayEvents)
+	if hub.history.count != maxReplayEvents || len(hub.history.buf) != maxReplayEvents {
+		t.Fatalf("history size = %d buffer = %d, want %d", hub.history.count, len(hub.history.buf), maxReplayEvents)
 	}
-	if got := cap(hub.history); got > maxReplayEvents*2 {
-		t.Fatalf("history capacity = %d, want bounded near %d", got, maxReplayEvents)
+	if got := hub.evictedThrough; got != 50 {
+		t.Fatalf("evictedThrough = %d, want 50", got)
 	}
-	backing := hub.history[:cap(hub.history)]
-	for i := maxReplayEvents; i < len(backing); i++ {
+	if oldest, newest := hub.history.at(0), hub.history.at(maxReplayEvents-1); oldest.Seq != 51 || newest.Seq != uint64(maxReplayEvents+50) {
+		t.Fatalf("ring order oldest=%d newest=%d", oldest.Seq, newest.Seq)
+	}
+	backing := hub.history.buf
+	if err := hub.ResetForNewSession(context.Background()); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if hub.history.buf != nil || hub.history.count != 0 || hub.history.head != 0 || hub.evictedThrough != 0 {
+		t.Fatalf("history was not reset: %+v evicted=%d", hub.history, hub.evictedThrough)
+	}
+	for i := range backing {
 		if backing[i].Type != "" || backing[i].Data != nil {
-			t.Fatalf("evicted backing slot %d was not cleared: %#v", i, backing[i])
+			t.Fatalf("cleared backing slot %d retained data: %#v", i, backing[i])
 		}
 	}
 }
@@ -4477,6 +4584,87 @@ func TestStartRestartsPairingAfterQRTimeout(t *testing.T) {
 	attemptsMu.Unlock()
 	if gotAttempts != 3 {
 		t.Fatalf("pairing attempts = %d, want 3", gotAttempts)
+	}
+}
+
+func TestPermanentDisconnectEventsResetHealthAndPublishReason(t *testing.T) {
+	cases := []struct {
+		name       string
+		event      func() any
+		wantReason string
+	}{
+		{name: "stream_replaced", event: func() any { return &events.StreamReplaced{} }, wantReason: "stream_replaced"},
+		{name: "client_outdated", event: func() any { return &events.ClientOutdated{} }, wantReason: "client_outdated"},
+		{
+			name:       "temporary_ban",
+			event:      func() any { return &events.TemporaryBan{Code: events.TempBanBlockedByUsers, Expire: 2 * time.Hour} },
+			wantReason: "temporary_ban",
+		},
+		{name: "cat_refresh_error", event: func() any { return &events.CATRefreshError{} }, wantReason: "cat_refresh_error"},
+		{
+			name:       "connect_failure",
+			event:      func() any { return &events.ConnectFailure{Reason: events.ConnectFailureGeneric} },
+			wantReason: "connect_failure",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+			if err != nil {
+				t.Fatalf("NewWhatsmeowBridge: %v", err)
+			}
+			defer func() { _ = bridge.Close() }()
+			bridge.mu.Lock()
+			bridge.connected = true
+			bridge.loggedIn = true
+			bridge.readyEmitted = true
+			bridge.contactsSynced = true
+			bridge.syncAttemptActive = true
+			bridge.syncNeedsRetry = true
+			bridge.syncNeedsFull = true
+			genBefore := bridge.connGen
+			bridge.mu.Unlock()
+
+			subCh, unsub := bridge.Events().Subscribe(16)
+			defer unsub()
+
+			bridge.handleEvent(tc.event())
+
+			if health := bridge.Health(); health.Connected || health.LoggedIn || health.ContactsSynced || health.State == "ready" {
+				t.Fatalf("health after %s = %+v, want disconnected and not ready", tc.name, health)
+			}
+			bridge.mu.RLock()
+			genAfter := bridge.connGen
+			readyEmitted := bridge.readyEmitted
+			syncAttemptActive := bridge.syncAttemptActive
+			syncNeedsRetry := bridge.syncNeedsRetry
+			syncNeedsFull := bridge.syncNeedsFull
+			bridge.mu.RUnlock()
+			if genAfter != genBefore+1 {
+				t.Fatalf("connGen after %s = %d, want %d", tc.name, genAfter, genBefore+1)
+			}
+			if readyEmitted || syncAttemptActive || syncNeedsRetry || syncNeedsFull {
+				t.Fatalf(
+					"state after %s not fully reset: readyEmitted=%v syncAttemptActive=%v syncNeedsRetry=%v syncNeedsFull=%v",
+					tc.name, readyEmitted, syncAttemptActive, syncNeedsRetry, syncNeedsFull,
+				)
+			}
+
+			disc := waitForBridgeEvent(t, subCh, "disconnected", 2*time.Second)
+			data, ok := disc.Data.(map[string]any)
+			if !ok {
+				t.Fatalf("disconnected data = %T, want map[string]any", disc.Data)
+			}
+			if got := data["reason"]; got != tc.wantReason {
+				t.Fatalf("disconnected reason = %v, want %q", got, tc.wantReason)
+			}
+			if tc.wantReason == "temporary_ban" {
+				if got, ok := data["expireSeconds"].(int64); !ok || got != 7200 {
+					t.Fatalf("temporary_ban expireSeconds = %v, want 7200", data["expireSeconds"])
+				}
+			}
+		})
 	}
 }
 
@@ -5020,5 +5208,149 @@ func TestSendPollRejectsASendUnderAnotherID(t *testing.T) {
 	}
 	if pollID, err := bridge.SendPoll(context.Background(), "85261115556@c.us", "q", []string{"a", "b"}, false); err == nil {
 		t.Fatalf("SendPoll = %q with nil error, want an error when the poll was sent without its saved options' ID", pollID)
+	}
+}
+
+type blockingContactStore struct {
+	store.ContactStore
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+}
+
+func (s *blockingContactStore) PutContactName(ctx context.Context, user types.JID, fullName, firstName string) error {
+	s.mu.Lock()
+	s.calls++
+	first := s.calls == 1
+	s.mu.Unlock()
+	if first {
+		close(s.started)
+		<-s.release
+	}
+	return s.ContactStore.PutContactName(ctx, user, fullName, firstName)
+}
+
+func TestWatchParentStdinSignalsOnEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r, w := io.Pipe()
+	fired := make(chan struct{}, 1)
+	done := watchParentStdin(ctx, r, func() { fired <- struct{}{} })
+	select {
+	case <-fired:
+		t.Fatal("stdin EOF callback fired while the pipe was still open")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close pipe writer: %v", err)
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("stdin EOF callback did not fire after the writer closed")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin did not finish after EOF")
+	}
+}
+
+func TestWatchParentStdinIgnoresEOFAfterCancelAndNilReader(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r, w := io.Pipe()
+	fired := make(chan struct{}, 1)
+	cancel()
+	done := watchParentStdin(ctx, r, func() { fired <- struct{}{} })
+	_ = w.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin did not finish after EOF with a cancelled context")
+	}
+	select {
+	case <-fired:
+		t.Fatal("stdin EOF callback fired after the context was cancelled")
+	default:
+	}
+	nilFired := false
+	nilDone := watchParentStdin(context.Background(), nil, func() { nilFired = true })
+	select {
+	case <-nilDone:
+	case <-time.After(time.Second):
+		t.Fatal("watchParentStdin(nil) did not return a closed channel")
+	}
+	if nilFired {
+		t.Fatal("watchParentStdin(nil) must not call onEOF")
+	}
+}
+
+func TestCloseInternalDrainsInFlightClientEvents(t *testing.T) {
+	st := newLoggedInTestBridge(t, context.Background())
+	cli := st.currentClient()
+	blocking := &blockingContactStore{
+		ContactStore: cli.Store.Contacts,
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	cli.Store.Contacts = blocking
+	lidJID := types.NewJID("555000778", types.HiddenUserServer)
+	evt := &events.AppState{
+		Index: []string{appstate.IndexLIDContact, lidJID.String()},
+		SyncActionValue: &waSyncAction.SyncActionValue{
+			LidContactAction: &waSyncAction.LidContactAction{
+				FullName:  proto.String("In Flight"),
+				FirstName: proto.String("In Flight"),
+			},
+		},
+	}
+	go st.dispatchClientEvent(cli, evt)
+	select {
+	case <-blocking.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight client event did not start")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- st.Close() }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st.mu.RLock()
+		closing := st.closing
+		st.mu.RUnlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closing flag was not set")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st.dispatchClientEvent(cli, evt)
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned %v while a client event was still in flight", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	st.store.stmtsMu.Lock()
+	storeClosed := st.store.closed
+	st.store.stmtsMu.Unlock()
+	if storeClosed {
+		t.Fatal("store closed before the in-flight event finished")
+	}
+	close(blocking.release)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not finish after the event drained")
+	}
+	blocking.mu.Lock()
+	calls := blocking.calls
+	blocking.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("contact store called %d times, want 1; events dispatched after closing must be ignored", calls)
 	}
 }
