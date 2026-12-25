@@ -229,18 +229,31 @@ sudo chmod -R go-rwx /var/lib/scam-detection-jev/mask-cache
 ```
 
 **Or once on the Pi itself** (slower; downloads the ~400 MB encoder and needs
-export deps): install `requirements-onnx.txt` and CPU PyTorch into `.venv`, run
-the exporter with `HF_HOME` inside the cache dir so `ProtectHome=true` does not
-hide it, then reinstall `requirements-onnx-runtime.txt` for runtime:
+export deps). Keep the production `.venv` PyTorch-free by using a temporary
+`.venv-export` for the exporter, then remove it (if you instead installed
+export deps into `.venv`, recreate `.venv` cleanly with
+`rm -rf .venv && python3 -m venv .venv && .venv/bin/pip install -r requirements-onnx-runtime.txt`):
 
 ```bash
+cd /opt/scam-detection-jev
+
+# Temporary export-only venv; production .venv stays on requirements-onnx-runtime.txt.
+sudo python3 -m venv /opt/scam-detection-jev/.venv-export
+sudo /opt/scam-detection-jev/.venv-export/bin/python -m pip install --upgrade pip
+sudo /opt/scam-detection-jev/.venv-export/bin/python -m pip install \
+  torch --index-url https://download.pytorch.org/whl/cpu
+sudo /opt/scam-detection-jev/.venv-export/bin/python -m pip install -r requirements-onnx.txt
+
 sudo -u scambot env \
   JEVLIKE_ONNX_CACHE_DIR=/var/lib/scam-detection-jev/mask-cache \
   HF_HOME=/var/lib/scam-detection-jev/mask-cache/huggingface \
-  /opt/scam-detection-jev/.venv/bin/python \
+  /opt/scam-detection-jev/.venv-export/bin/python \
   /opt/scam-detection-jev/scripts/export_pii_mask_onnx.py \
   --checkpoint /opt/scam-detection-jev/models/jevlike_hf_pii_mask.pt \
   --cache-dir /var/lib/scam-detection-jev/mask-cache
+
+sudo chown -R scambot:scambot /var/lib/scam-detection-jev/mask-cache
+sudo rm -rf /opt/scam-detection-jev/.venv-export
 ```
 
 The cache is keyed by checkpoint content hash and encoder id. If you update
@@ -266,6 +279,11 @@ curl -fsS http://127.0.0.1:8765/health
 curl -fsS -X POST http://127.0.0.1:8765/v1/mask \
   -H 'content-type: application/json' \
   -d '{"messages":["我叫陳大文，電話 91234567"]}'
+# If JEVLIKE_API_KEY is set (same value as in mask.env):
+# curl -fsS -X POST http://127.0.0.1:8765/v1/mask \
+#   -H "Authorization: Bearer $JEVLIKE_API_KEY" \
+#   -H 'content-type: application/json' \
+#   -d '{"messages":["我叫陳大文，電話 91234567"]}'
 
 sudo systemctl enable --now scam-detection-jev.service
 ```
@@ -396,12 +414,14 @@ sudo systemctl stop scam-detection-jev.service jevlike-mask.service
 
 # Keep the old directory for rollback/inspection; do not delete it yet.
 sudo mv /var/lib/scam-detection-jev "/var/lib/scam-detection-jev.pre-restore-${STAMP}"
-sudo install -d -m 700 -o scambot -g scambot \
-  /var/lib/scam-detection-jev \
-  /var/lib/scam-detection-jev/mask-cache
+# Do NOT pre-create mask-cache before moving the old one in, or mv would nest
+# it at mask-cache/mask-cache.
+sudo install -d -m 700 -o scambot -g scambot /var/lib/scam-detection-jev
 if [ -d "/var/lib/scam-detection-jev.pre-restore-${STAMP}/mask-cache" ]; then
   sudo mv "/var/lib/scam-detection-jev.pre-restore-${STAMP}/mask-cache" \
     /var/lib/scam-detection-jev/mask-cache
+else
+  sudo install -d -m 700 -o scambot -g scambot /var/lib/scam-detection-jev/mask-cache
 fi
 
 sudo tar --same-owner -xzpf "$BACKUP" -C /var/lib/scam-detection-jev
@@ -441,8 +461,9 @@ or malicious-host data. Delete any copied `qr.html` separately. Wiping
 
 ```bash
 sudo systemctl stop scam-detection-jev.service jevlike-mask.service
-node /opt/scam-detection-jev/scripts/wipe-data.js --dir /var/lib/scam-detection-jev
-node /opt/scam-detection-jev/scripts/wipe-data.js --dir /var/lib/scam-detection-jev --confirm
+# State directory is mode 700 owned by scambot; run as scambot so it can read it.
+sudo -u scambot node /opt/scam-detection-jev/scripts/wipe-data.js --dir /var/lib/scam-detection-jev
+sudo -u scambot node /opt/scam-detection-jev/scripts/wipe-data.js --dir /var/lib/scam-detection-jev --confirm
 # Also revoke the LLM API key at the provider and remove encrypted backups.
 ```
 
