@@ -2395,6 +2395,102 @@ func TestExtractMessageContent(t *testing.T) {
 	}
 }
 
+func TestHandlePollVotePublishesOriginMetadataAndSkipsIgnoredChats(t *testing.T) {
+	ctx := context.Background()
+	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "poll-vote-origin.db"), "ERROR")
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	selfJID := types.NewJID("85299990000", types.DefaultUserServer)
+	bridge.client.Store.ID = &selfJID
+	bridge.client.Store.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details:             []byte("details"),
+		AccountSignatureKey: make([]byte, 32),
+		AccountSignature:    make([]byte, 64),
+		DeviceSignature:     make([]byte, 64),
+	}
+	if err := bridge.client.Store.Save(ctx); err != nil {
+		t.Fatalf("save device store: %v", err)
+	}
+
+	pollSecret := sha256.Sum256([]byte("poll-vote-secret"))
+	makeVote := func(t *testing.T, chat, sender types.JID, isGroup bool, pollID string) *events.Message {
+		t.Helper()
+		if err := bridge.store.SavePollOptions(ctx, pollID, canonicalJID(chat), []string{"Yes", "No"}); err != nil {
+			t.Fatalf("SavePollOptions(%s): %v", pollID, err)
+		}
+		if err := bridge.client.Store.MsgSecrets.PutMessageSecret(ctx, chat, sender, types.MessageID(pollID), pollSecret[:]); err != nil {
+			t.Fatalf("PutMessageSecret(%s): %v", pollID, err)
+		}
+		pollInfo := &types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: isGroup},
+			ID:            types.MessageID(pollID),
+		}
+		pollUpdate, err := bridge.client.EncryptPollVote(ctx, pollInfo, &waE2E.PollVoteMessage{
+			SelectedOptions: whatsmeow.HashPollOptions([]string{"Yes"}),
+		})
+		if err != nil {
+			t.Fatalf("EncryptPollVote(%s): %v", pollID, err)
+		}
+		return &events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsGroup: isGroup},
+				ID:            types.MessageID("vote-" + pollID),
+				Timestamp:     time.Now(),
+			},
+			Message: &waE2E.Message{PollUpdateMessage: pollUpdate},
+		}
+	}
+
+	ch, cancel := bridge.Events().Subscribe(16)
+	defer cancel()
+
+	bridge.handleIncomingMessage(makeVote(t, selfJID, selfJID, false, "self-poll"))
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "vote_update" || !ok {
+			t.Fatalf("expected vote_update event, got %+v", evt)
+		}
+		if data["parentMessageId"] != "self-poll" || data["isForwarded"] != false ||
+			data["chatId"] != "85299990000@c.us" || data["voter"] != "85299990000@c.us" {
+			t.Fatalf("unexpected vote_update origin metadata: %+v", data)
+		}
+		selected, ok := data["selectedOptions"].([]string)
+		if !ok || len(selected) != 1 || selected[0] != "Yes" {
+			t.Fatalf("selectedOptions = %#v, want [Yes]", data["selectedOptions"])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for self-chat vote_update")
+	}
+
+	forwardedVote := makeVote(t, selfJID, selfJID, false, "forwarded-poll")
+	forwardedVote.Message = &waE2E.Message{
+		BotForwardedMessage: &waE2E.FutureProofMessage{Message: forwardedVote.Message},
+	}
+	bridge.handleIncomingMessage(forwardedVote)
+	select {
+	case evt := <-ch:
+		data, ok := evt.Data.(map[string]any)
+		if evt.Type != "vote_update" || !ok || data["parentMessageId"] != "forwarded-poll" || data["isForwarded"] != true {
+			t.Fatalf("expected forwarded vote_update with isForwarded=true, got %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded vote_update")
+	}
+
+	groupJID := types.NewJID("1203630001", types.GroupServer)
+	bridge.handleIncomingMessage(makeVote(t, groupJID, selfJID, true, "group-poll"))
+	bridge.handleIncomingMessage(makeVote(t, types.StatusBroadcastJID, selfJID, true, "broadcast-poll"))
+	select {
+	case evt := <-ch:
+		t.Fatalf("ignored group/broadcast poll vote must not be published, got %+v", evt)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestExtractMessageContentReviewableKinds(t *testing.T) {
 	forwarded := &waE2E.ContextInfo{StanzaID: proto.String("quoted-9"), IsForwarded: proto.Bool(true)}
 	cases := []struct {

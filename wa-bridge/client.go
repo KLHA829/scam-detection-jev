@@ -2015,6 +2015,9 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 }
 
 func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Message) {
+	if evt == nil || evt.Message == nil || isIgnoredChat(evt.Info) {
+		return
+	}
 	pollUpdate := unwrapE2EMessage(evt.Message).GetPollUpdateMessage()
 	if pollUpdate == nil {
 		return
@@ -2037,12 +2040,20 @@ func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Messag
 		return
 	}
 	selected := ResolvePollVoteOptions(options, voteMsg.GetSelectedOptions())
+	payload := map[string]any{
+		"parentMessageId": parentID,
+		"selectedOptions": selected,
+		"isForwarded":     extractMessageContent(evt.Message).isForwarded,
+	}
+	if chatID := canonicalJID(evt.Info.Chat); chatID != "" {
+		payload["chatId"] = chatID
+	}
+	if voterID := canonicalJID(evt.Info.Sender); voterID != "" {
+		payload["voter"] = voterID
+	}
 	b.hub.Publish(BridgeEvent{
 		Type: "vote_update",
-		Data: map[string]any{
-			"parentMessageId": parentID,
-			"selectedOptions": selected,
-		},
+		Data: payload,
 	})
 }
 
