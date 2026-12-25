@@ -72,9 +72,10 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    self-chat without opening a poll or starting a cooldown. The fallback
    schema has no `strong` field and archives on a `scam` label meeting confidence. A
    non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）`
-   (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count
-   as saved contacts; a confident context `no_action` with `pitch: false`
-   removes that bot-written label, never a user-saved name).
+   when `PITCH_LABEL_ENABLED=true` (opt-in, default `false`; tracked in
+   `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count as saved
+   contacts; a confident context `no_action` with `pitch: false` removes
+   that bot-written label, never a user-saved name).
 6. **Block policy** (`lib/block-policy.js`): an archive recommendation
    upgrades to block (`封鎖·惡意域名` + mute + `blocks.jsonl` entry via
    `BLOCK_LOG_PATH`) only for an unsaved sender with a current-message
