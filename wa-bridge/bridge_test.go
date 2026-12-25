@@ -2483,7 +2483,7 @@ func TestHandlePollVotePublishesOriginMetadataAndSkipsIgnoredChats(t *testing.T)
 
 	groupJID := types.NewJID("1203630001", types.GroupServer)
 	bridge.handleIncomingMessage(makeVote(t, groupJID, selfJID, true, "group-poll"))
-	bridge.handleIncomingMessage(makeVote(t, types.StatusBroadcastJID, selfJID, true, "broadcast-poll"))
+	bridge.handleIncomingMessage(makeVote(t, types.StatusBroadcastJID, selfJID, false, "broadcast-poll"))
 	select {
 	case evt := <-ch:
 		t.Fatalf("ignored group/broadcast poll vote must not be published, got %+v", evt)
