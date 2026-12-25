@@ -702,7 +702,10 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     tokenizer_meta = _read_json_file(enc_dir / "tokenizer_meta.json")
     if tokenizer_meta.get("format_version") != 1:
         raise RuntimeError(f"invalid ONNX tokenizer metadata: {enc_dir / 'tokenizer_meta.json'}")
-    for artifact in (enc_dir / "encoder.onnx", enc_dir / "encoder.onnx.data", enc_dir / "tokenizer.json", head_npz):
+    artifacts = [enc_dir / "encoder.onnx", enc_dir / "tokenizer.json", head_npz]
+    if tokenizer_meta.get("external_data") is not False:
+        artifacts.append(enc_dir / "encoder.onnx.data")
+    for artifact in artifacts:
         if not artifact.is_file():
             raise RuntimeError(f"missing ONNX cache artifact: {artifact}")
 
@@ -1104,8 +1107,23 @@ def load_runtime() -> None:
 _MASK_MESSAGE_CAP = 10
 _MASK_WINDOW_BATCH = 16
 _MAX_MASK_WINDOWS = 128
+_MASK_CONTEXT_TOKENS_MIN = 8
+_MASK_CONTEXT_TOKENS_MAX = 512
+_PII_MASK_RUNTIME_ERROR = "PII mask runtime is not fully initialized"
 
 
+def _mask_runtime_ready() -> bool:
+    return (
+        _MASK_HEAD is not None
+        and _ENCODER is not None
+        and _TOKENIZER is not None
+        and _DEVICE is not None
+    )
+
+
+def _require_mask_runtime() -> None:
+    if not _mask_runtime_ready():
+        raise RuntimeError(_PII_MASK_RUNTIME_ERROR)
 
 
 class MaskTruncated(Exception):
@@ -1192,12 +1210,31 @@ _BIO_NORMALIZATION_MODES = frozenset({"none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"})
 _BIO_WINDOW_FUSION_MODES = frozenset({"union", "center_logit"})
 
 
+def _parse_mask_context_tokens(raw: str) -> int:
+    value_text = str(raw).strip()
+    try:
+        value = int(value_text)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_CONTEXT_TOKENS 必須係 {_MASK_CONTEXT_TOKENS_MIN} 至 {_MASK_CONTEXT_TOKENS_MAX} 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_CONTEXT_TOKENS must be an integer between {_MASK_CONTEXT_TOKENS_MIN} and "
+            f"{_MASK_CONTEXT_TOKENS_MAX} (got {raw!r})."
+        ) from exc
+    if not _MASK_CONTEXT_TOKENS_MIN <= value <= _MASK_CONTEXT_TOKENS_MAX:
+        raise ValueError(
+            f"JEVLIKE_CONTEXT_TOKENS 必須係 {_MASK_CONTEXT_TOKENS_MIN} 至 {_MASK_CONTEXT_TOKENS_MAX} 之間嘅整數（收到 {raw!r}）。\n"
+            f"JEVLIKE_CONTEXT_TOKENS must be an integer between {_MASK_CONTEXT_TOKENS_MIN} and "
+            f"{_MASK_CONTEXT_TOKENS_MAX} (got {raw!r})."
+        )
+    return value
+
+
 def resolve_mask_context_tokens() -> int:
     raw = os.environ.get("JEVLIKE_CONTEXT_TOKENS")
     if raw is not None and str(raw).strip():
-        return max(8, int(str(raw).strip()))
+        return _parse_mask_context_tokens(raw)
     if _MASK_CFG and _MASK_CFG.get("context_tokens"):
-        return max(8, int(_MASK_CFG["context_tokens"]))
+        return max(_MASK_CONTEXT_TOKENS_MIN, int(_MASK_CFG["context_tokens"]))
     return 96
 
 
@@ -1224,6 +1261,9 @@ def resolve_bio_window_fusion(head=None) -> str:
 
 
 def validate_mask_env_config() -> None:
+    context_tokens = env_str("JEVLIKE_CONTEXT_TOKENS", "")
+    if context_tokens:
+        _parse_mask_context_tokens(context_tokens)
     normalization = env_str("JEVLIKE_MASK_NORMALIZATION", "")
     if normalization and normalization not in _BIO_NORMALIZATION_MODES:
         allowed = ", ".join(sorted(_BIO_NORMALIZATION_MODES))
@@ -1308,8 +1348,7 @@ def _run_model_mask_spans_batch_bio_onnx(
     texts: list[str],
 ) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX typed-BIO inference path; intentionally does not import torch."""
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts], 0
+    _require_mask_runtime()
     if not texts:
         return [], 0
     import numpy as np
@@ -1423,8 +1462,7 @@ def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
 def _run_model_mask_spans_batch_bio_torch(
     texts: list[str],
 ) -> tuple[list[list[dict]], int]:
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts], 0
+    _require_mask_runtime()
     if not texts:
         return [], 0
     import numpy as np
@@ -1582,8 +1620,7 @@ def _run_model_mask_spans_batch_onnx(
 ) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX inference path; intentionally does not import torch."""
     global _MASK_OPTION_CACHE
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts], 0
+    _require_mask_runtime()
     if not texts:
         return [], 0
     import numpy as np
@@ -1701,8 +1738,7 @@ def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
 def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
     """Character spans for a batch of messages from the fine-tuned mask head."""
     global _MASK_OPTION_CACHE
-    if _MASK_HEAD is None or _ENCODER is None or _TOKENIZER is None or _DEVICE is None:
-        return [[] for _ in texts]
+    _require_mask_runtime()
     if not texts:
         return []
     from pii_mask_head import TypedBioCrfHead, TypedBioLinearHead
@@ -1726,6 +1762,7 @@ def _run_model_mask_spans_batch_attention(
     texts: list[str],
 ) -> tuple[list[list[dict]], int]:
     global _MASK_OPTION_CACHE
+    _require_mask_runtime()
     import torch
 
     from pii_mask_head import (
@@ -1869,15 +1906,14 @@ def _run_model_mask_spans_batch_attention(
 
 
 def model_mask_spans(text: str) -> list[dict]:
-    """Character spans from the fine-tuned mask head. Empty when it is not loaded."""
+    """Character spans from the fine-tuned mask head. Fails closed when not loaded."""
     return model_mask_spans_batch([text])[0]
 
 
 def mask_payload(messages: list) -> dict:
     if len(messages) > _MASK_MESSAGE_CAP:
         raise ValueError("at most 10 messages")
-    if _MASK_HEAD is None:
-        raise RuntimeError("pii mask head is not loaded")
+    _require_mask_runtime()
     if any(not isinstance(item, str) for item in messages):
         raise ValueError("message must be a string")
     rows = [{"spans": spans} for spans in model_mask_spans_batch(messages)]
@@ -2019,13 +2055,13 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _health_payload(self) -> dict:
-        ready = _ENCODER is not None and _MASK_HEAD is not None
+        ready = _mask_runtime_ready()
         payload = {
             "ok": ready,
             "model": "jevlike",
-            "pii_mask": _MASK_HEAD is not None,
-            "pii_mask_threshold": _MASK_THRESHOLD if _MASK_HEAD is not None else None,
-            "mask_temperature": _MASK_TEMPERATURE if _MASK_HEAD is not None else None,
+            "pii_mask": ready,
+            "pii_mask_threshold": _MASK_THRESHOLD if ready else None,
+            "mask_temperature": _MASK_TEMPERATURE if ready else None,
         }
         if API_KEY.strip() and authorized(self):
             payload.update(
@@ -2126,6 +2162,21 @@ class Handler(BaseHTTPRequestHandler):
                 close=self._has_unconsumed_body_headers(),
             )
             return
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send(422, {"error": "invalid json"})
+            return
+        if not isinstance(payload, dict):
+            self._send(422, {"error": "body must be an object"})
+            return
+        messages = payload.get("messages")
+        if messages is None and isinstance(payload.get("text"), str):
+            messages = [payload["text"]]
+        if not isinstance(messages, list):
+            self._send(422, {"error": "messages must be a list"})
+            return
         if not _MASK_SEMAPHORE.acquire(blocking=False):
             self._send(
                 503,
@@ -2135,27 +2186,12 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         try:
-            raw = self.rfile.read(length) if length else b"{}"
-            try:
-                payload = json.loads(raw.decode("utf-8") or "{}")
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                self._send(422, {"error": "invalid json"})
-                return
-            if not isinstance(payload, dict):
-                self._send(422, {"error": "body must be an object"})
-                return
-            messages = payload.get("messages")
-            if messages is None and isinstance(payload.get("text"), str):
-                messages = [payload["text"]]
-            if not isinstance(messages, list):
-                self._send(422, {"error": "messages must be a list"})
-                return
             try:
                 self._send(200, mask_payload(messages))
             except ValueError as exc:
                 self._send(422, {"error": str(exc)})
-            except RuntimeError:
-                self._send(503, {"error": "pii mask head is not loaded"})
+            except RuntimeError as exc:
+                self._send(503, {"error": str(exc)})
             except Exception:  # noqa: BLE001 - any other failure must still answer 500, never crash the worker
                 traceback.print_exc()
                 self._send(500, {"error": "mask failed"})
