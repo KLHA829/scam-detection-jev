@@ -4586,6 +4586,87 @@ func TestStartRestartsPairingAfterQRTimeout(t *testing.T) {
 	}
 }
 
+func TestPermanentDisconnectEventsResetHealthAndPublishReason(t *testing.T) {
+	cases := []struct {
+		name       string
+		event      func() any
+		wantReason string
+	}{
+		{name: "stream_replaced", event: func() any { return &events.StreamReplaced{} }, wantReason: "stream_replaced"},
+		{name: "client_outdated", event: func() any { return &events.ClientOutdated{} }, wantReason: "client_outdated"},
+		{
+			name:       "temporary_ban",
+			event:      func() any { return &events.TemporaryBan{Code: events.TempBanBlockedByUsers, Expire: 2 * time.Hour} },
+			wantReason: "temporary_ban",
+		},
+		{name: "cat_refresh_error", event: func() any { return &events.CATRefreshError{} }, wantReason: "cat_refresh_error"},
+		{
+			name:       "connect_failure",
+			event:      func() any { return &events.ConnectFailure{Reason: events.ConnectFailureGeneric} },
+			wantReason: "connect_failure",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bridge, err := NewWhatsmeowBridge(ctx, ":memory:", "ERROR")
+			if err != nil {
+				t.Fatalf("NewWhatsmeowBridge: %v", err)
+			}
+			defer func() { _ = bridge.Close() }()
+			bridge.mu.Lock()
+			bridge.connected = true
+			bridge.loggedIn = true
+			bridge.readyEmitted = true
+			bridge.contactsSynced = true
+			bridge.syncAttemptActive = true
+			bridge.syncNeedsRetry = true
+			bridge.syncNeedsFull = true
+			genBefore := bridge.connGen
+			bridge.mu.Unlock()
+
+			subCh, unsub := bridge.Events().Subscribe(16)
+			defer unsub()
+
+			bridge.handleEvent(tc.event())
+
+			if health := bridge.Health(); health.Connected || health.LoggedIn || health.ContactsSynced || health.State == "ready" {
+				t.Fatalf("health after %s = %+v, want disconnected and not ready", tc.name, health)
+			}
+			bridge.mu.RLock()
+			genAfter := bridge.connGen
+			readyEmitted := bridge.readyEmitted
+			syncAttemptActive := bridge.syncAttemptActive
+			syncNeedsRetry := bridge.syncNeedsRetry
+			syncNeedsFull := bridge.syncNeedsFull
+			bridge.mu.RUnlock()
+			if genAfter != genBefore+1 {
+				t.Fatalf("connGen after %s = %d, want %d", tc.name, genAfter, genBefore+1)
+			}
+			if readyEmitted || syncAttemptActive || syncNeedsRetry || syncNeedsFull {
+				t.Fatalf(
+					"state after %s not fully reset: readyEmitted=%v syncAttemptActive=%v syncNeedsRetry=%v syncNeedsFull=%v",
+					tc.name, readyEmitted, syncAttemptActive, syncNeedsRetry, syncNeedsFull,
+				)
+			}
+
+			disc := waitForBridgeEvent(t, subCh, "disconnected", 2*time.Second)
+			data, ok := disc.Data.(map[string]any)
+			if !ok {
+				t.Fatalf("disconnected data = %T, want map[string]any", disc.Data)
+			}
+			if got := data["reason"]; got != tc.wantReason {
+				t.Fatalf("disconnected reason = %v, want %q", got, tc.wantReason)
+			}
+			if tc.wantReason == "temporary_ban" {
+				if got, ok := data["expireSeconds"].(int64); !ok || got != 7200 {
+					t.Fatalf("temporary_ban expireSeconds = %v, want 7200", data["expireSeconds"])
+				}
+			}
+		})
+	}
+}
+
 func TestLoggedOutResetsDeviceAndRestartsPairing(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
