@@ -790,6 +790,10 @@ class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
             ("一次性密碼：482910", "482910"),
             ("短訊密碼 739104", "739104"),
             ("Your OTP is 654321", "654321"),
+            ("Your one-time password is 739104.", "739104"),
+            ("2FA: 482910", "482910"),
+            ("OTP 123 456", "123 456"),
+            ("驗證碼 1234-5678", "1234-5678"),
             ("verification code: 918273", "918273"),
             ("one-time passcode 551203", "551203"),
         ):
@@ -809,6 +813,7 @@ class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
             "error code 4040",
             "訂單編號：123456",
             "驗證碼唔好畀人。金額 5000 元",
+            "驗證碼有效期至 2026-04-01",
         ):
             with self.subTest(text=text):
                 self.assertEqual(serve._finalize_mask_spans(text, []), [])
@@ -894,6 +899,16 @@ class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
                 out = mh.clear_lure_chars(text, list(flags))
                 pos = text.index(term)
                 self.assertTrue(all(out[pos : pos + len(term)]), text)
+
+        for text, term in (
+            ("Your OTP.", "OTP"),
+            ("I'm the buyer from Carousell.", "Carousell"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertFalse(any(out[pos : pos + len(term)]), text)
 
 
 class MaskSpanTests(unittest.TestCase):

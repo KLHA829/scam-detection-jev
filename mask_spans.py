@@ -579,14 +579,15 @@ _OTP_CUE = (
     r"|"
     + _W_BEFORE
     + r"(?:otp|passcode|verification\s+code|security\s+code|login\s+code"
-    r"|auth(?:entication)?\s+code|one[- ]time\s+(?:pass)?code|2fa\s+code|sms\s+code)"
+    r"|auth(?:entication)?\s+code|one[- ]time\s+(?:pass(?:code|word)|code)"
+    r"|2fa(?:\s+code)?|sms\s+code)"
     + _W_AFTER
     + r")"
 )
 _OTP_CUE_RE = re.compile(
     _OTP_CUE
     + r"[^0-9\n。！？!?；;，,]{0,16}?"
-    + r"(?<![0-9])([0-9]{4,8})(?![0-9])",
+    + r"(?<![0-9])([0-9]+(?:[ \t-][0-9]+){0,2})(?![0-9-])",
     re.I,
 )
 _OTP_UNIT_AFTER_RE = re.compile(
@@ -659,11 +660,14 @@ def _find_high_precision_spans_folded(folded: str) -> list[dict]:
                 _add_span(spans, match.start(1), match.end(1), "account")
 
     for match in _OTP_CUE_RE.finditer(folded):
-        digits = match.group(1)
+        raw_value = match.group(1)
+        digits = re.sub(r"[^0-9]", "", raw_value)
         start, end = match.start(1), match.end(1)
+        if not 4 <= len(digits) <= 8:
+            continue
         if _OTP_UNIT_AFTER_RE.match(folded, end):
             continue
-        if _NUMERIC_DATE_TOKEN_RE.fullmatch(digits):
+        if _NUMERIC_DATE_TOKEN_RE.fullmatch(raw_value) or _NUMERIC_DATE_TOKEN_RE.fullmatch(digits):
             continue
         if any(
             date.start() < end and start < date.end()

@@ -100,18 +100,28 @@ _LURE_STOP_BEFORE = set(",，。:：;；!！?？()（）\"'「」『』")
 _NAME_PREFIX_CHARS = set(
     "陳李黃張劉周吳鄭王何梁馬羅蔡楊許謝郭洪曾邱廖賴徐朱葉沈韓馮鄧曹彭鍾蔣蕭潘譚汪陸蘇盧唐孫魏方石余姚戴宋范杜丁傅江夏高林胡袁于董程呂阮莊簡連康雷畢翁游伍古屈甄聶湯岑霍龍莫嚴龔區丘韋麥尹駱黎尤陽馬官葛狐甫容徒轅阿abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-"
 )
-_DOMAIN_DOT_RE = re.compile(r"[A-Za-z0-9]\.[A-Za-z]")
-_ASCII_WORD_EDGE_CHARS = frozenset("_.-")
+_DOMAIN_DOT_RE = re.compile(r"[A-Za-z0-9-]\.[A-Za-z]{2,}")
+_ASCII_WORD_EDGE_CHARS = frozenset("_-")
+
+
+def _is_ascii_identifier_char(char: str) -> bool:
+    return char.isascii() and char.isalnum()
 
 
 def _ascii_word_edge_break(text: str, idx: int, end: int) -> bool:
-    left = text[idx - 1] if idx > 0 else ""
-    right = text[end] if end < len(text) else ""
-    return any(
-        char
-        and ((char.isascii() and char.isalnum()) or char in _ASCII_WORD_EDGE_CHARS)
-        for char in (left, right)
-    )
+    if idx > 0:
+        left = text[idx - 1]
+        if _is_ascii_identifier_char(left) or left in _ASCII_WORD_EDGE_CHARS:
+            return True
+        if left == "." and idx >= 2 and _is_ascii_identifier_char(text[idx - 2]):
+            return True
+    if end < len(text):
+        right = text[end]
+        if _is_ascii_identifier_char(right) or right in _ASCII_WORD_EDGE_CHARS:
+            return True
+        if right == "." and end + 1 < len(text) and _is_ascii_identifier_char(text[end + 1]):
+            return True
+    return False
 
 
 def _enclosing_flagged_span(flags: list[bool], idx: int, end: int) -> tuple[int, int]:
