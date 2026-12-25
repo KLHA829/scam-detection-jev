@@ -224,18 +224,19 @@ function pruneEmptyDirs(dir) {
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (err) {
-    if (err && err.code === 'ENOENT') return;
+    if (err && (err.code === 'ENOENT' || err.code === 'EACCES' || err.code === 'EPERM')) return;
     throw err;
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-    pruneEmptyDirs(path.join(dir, entry.name));
-  }
-  try {
-    if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
-  } catch (err) {
-    if (err && (err.code === 'ENOENT' || err.code === 'ENOTEMPTY')) return;
-    throw err;
+    const child = path.join(dir, entry.name);
+    pruneEmptyDirs(child);
+    try {
+      fs.rmdirSync(child);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTEMPTY' || err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) continue;
+      throw err;
+    }
   }
 }
 
@@ -307,7 +308,10 @@ function wipeData({ dir = process.cwd(), confirm = false, env = process.env } = 
         throw err;
       }
     }
-    for (const inboxDir of inboxDirs) pruneEmptyDirs(inboxDir);
+    for (const inboxDir of inboxDirs) {
+      const removedFromInbox = removed.some((name) => isStrictlyInside(inboxDir, path.join(resolvedDir, name)));
+      if (removedFromInbox) pruneEmptyDirs(inboxDir);
+    }
   }
   return { dir: resolvedDir, confirm, dryRun: !confirm, files: uniqueFiles, removed };
 }

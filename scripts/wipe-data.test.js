@@ -251,6 +251,40 @@ describe('wipe-data', () => {
     assert.equal(fs.existsSync(keep1), true);
     assert.equal(fs.existsSync(acct2), false);
     assert.equal(fs.statSync(acct1).isDirectory(), true);
+    assert.equal(fs.statSync(inbox).isDirectory(), true);
+  });
+
+  it('preserves an already-empty image-hash-inbox root and tolerates EBUSY during confirm pruning', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wipe-data-inbox-root-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const inbox = path.join(dir, 'image-hash-inbox');
+    fs.mkdirSync(inbox);
+
+    const empty = wipeData({ dir, confirm: true, env: {} });
+    assert.deepEqual(empty.removed, []);
+    assert.equal(fs.statSync(inbox).isDirectory(), true);
+
+    const acct = path.join(inbox, 'acct');
+    fs.mkdirSync(acct);
+    const sha = 'e'.repeat(64);
+    const candidate = path.join(acct, `${sha}.candidate.json`);
+    fs.writeFileSync(candidate, '{}');
+    const lines = [];
+    const originalRmdirSync = fs.rmdirSync;
+    fs.rmdirSync = () => {
+      const err = new Error('busy');
+      err.code = 'EBUSY';
+      throw err;
+    };
+    try {
+      assert.equal(main(['--dir', dir, '--confirm'], { log: (line) => lines.push(line) }), 0);
+    } finally {
+      fs.rmdirSync = originalRmdirSync;
+    }
+    assert.equal(fs.existsSync(candidate), false);
+    assert.match(lines.join('\n'), /Deleted 1 local runtime data file/);
+    assert.equal(fs.existsSync(acct), true);
+    assert.equal(fs.statSync(inbox).isDirectory(), true);
   });
 
   it('uses configured IMAGE_HASH_INBOX only when it resolves strictly inside the target directory', (t) => {
@@ -280,7 +314,8 @@ describe('wipe-data', () => {
     const wiped = wipeData({ dir, confirm: true, env: { IMAGE_HASH_INBOX: customInbox } });
     assert.deepEqual(wiped.removed, [expected]);
     assert.equal(fs.existsSync(customCandidate), false);
-    assert.equal(fs.existsSync(customInbox), false);
+    assert.equal(fs.existsSync(path.join(customInbox, 'acct')), false);
+    assert.equal(fs.statSync(customInbox).isDirectory(), true);
     assert.equal(fs.existsSync(topLevelCandidate), true);
     assert.equal(fs.existsSync(outsideCandidate), true);
   });
