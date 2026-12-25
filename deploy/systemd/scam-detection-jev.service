@@ -1,0 +1,79 @@
+# /etc/systemd/system/scam-detection-jev.service
+#
+# WhatsApp scam-filter bot for scam-detection-jev (Raspberry Pi / Linux mini-PC).
+# Install under /opt/scam-detection-jev, create the unprivileged `scambot` user,
+# and create /var/lib/scam-detection-jev owned by scambot before starting.
+# See docs/OPERATIONS.md for the full setup, backup, upgrade, and incident runbook.
+#
+# SECRET ISOLATION:
+#   /etc/scam-detection-jev/bot.env (root-owned, chmod 600) holds the bot's
+#   LLM credentials, optional caregiver webhook/heartbeat URLs, and optional
+#   WA_BRIDGE_TOKEN. NEVER copy or reference this file from jevlike-mask.service;
+#   the mask worker gets only /etc/scam-detection-jev/mask.env.
+#
+# STATE:
+#   All mutable state lives under /var/lib/scam-detection-jev, outside the git
+#   checkout, so code upgrades never touch the WhatsApp session database.
+#   Keep wa-bridge.db, its -wal/-shm sidecars, wa-bridge-cursor.json, and
+#   wa-bridge-cursor.json.inbound.json together across restarts/backups.
+
+[Unit]
+Description=scam-detection-jev WhatsApp scam-filter bot (Node.js + wa-bridge)
+Documentation=file:/opt/scam-detection-jev/docs/OPERATIONS.md file:/opt/scam-detection-jev/README.md
+After=network-online.target jevlike-mask.service
+Wants=network-online.target jevlike-mask.service
+
+[Service]
+Type=simple
+User=scambot
+Group=scambot
+WorkingDirectory=/opt/scam-detection-jev
+
+# Bot-only environment file (root-owned, chmod 600; systemd reads it as root).
+EnvironmentFile=/etc/scam-detection-jev/bot.env
+
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=256
+Environment=WA_TRANSPORT=whatsmeow
+Environment=WA_BRIDGE_AUTO_START=1
+Environment=WA_BRIDGE_BIN=/opt/scam-detection-jev/wa-bridge/wa-bridge
+Environment=WA_BRIDGE_MEM_LIMIT=64MiB
+Environment=JEVLIKE_BASE_URL=http://127.0.0.1:8765
+
+# Persistent state paths (override in bot.env only if you relocate state).
+Environment=WA_BRIDGE_DB_PATH=/var/lib/scam-detection-jev/wa-bridge.db
+Environment=WA_BRIDGE_CURSOR_PATH=/var/lib/scam-detection-jev/wa-bridge-cursor.json
+Environment=OPERATOR_MODE_PATH=/var/lib/scam-detection-jev/operator-mode.json
+Environment=REVIEW_QUEUE_PATH=/var/lib/scam-detection-jev/review-queue.json
+Environment=LLM_REVIEW_COOLDOWN_PATH=/var/lib/scam-detection-jev/llm-review-cooldown.json
+Environment=BOT_CONTACT_NAMES_PATH=/var/lib/scam-detection-jev/bot-contact-names.json
+Environment=USER_RESTORED_CHATS_PATH=/var/lib/scam-detection-jev/user-restored-chats.json
+Environment=RECENT_CONTEXT_PATH=/var/lib/scam-detection-jev/recent-context.json
+Environment=BLOCK_LOG_PATH=/var/lib/scam-detection-jev/blocks.jsonl
+Environment=WA_QR_OUT_PATH=/var/lib/scam-detection-jev/qr.html
+
+# Adjust if Node.js 20+ is installed elsewhere (e.g. /usr/local/bin/node).
+ExecStart=/usr/bin/node /opt/scam-detection-jev/whatsapp-bot.js
+
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# Node heap is capped at 256 MB; the auto-started Go wa-bridge child uses a
+# 64MiB soft GC limit. 512M leaves room for both inside one cgroup.
+MemoryMax=512M
+
+# Hardening
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/scam-detection-jev
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
