@@ -57,10 +57,5 @@ Models and PII-mask components
   model's published license and terms on Hugging Face.
   Source: https://huggingface.co/hfl/chinese-roberta-wwm-ext
 
-- jevlike
-  Sequence-labeling/runtime component pinned in requirements.txt
-  (github.com/vinnylarouge/jevlike). Subject to its repository license.
-  Source: https://github.com/vinnylarouge/jevlike
-
 This project is not affiliated with or endorsed by WhatsApp, Meta, PhishTank,
 HKMA, HKCERT, or the maintainers of the components above.

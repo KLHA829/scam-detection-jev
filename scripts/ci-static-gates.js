@@ -154,7 +154,11 @@ function gateEgress() {
       bad += 1;
     }
   }
-  for (const rel of ['jevlike_serve.py', 'mask_spans.py']) {
+  const rootPyFiles = fs
+    .readdirSync(ROOT)
+    .filter((name) => name.endsWith('.py') && !name.startsWith('test_'))
+    .sort();
+  for (const rel of rootPyFiles) {
     if (PY_NETWORK.test(readRepo(rel))) {
       fail(`${rel} must not import network client modules`);
       bad += 1;
