@@ -1,7 +1,7 @@
-"""Token-level PII head on top of a frozen HF encoder.
+"""Token-level BIO and BioCRF PII heads on top of a frozen HF encoder.
 
 Desensitisation needs a yes/no on each token. This module trains and runs the
-AttentionHead with token-level mask/keep supervision over the encoder states.
+typed BIO linear and BioCRF heads over encoder states.
 """
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ from pathlib import Path
 
 ONNX_CACHE_FORMAT_VERSION = 1
 
-MASK_OPTION = "個人資料要遮"
-KEEP_OPTION = "普通用字留低"
 LURE_WORDS = (
     "驗證碼",
     "验证码",
@@ -229,37 +227,8 @@ def flags_from_window_offsets(
     return flags_from_offsets(text, flat_offsets, flat_probs, threshold)
 
 
-def mask_option_logits(head, context_hidden, option_hidden, mask_index: int = 0):
-    """Pre-softmax score of the mask option at each context token.
-
-    context_hidden: [batch, length, hidden]
-    option_hidden: [options, hidden] or [batch, options, hidden]
-    """
-    import torch
-
-    if option_hidden.dim() == 2:
-        option_hidden = option_hidden.unsqueeze(0).expand(context_hidden.shape[0], -1, -1)
-    context = head.context_norm(context_hidden.float())
-    options = head.option_norm(option_hidden.float())
-    query = head.query(options)
-    key = head.key(context)
-    scores = torch.einsum("bnr,blr->bnl", query, key) / math.sqrt(head.rank)
-    return scores[:, mask_index, :]
-
-
-def pool_token_hidden(hidden, mask):
-    """Same mean pool as jevlike FrozenTransformerScorer."""
-    weights = mask.unsqueeze(-1).to(hidden.dtype)
-    return (hidden * weights).sum(1) / weights.sum(1).clamp_min(1)
-
-
-def predict_spans(text, offsets, probs, threshold: float) -> list[dict]:
-    flags = flags_from_offsets(text, offsets, probs, threshold)
-    return spans_from_flags(text, flags)
-
-
 def head_state_from_checkpoint(state: dict) -> dict:
-    """Keep AttentionHead weights whether they are stored as head.* or bare."""
+    """Keep legacy attention-head weights whether they are stored as head.* or bare."""
     filtered = {}
     for key, value in state.items():
         if key.startswith("encoder."):
@@ -269,7 +238,7 @@ def head_state_from_checkpoint(state: dict) -> dict:
         elif key.split(".", 1)[0] in {"context_norm", "option_norm", "query", "key", "value"}:
             filtered[key] = value
     if not filtered:
-        raise ValueError("checkpoint has no AttentionHead weights")
+        raise ValueError("checkpoint has no legacy attention-head weights")
     return filtered
 
 

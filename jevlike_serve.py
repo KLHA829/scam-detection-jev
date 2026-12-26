@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Persistent HF-encoder PII mask worker (Pi / CPU friendly).
 
-Loads the fine-tuned PII AttentionHead (~2 MB) and the frozen Hugging Face
+Loads a typed BIO or BioCRF PII mask head and the frozen Hugging Face
 encoder (`hfl/chinese-roberta-wwm-ext` by default) from the Hub on first run.
 The encoder is NOT shipped in git.
 
 POST /v1/mask   {"messages":["..."]} -> {messages:[{spans:[{start,end,label}]}]}
 GET  /health
 
-Spans from the required PII AttentionHead are extended for explicit personal
+Spans from the required BIO/BioCRF PII head are extended for explicit personal
 fields after successful inference. find_mask_spans remains the
 training label helper; it is not applied to this response. The caller replaces
 the spans; this response never echoes the source text.
@@ -220,7 +220,6 @@ _MASK_THRESHOLD = 0.5
 _MASK_TEMPERATURE = 1.0
 _MASK_CFG: dict | None = None
 _MASK_PATH: Path | None = None
-_MASK_OPTION_CACHE = None
 _BACKEND: str | None = None
 DEFAULT_MASK_CKPT = ROOT / "models" / "jevlike_hf_pii_mask.pt"
 
@@ -367,94 +366,6 @@ class IncompatibleMaskRuntimeError(ValueError):
     """Source checkpoint and selected encoder have incompatible dimensions."""
 
 
-class _OnnxMaskHeadAdapter:
-    def __init__(self, arrays, rank: int, eps: float = 1e-5, hidden_size: int | None = None):
-        required = (
-            "context_norm_weight",
-            "context_norm_bias",
-            "option_norm_weight",
-            "option_norm_bias",
-            "query_weight",
-            "key_weight",
-        )
-        missing = [name for name in required if name not in arrays]
-        if missing:
-            raise ValueError(f"ONNX head cache is missing arrays: {', '.join(missing)}")
-        self.rank = int(rank)
-        if self.rank <= 0:
-            raise ValueError(f"ONNX head rank must be positive, got {self.rank}")
-        self.eps = float(eps)
-        self.context_norm_weight = arrays["context_norm_weight"].astype("float32", copy=False)
-        self.context_norm_bias = arrays["context_norm_bias"].astype("float32", copy=False)
-        self.option_norm_weight = arrays["option_norm_weight"].astype("float32", copy=False)
-        self.option_norm_bias = arrays["option_norm_bias"].astype("float32", copy=False)
-        self.query_weight = arrays["query_weight"].astype("float32", copy=False)
-        self.key_weight = arrays["key_weight"].astype("float32", copy=False)
-
-        if self.query_weight.ndim != 2 or self.query_weight.shape[0] != self.rank:
-            raise ValueError(
-                f"ONNX head query_weight shape {self.query_weight.shape} incompatible with rank {self.rank}"
-            )
-        head_hidden = int(self.query_weight.shape[1])
-        if head_hidden <= 0:
-            raise ValueError(f"ONNX head hidden_size must be positive, got {head_hidden}")
-        if hidden_size is not None and head_hidden != int(hidden_size):
-            raise IncompatibleMaskRuntimeError(
-                f"ONNX head hidden_size {head_hidden} does not match encoder hidden_size {int(hidden_size)}"
-            )
-        if self.key_weight.shape != (self.rank, head_hidden):
-            raise ValueError(
-                f"ONNX head key_weight shape {self.key_weight.shape} != {(self.rank, head_hidden)}"
-            )
-        for norm_name in (
-            "context_norm_weight",
-            "context_norm_bias",
-            "option_norm_weight",
-            "option_norm_bias",
-        ):
-            arr = getattr(self, norm_name)
-            if arr.shape != (head_hidden,):
-                raise ValueError(f"ONNX head {norm_name} shape {arr.shape} != {(head_hidden,)}")
-        self.hidden_size = head_hidden
-
-    def _layer_norm(self, value, weight, bias):
-        import numpy as np
-
-        x = np.asarray(value, dtype=np.float32)
-        mean = x.mean(axis=-1, keepdims=True)
-        centered = x - mean
-        variance = np.mean(centered * centered, axis=-1, keepdims=True)
-        centered /= np.sqrt(variance + self.eps)
-        centered *= weight
-        centered += bias
-        return centered
-
-    def mask_option_logits_np(self, context_hidden, option_hidden, mask_index: int = 0):
-        import numpy as np
-
-        context = self._layer_norm(context_hidden, self.context_norm_weight, self.context_norm_bias)
-        options = self._layer_norm(option_hidden, self.option_norm_weight, self.option_norm_bias)
-        key = np.matmul(context, self.key_weight.T)
-        if np.asarray(options).ndim == 2:
-            query = np.matmul(options, self.query_weight.T)
-            return np.matmul(key, query[mask_index]) / math.sqrt(self.rank)
-        query = np.matmul(options, self.query_weight.T)
-        scores = np.einsum("bnr,blr->bnl", query, key) / math.sqrt(self.rank)
-        return scores[:, mask_index, :]
-
-    @staticmethod
-    def sigmoid(values):
-        import numpy as np
-
-        x = np.asarray(values, dtype=np.float32)
-        out = np.empty_like(x, dtype=np.float32)
-        positive = x >= 0
-        out[positive] = 1.0 / (1.0 + np.exp(-x[positive]))
-        exp_x = np.exp(x[~positive])
-        out[~positive] = exp_x / (1.0 + exp_x)
-        return out
-
-
 class _FastTokenizerAdapter:
     def __init__(self, tokenizer_json: Path, pad_token_id: int, padding_side: str):
         from tokenizers import Tokenizer
@@ -470,28 +381,6 @@ class _FastTokenizerAdapter:
             self.tokenizer.no_padding()
             encoded = self.tokenizer.encode(text, add_special_tokens=True)
         return [encoded, *encoded.overflowing]
-
-    def encode_options(self, options: list[str], max_length: int = 16):
-        import numpy as np
-
-        with self._lock:
-            self.tokenizer.enable_truncation(max_length=max_length, stride=0)
-            self.tokenizer.no_padding()
-            encoded = [self.tokenizer.encode(text, add_special_tokens=True) for text in options]
-        width = max((len(item.ids) for item in encoded), default=0)
-        ids = np.full((len(encoded), width), self.pad_token_id, dtype=np.int64)
-        mask = np.zeros((len(encoded), width), dtype=np.int64)
-        for row, item in enumerate(encoded):
-            length = len(item.ids)
-            row_ids = np.asarray(item.ids, dtype=np.int64)
-            row_mask = np.asarray(item.attention_mask, dtype=np.int64)
-            if self.padding_side == "left":
-                ids[row, width - length :] = row_ids
-                mask[row, width - length :] = row_mask
-            else:
-                ids[row, :length] = row_ids
-                mask[row, :length] = row_mask
-        return ids, mask
 
     def has_tokens(self, text: str) -> bool:
         with self._lock:
@@ -712,6 +601,10 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     config = dict(head_meta.get("config") or {})
     if not config.get("head_type") and head_meta.get("head_type"):
         config["head_type"] = head_meta.get("head_type")
+    if not _is_bio_config(config):
+        raise IncompatibleMaskRuntimeError(
+            "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
+        )
     is_bio_crf = _is_bio_crf_config(config)
     if is_bio_crf:
         for key in (
@@ -746,18 +639,13 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     for key in ("normalization", "window_fusion"):
         if config.get(key) is None and head_meta.get(key) is not None:
             config[key] = head_meta.get(key)
-    is_bio = _is_bio_config(config)
     if config.get("hf_model") and config["hf_model"] != encoder:
         print(
             f"[WARN] overriding checkpoint encoder {config['hf_model']} -> {encoder}",
             file=sys.stderr,
             flush=True,
         )
-    rank = (
-        int(config.get("rank") or 0)
-        if is_bio
-        else int(head_meta.get("rank") or config.get("rank") or 32)
-    )
+    rank = int(config.get("rank") or 0)
     meta_hidden = tokenizer_meta.get("hidden_size")
     if meta_hidden is not None and (not isinstance(meta_hidden, int) or isinstance(meta_hidden, bool) or meta_hidden <= 0):
         raise ValueError(f"invalid ONNX encoder hidden_size metadata: {meta_hidden!r}")
@@ -774,8 +662,6 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
             arrays = {name: loaded[name].astype("float32", copy=False) for name in loaded.files}
     except Exception as exc:
         raise RuntimeError(f"corrupt ONNX head cache {head_npz}: {exc}") from exc
-    head = None
-    temperature = None
     if is_bio_crf:
         from pii_mask_head import TypedBioCrfHead
 
@@ -795,7 +681,7 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
                 f"ONNX encoder cache does not match BIO-CRF head ({head.feature_mode}, layers={head.feature_layers})"
             )
         temperature = head.temperature
-    elif is_bio:
+    else:
         from pii_mask_head import TypedBioLinearHead
 
         head = TypedBioLinearHead.from_state_dict(
@@ -814,14 +700,6 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
                 f"ONNX encoder cache does not match BIO head ({head.feature_mode}, layers={head.feature_layers})"
             )
         temperature = head.temperature
-    else:
-        temperature = resolve_mask_temperature(config)
-        head = _OnnxMaskHeadAdapter(
-            arrays,
-            rank,
-            float(head_meta.get("eps", 1e-5)),
-            hidden_size=meta_hidden if isinstance(meta_hidden, int) else None,
-        )
     tokenizer = _FastTokenizerAdapter(
         enc_dir / "tokenizer.json",
         int(tokenizer_meta.get("pad_token_id") or 0),
@@ -859,28 +737,21 @@ def _load_onnx_runtime(path: Path, threads: int) -> dict:
     encoder_hidden = session_hidden if session_hidden is not None else meta_hidden
     if not isinstance(encoder_hidden, int) or encoder_hidden <= 0:
         raise ValueError("ONNX encoder hidden_size is missing or invalid")
-    if is_bio:
-        if head.hidden_dim != encoder_hidden:
-            raise IncompatibleMaskRuntimeError(
-                f"ONNX BIO head hidden_dim {head.hidden_dim} does not match encoder hidden_size {encoder_hidden}"
-            )
-        if head.feature_mode == "concat":
-            output_names = _resolve_bio_onnx_output_names(
-                session, head.feature_mode, head.feature_layers
-            )
-            encoder_adapter = _OnnxEncoderAdapter(
-                session,
-                output_names=output_names,
-                feature_mode=head.feature_mode,
-                feature_layers=head.feature_layers,
-            )
-        else:
-            encoder_adapter = _OnnxEncoderAdapter(session)
+    if head.hidden_dim != encoder_hidden:
+        raise IncompatibleMaskRuntimeError(
+            f"ONNX BIO head hidden_dim {head.hidden_dim} does not match encoder hidden_size {encoder_hidden}"
+        )
+    if head.feature_mode == "concat":
+        output_names = _resolve_bio_onnx_output_names(
+            session, head.feature_mode, head.feature_layers
+        )
+        encoder_adapter = _OnnxEncoderAdapter(
+            session,
+            output_names=output_names,
+            feature_mode=head.feature_mode,
+            feature_layers=head.feature_layers,
+        )
     else:
-        if head.hidden_size != encoder_hidden:
-            raise IncompatibleMaskRuntimeError(
-                f"ONNX head hidden_size {head.hidden_size} does not match encoder hidden_size {encoder_hidden}"
-            )
         encoder_adapter = _OnnxEncoderAdapter(session)
     return {
         "encoder": encoder_adapter,
@@ -900,13 +771,11 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
     os.environ.setdefault("OMP_NUM_THREADS", str(threads))
     os.environ.setdefault("MKL_NUM_THREADS", str(threads))
     import torch
-    from jevlike.model import AttentionHead
 
     from pii_mask_head import (
         BIO_CRF_HEAD_TYPE,
         apply_lora_state_to_encoder,
         bio_crf_state_from_checkpoint,
-        head_state_from_checkpoint,
         is_bio_crf_head_type,
         typed_bio_state_from_checkpoint,
     )
@@ -939,22 +808,17 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
         config["head_type"] = head_type or BIO_CRF_HEAD_TYPE
     if head_type == "typed_bio_linear_viterbi" and not config.get("head_type"):
         config["head_type"] = head_type
-    is_typed_bio = _is_typed_bio_config(config)
-    head_state = None
+    if not _is_bio_config(config):
+        raise ValueError(
+            "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
+        )
     bio_head_state = None
     bio_crf_state = None
+    rank = int(config.get("rank") or 0)
     if is_bio_crf:
         bio_crf_state = bio_crf_state_from_checkpoint(payload)
-        temperature = config.get("temperature")
-        rank = int(config.get("rank") or 0)
-    elif is_typed_bio:
-        bio_head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
-        temperature = 1.0
-        rank = int(config.get("rank") or 0)
     else:
-        temperature = resolve_mask_temperature(config)
-        head_state = head_state_from_checkpoint(payload["state_dict"])
-        rank = int(config.get("rank") or 32)
+        bio_head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
 
     env_encoder = os.environ.get("JEVLIKE_ENCODER") or os.environ.get("JEVLIKE_HF_MODEL")
     encoder = (
@@ -1001,7 +865,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
             )
         temperature = bio_head.temperature
         head = bio_head
-    elif is_typed_bio:
+    else:
         from pii_mask_head import TypedBioLinearHead
 
         bio_head = TypedBioLinearHead.from_state_dict(
@@ -1013,14 +877,8 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
             )
         temperature = bio_head.temperature
         head = bio_head
-    else:
-        head = AttentionHead(hidden, rank)
-        head.load_state_dict(head_state, strict=True)
-        if hasattr(head, "requires_grad_"):
-            head.requires_grad_(False)
-        head.to(device).eval()
 
-    del payload, head_state
+    del payload
     gc.collect()
     _trim_malloc()
     return {
@@ -1038,7 +896,7 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
 
 def load_runtime() -> None:
     global _ENCODER, _TOKENIZER, _ENCODER_ID, _DEVICE
-    global _MASK_HEAD, _MASK_THRESHOLD, _MASK_TEMPERATURE, _MASK_CFG, _MASK_PATH, _MASK_OPTION_CACHE, _BACKEND
+    global _MASK_HEAD, _MASK_THRESHOLD, _MASK_TEMPERATURE, _MASK_CFG, _MASK_PATH, _BACKEND
 
     path = resolve_mask_checkpoint()
     backend = resolve_backend()
@@ -1085,7 +943,6 @@ def load_runtime() -> None:
     _MASK_TEMPERATURE = runtime["temperature"]
     _MASK_CFG = runtime["config"]
     _MASK_PATH = path
-    _MASK_OPTION_CACHE = None
     _BACKEND = selected
     gc.collect()
     _trim_malloc()
@@ -1607,294 +1464,20 @@ def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
     return results
 
 
-def _run_model_mask_spans_batch_onnx(
-    texts: list[str],
-) -> tuple[list[list[dict]], int]:
-    """NumPy/ONNX inference path; intentionally does not import torch."""
-    global _MASK_OPTION_CACHE
-    _require_mask_runtime()
-    if not texts:
-        return [], 0
-    import numpy as np
-
-    from pii_mask_head import (
-        MASK_OPTION,
-        KEEP_OPTION,
-        flags_from_window_offsets,
-        spans_from_flags,
-    )
-
-    tokenizer = _TOKENIZER
-    limit = resolve_mask_context_tokens()
-    stride = max(1, limit // 2)
-    mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
-    keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
-    padding_side = getattr(tokenizer, "padding_side", "right")
-
-    prepared = []
-    windows = []
-    for text in texts:
-        safe_text = _sanitize_surrogates("" if text is None else str(text))
-        encoded_windows = tokenizer.encode_windows(safe_text, limit, stride)
-        n_windows = len(encoded_windows)
-        if n_windows > _MAX_MASK_WINDOWS:
-            raise ValueError("message too long")
-        window_offsets = [encoded.offsets for encoded in encoded_windows]
-        flat_offsets = (span for window in window_offsets for span in window)
-        if mask_coverage_truncated(safe_text, flat_offsets, tokenizer):
-            raise MaskTruncated("mask truncated")
-
-        first_window = len(windows)
-        trimmed_window_offsets = []
-        for row, encoded in enumerate(encoded_windows):
-            row_ids = np.asarray(encoded.ids, dtype=np.int64)
-            row_mask = np.asarray(encoded.attention_mask, dtype=np.int64)
-            width = int(row_mask.sum())
-            if width <= 0:
-                width = int(row_ids.shape[0])
-            offsets = window_offsets[row]
-            if width < len(row_ids):
-                active = slice(-width, None) if padding_side == "left" else slice(width)
-                row_ids = row_ids[active]
-                row_mask = row_mask[active]
-                offsets = offsets[active]
-            windows.append({"input_ids": row_ids, "attention_mask": row_mask, "width": width})
-            trimmed_window_offsets.append(offsets)
-        prepared.append(
-            {
-                "safe_text": safe_text,
-                "window_offsets": trimmed_window_offsets,
-                "first_window": first_window,
-                "window_count": n_windows,
-            }
-        )
-
-    option_key = (_ENCODER, tokenizer, _DEVICE, mask_option, keep_option)
-    flat_probs: list[list[float]] = [[] for _ in windows]
-    with _MASK_LOCK:
-        if _MASK_OPTION_CACHE is None or _MASK_OPTION_CACHE[0] != option_key:
-            option_ids, option_mask = tokenizer.encode_options([mask_option, keep_option], max_length=16)
-            option_hidden = _ENCODER(option_ids, option_mask)
-            weights = option_mask.astype(np.float32)[..., None]
-            pooled = (option_hidden * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1.0)
-            _MASK_OPTION_CACHE = (option_key, pooled.astype(np.float32, copy=False))
-        pooled = _MASK_OPTION_CACHE[1]
-        pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else 0
-        for chunk_indices in _plan_mask_window_chunks(windows):
-            chunk = [windows[win_idx] for win_idx in chunk_indices]
-            width = max(item["width"] for item in chunk)
-            batch_ids = np.full((len(chunk), width), pad_id, dtype=np.int64)
-            batch_mask = np.zeros((len(chunk), width), dtype=np.int64)
-            for row, item in enumerate(chunk):
-                if padding_side == "left":
-                    batch_ids[row, width - item["width"] :] = item["input_ids"]
-                    batch_mask[row, width - item["width"] :] = item["attention_mask"]
-                else:
-                    batch_ids[row, : item["width"]] = item["input_ids"]
-                    batch_mask[row, : item["width"]] = item["attention_mask"]
-            context_hidden = _ENCODER(batch_ids, batch_mask)
-            logits = _MASK_HEAD.mask_option_logits_np(context_hidden, pooled)
-            del context_hidden
-            if _MASK_TEMPERATURE != 1.0:
-                logits = logits / _MASK_TEMPERATURE
-            probabilities = _MASK_HEAD.sigmoid(logits)
-            for row, win_idx in enumerate(chunk_indices):
-                item = windows[win_idx]
-                if padding_side == "left":
-                    row_probs = probabilities[row, width - item["width"] :]
-                else:
-                    row_probs = probabilities[row, : item["width"]]
-                flat_probs[win_idx] = row_probs.tolist()
-
-    results = []
-    for item in prepared:
-        first = item["first_window"]
-        stop = first + item["window_count"]
-        window_probs = flat_probs[first:stop]
-        flags = flags_from_window_offsets(
-            item["safe_text"],
-            item["window_offsets"],
-            window_probs,
-            _MASK_THRESHOLD,
-        )
-        results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
-    return results, len(windows)
-
-
-def _model_mask_spans_batch_onnx(texts: list[str]) -> list[list[dict]]:
-    results, window_count = _run_model_mask_spans_batch_onnx(texts)
-    _trim_malloc_after_batch(window_count)
-    return results
-
-
 def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
     """Character spans for a batch of messages from the fine-tuned mask head."""
-    global _MASK_OPTION_CACHE
     _require_mask_runtime()
     if not texts:
         return []
     from pii_mask_head import TypedBioCrfHead, TypedBioLinearHead
 
-    if isinstance(_MASK_HEAD, (TypedBioLinearHead, TypedBioCrfHead)):
-        if isinstance(_ENCODER, _OnnxEncoderAdapter) and isinstance(_TOKENIZER, _FastTokenizerAdapter):
-            return _model_mask_spans_batch_bio_onnx(texts)
-        return _model_mask_spans_batch_bio_torch(texts)
-    if (
-        isinstance(_ENCODER, _OnnxEncoderAdapter)
-        and isinstance(_MASK_HEAD, _OnnxMaskHeadAdapter)
-        and isinstance(_TOKENIZER, _FastTokenizerAdapter)
-    ):
-        return _model_mask_spans_batch_onnx(texts)
-    results, window_count = _run_model_mask_spans_batch_attention(texts)
-    _trim_malloc_after_batch(window_count)
-    return results
-
-
-def _run_model_mask_spans_batch_attention(
-    texts: list[str],
-) -> tuple[list[list[dict]], int]:
-    global _MASK_OPTION_CACHE
-    _require_mask_runtime()
-    import torch
-
-    from pii_mask_head import (
-        MASK_OPTION,
-        KEEP_OPTION,
-        flags_from_window_offsets,
-        mask_option_logits,
-        pool_token_hidden,
-        spans_from_flags,
-    )
-
-    tokenizer = _TOKENIZER
-    limit = resolve_mask_context_tokens()
-    stride = max(1, limit // 2)
-    mask_option = (_MASK_CFG or {}).get("mask_option") or MASK_OPTION
-    keep_option = (_MASK_CFG or {}).get("keep_option") or KEEP_OPTION
-    padding_side = getattr(tokenizer, "padding_side", "right")
-
-    prepared = []
-    windows = []
-    for text in texts:
-        safe_text = _sanitize_surrogates("" if text is None else str(text))
-        # Long messages are split into overlapping windows of the trained context length,
-        # so every character is scored instead of the tail being dropped.
-        encoded = tokenizer(
-            safe_text,
-            truncation=True,
-            max_length=limit,
-            stride=stride,
-            return_overflowing_tokens=True,
-            padding=True,
-            add_special_tokens=True,
-            return_offsets_mapping=True,
-            return_tensors="pt",
+    if not isinstance(_MASK_HEAD, (TypedBioLinearHead, TypedBioCrfHead)):
+        raise RuntimeError(
+            "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
         )
-        n_windows = int(encoded["input_ids"].shape[0])
-        if n_windows > _MAX_MASK_WINDOWS:
-            raise ValueError("message too long")
-        window_offsets = encoded["offset_mapping"].detach().cpu().tolist()
-        flat_offsets = (span for window in window_offsets for span in window)
-        if mask_coverage_truncated(safe_text, flat_offsets, tokenizer):
-            raise MaskTruncated("mask truncated")
-
-        input_ids = encoded["input_ids"].detach().cpu()
-        attention_mask = encoded["attention_mask"].detach().cpu()
-        first_window = len(windows)
-        trimmed_window_offsets = []
-        for row in range(n_windows):
-            width = int(attention_mask[row].sum().item())
-            if width <= 0:
-                width = int(input_ids[row].shape[0])
-            if padding_side == "left":
-                row_ids = input_ids[row, -width:].clone()
-                row_mask = attention_mask[row, -width:].clone()
-                row_offsets = window_offsets[row][-width:]
-            else:
-                row_ids = input_ids[row, :width].clone()
-                row_mask = attention_mask[row, :width].clone()
-                row_offsets = window_offsets[row][:width]
-            windows.append({"input_ids": row_ids, "attention_mask": row_mask, "width": width})
-            trimmed_window_offsets.append(row_offsets)
-        prepared.append(
-            {
-                "safe_text": safe_text,
-                "window_offsets": trimmed_window_offsets,
-                "first_window": first_window,
-                "window_count": n_windows,
-            }
-        )
-
-    option_key = (_ENCODER, tokenizer, _DEVICE, mask_option, keep_option)
-    flat_probs: list[list[float]] = [[] for _ in windows]
-    with _MASK_LOCK:
-        with torch.inference_mode():
-            if _MASK_OPTION_CACHE is None or _MASK_OPTION_CACHE[0] != option_key:
-                options = tokenizer(
-                    [mask_option, keep_option],
-                    truncation=True,
-                    max_length=16,
-                    add_special_tokens=True,
-                    return_tensors="pt",
-                    padding=True,
-                )
-                options = {key: value.to(_DEVICE) for key, value in options.items()}
-                option_hidden = _ENCODER(
-                    input_ids=options["input_ids"],
-                    attention_mask=options["attention_mask"],
-                ).last_hidden_state
-                pooled = pool_token_hidden(option_hidden, options["attention_mask"].bool())
-                _MASK_OPTION_CACHE = (option_key, pooled)
-            pooled = _MASK_OPTION_CACHE[1]
-            pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else 0
-            for chunk_indices in _plan_mask_window_chunks(windows):
-                chunk = [windows[win_idx] for win_idx in chunk_indices]
-                width = max(item["width"] for item in chunk)
-                batch_ids = torch.full(
-                    (len(chunk), width),
-                    pad_id,
-                    dtype=chunk[0]["input_ids"].dtype,
-                )
-                batch_mask = torch.zeros(
-                    (len(chunk), width),
-                    dtype=chunk[0]["attention_mask"].dtype,
-                )
-                for row, item in enumerate(chunk):
-                    if padding_side == "left":
-                        batch_ids[row, width - item["width"] :] = item["input_ids"]
-                        batch_mask[row, width - item["width"] :] = item["attention_mask"]
-                    else:
-                        batch_ids[row, : item["width"]] = item["input_ids"]
-                        batch_mask[row, : item["width"]] = item["attention_mask"]
-                context_hidden = _ENCODER(
-                    input_ids=batch_ids.to(_DEVICE),
-                    attention_mask=batch_mask.to(_DEVICE),
-                ).last_hidden_state
-                logits = mask_option_logits(_MASK_HEAD, context_hidden, pooled)
-                if _MASK_TEMPERATURE != 1.0:
-                    logits = logits / _MASK_TEMPERATURE
-                probabilities = torch.sigmoid(logits).detach().cpu()
-                for row, win_idx in enumerate(chunk_indices):
-                    item = windows[win_idx]
-                    if padding_side == "left":
-                        row_probs = probabilities[row, width - item["width"] :]
-                    else:
-                        row_probs = probabilities[row, : item["width"]]
-                    flat_probs[win_idx] = row_probs.tolist()
-
-    results = []
-    for item in prepared:
-        first = item["first_window"]
-        stop = first + item["window_count"]
-        window_probs = flat_probs[first:stop]
-        flags = flags_from_window_offsets(
-            item["safe_text"],
-            item["window_offsets"],
-            window_probs,
-            _MASK_THRESHOLD,
-        )
-        results.append(_finalize_mask_spans(item["safe_text"], spans_from_flags(item["safe_text"], flags)))
-    return results, len(windows)
+    if isinstance(_ENCODER, _OnnxEncoderAdapter) and isinstance(_TOKENIZER, _FastTokenizerAdapter):
+        return _model_mask_spans_batch_bio_onnx(texts)
+    return _model_mask_spans_batch_bio_torch(texts)
 
 
 def model_mask_spans(text: str) -> list[dict]:
