@@ -5,11 +5,11 @@ const os = require('os');
 const path = require('path');
 
 async function drive(repo = path.resolve(__dirname, '../..'), options = {}) {
-  const { processIncomingMessage } = require(path.join(repo, 'lib/handle-incoming'));
-  const { deliverGuidedReview } = require(path.join(repo, 'lib/deliver-review'));
-  const { applyReviewChoice } = require(path.join(repo, 'lib/apply-review-choice'));
-  const { createReviewQueue } = require(path.join(repo, 'lib/review-queue'));
-  const { readRecentBlockRecords } = require(path.join(repo, 'lib/block-log'));
+  const { processIncomingMessage } = require(path.join(repo, 'lib/pipeline/handle-incoming'));
+  const { deliverGuidedReview } = require(path.join(repo, 'lib/operator/deliver-review'));
+  const { applyReviewChoice } = require(path.join(repo, 'lib/operator/apply-review-choice'));
+  const { createReviewQueue } = require(path.join(repo, 'lib/store/review-queue'));
+  const { readRecentBlockRecords } = require(path.join(repo, 'lib/store/block-log'));
   const { createStubJevlikeClient } = require(path.join(repo, 'stub-jevlike'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placeholder-score-'));
   const env = {

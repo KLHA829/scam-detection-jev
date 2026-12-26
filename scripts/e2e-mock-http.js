@@ -253,12 +253,12 @@ async function executeScenario({
   const contact = await fake.msg.getContact();
   const chatId = (chat.id && /** @type {{ _serialized?: string }} */ (chat.id)._serialized) || fake.msg.from;
 
-  const { JevlikeClient } = require('../lib/jevlike-client');
-  const { processIncomingMessage } = require('../lib/handle-incoming');
-  const { createRecentContext } = require('../lib/context-llm');
-  const { blockAndRename } = require('../lib/wa-actions');
+  const { JevlikeClient } = require('../lib/clients/jevlike-client');
+  const { processIncomingMessage } = require('../lib/pipeline/handle-incoming');
+  const { createRecentContext } = require('../lib/pipeline/context-llm');
+  const { blockAndRename } = require('../lib/clients/wa-actions');
   const { createLlmReviewCooldownStore } = require(
-    '../lib/llm-review-cooldown',
+    '../lib/store/llm-review-cooldown',
   );
   const env = baseEnv({
     contextOn,

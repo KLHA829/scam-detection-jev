@@ -6,10 +6,10 @@ const path = require('path');
 
 async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'), choice = '解除封鎖' } = {}) {
   const { attachHandlers } = require(path.join(root, 'whatsapp-bot'));
-  const { createReviewQueue } = require(path.join(root, 'lib/review-queue'));
-  const { createOperatorState } = require(path.join(root, 'lib/operator-mode'));
-  const { createActionPacer } = require(path.join(root, 'lib/action-pacer'));
-  const { resolveUnblockTarget } = require(path.join(root, 'lib/operator-commands'));
+  const { createReviewQueue } = require(path.join(root, 'lib/store/review-queue'));
+  const { createOperatorState } = require(path.join(root, 'lib/store/operator-mode'));
+  const { createActionPacer } = require(path.join(root, 'lib/core/action-pacer'));
+  const { resolveUnblockTarget } = require(path.join(root, 'lib/operator/commands'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-unblock-'));
   const previousLog = process.env.BOT_STATE_DB_PATH;
   process.env.BOT_STATE_DB_PATH = path.join(dir, 'blocks.jsonl');

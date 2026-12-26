@@ -3,7 +3,7 @@
 
 Reads test/support/url-parity-fixtures.json — the same fixture used by
 lib/url-parity-invariants.test.js — so mask_spans.py stays in parity with
-lib/url-extract.js and test/support/mask-spans-stub.js.
+lib/core/url-extract.js and test/support/mask-spans-stub.js.
 """
 
 from __future__ import annotations

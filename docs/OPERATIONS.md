@@ -532,7 +532,7 @@ receives it). Alerts are PII-free JSON `POST` payloads with exactly
 `{ "event", "timestamp", "detail" }`; they never include chat IDs, phone
 numbers, contact names, or message text. The URL must be `https://`, or plain
 `http://` only on loopback for local tests; invalid URLs are ignored with a
-warning. `lib/caregiver-alert.js` currently defines six events:
+warning. `lib/clients/caregiver-alert.js` currently defines six events:
 
 | Event | Typical `detail` values | Meaning and response |
 |---|---|---|

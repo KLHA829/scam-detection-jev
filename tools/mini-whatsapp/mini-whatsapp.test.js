@@ -16,19 +16,19 @@ const {
   isAllowedLoopbackHost,
   isAllowedUiOrigin,
 } = require('../../scripts/mini-whatsapp');
-const { GUIDE_SYSTEM_PROMPT, parseGuide, SETUP_POLL_NAME } = require('../../lib/review-prompt');
-const { createWhatsmeowTransport } = require('../../lib/wa-transport/whatsmeow');
+const { GUIDE_SYSTEM_PROMPT, parseGuide, SETUP_POLL_NAME } = require('../../lib/core/review-prompt');
+const { createWhatsmeowTransport } = require('../../lib/clients/whatsmeow/index');
 const { attachHandlers } = require('../../whatsapp-bot');
-const { createMaskClient } = require('../../lib/jevlike-client');
-const { createLlmReviewConfig } = require('../../lib/llm-review');
-const { createActionPacer } = require('../../lib/action-pacer');
-const { createRecentContext } = require('../../lib/context-llm');
-const { createOperatorState } = require('../../lib/operator-mode');
-const { createReviewQueue } = require('../../lib/review-queue');
-const { createLlmReviewCooldownStore } = require('../../lib/llm-review-cooldown');
-const { createBotContactNames } = require('../../lib/bot-contact-names');
-const { createUserRestoredChats } = require('../../lib/user-restored-chats');
-const { loadMaliciousHosts } = require('../../lib/malicious-hosts');
+const { createMaskClient } = require('../../lib/clients/jevlike-client');
+const { createLlmReviewConfig } = require('../../lib/pipeline/llm-review');
+const { createActionPacer } = require('../../lib/core/action-pacer');
+const { createRecentContext } = require('../../lib/pipeline/context-llm');
+const { createOperatorState } = require('../../lib/store/operator-mode');
+const { createReviewQueue } = require('../../lib/store/review-queue');
+const { createLlmReviewCooldownStore } = require('../../lib/store/llm-review-cooldown');
+const { createBotContactNames } = require('../../lib/store/bot-contact-names');
+const { createUserRestoredChats } = require('../../lib/store/user-restored-chats');
+const { loadMaliciousHosts } = require('../../lib/store/malicious-hosts');
 
 async function waitFor(fn, { timeoutMs = 6000, intervalMs = 25, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;

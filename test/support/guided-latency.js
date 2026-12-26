@@ -5,9 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const { handleWaMessage } = require('../../whatsapp-bot');
-const { stripBotPrefix } = require('../../lib/bot-message');
-const { createActionPacer } = require('../../lib/action-pacer');
-const { createReviewQueue } = require('../../lib/review-queue');
+const { stripBotPrefix } = require('../../lib/core/bot-message');
+const { createActionPacer } = require('../../lib/core/action-pacer');
+const { createReviewQueue } = require('../../lib/store/review-queue');
 
 async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guided-latency-'));

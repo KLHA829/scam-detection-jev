@@ -3,9 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
-const log = require('../../lib/log');
-const { processIncomingMessage } = require('../../lib/handle-incoming');
-const { createRecentContext } = require('../../lib/context-llm');
+const log = require('../../lib/core/log');
+const { processIncomingMessage } = require('../../lib/pipeline/handle-incoming');
+const { createRecentContext } = require('../../lib/pipeline/context-llm');
 const { createStubJevlikeClient } = require('../../stub-jevlike');
 const { notScamLlmFetch } = require('../support/test-llm');
 

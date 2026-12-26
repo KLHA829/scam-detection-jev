@@ -7,8 +7,8 @@ on:
   pull_request:
     paths:
       - wa-bridge/**
-      - lib/wa-transport/**
-      - lib/operator-handlers.js
+      - lib/clients/whatsmeow/**
+      - lib/operator/**
       - whatsapp-bot.js
       - stub-jevlike.js
       - package.json

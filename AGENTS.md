@@ -8,18 +8,20 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 
 ## Where things live
 
+The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator`) and enforced by `eslint.config.js`, `scripts/boundaries.js`, and `scripts/ci-static-gates.js`.
+
 | Path | Role |
 |---|---|
-| `whatsapp-bot.js` | WhatsApp client orchestration (transport-agnostic) |
-| `wa-bridge/`, `lib/wa-transport/` | pure-Go `whatsmeow` + SQLite loopback HTTP/SSE sidecar (no Chromium/CGO) and JS adapter |
-| `lib/handle-incoming.js` | inbound pipeline: structural link check → mask → LLM → block/operator policy |
-| `lib/operator-handlers.js` | self-chat operator setup/review/unblock polls, commands, and action notices |
-| `jevlike_serve.py`, `mask_spans.py`, `lib/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required), its offline regex span/UTF-16 helpers, and HTTP client (`createMaskClient`) |
-| `lib/link-rules.js`, `lib/url-extract.js`, `lib/lookalike.js`, `lib/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes; `link-rules` is the public API over URL extraction and lookalike detection); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank/HKMA/Phishing.Database prompt note only, never archives/blocks) |
-| `lib/context-llm.js`, `lib/llm-review.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**) and single-message fallback review |
-| `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
-| `lib/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
-| `lib/operator-commands.js`, `lib/bot-contact-names.js`, `lib/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
+| `whatsapp-bot.js` | thin process entrypoint and `module.exports` surface (transport-agnostic) |
+| `wa-bridge/`, `lib/clients/whatsmeow/` | pure-Go `whatsmeow` + SQLite loopback HTTP/SSE sidecar (no Chromium/CGO) and split JS adapter |
+| `lib/core/`, `lib/pipeline/handle-incoming.js` | pure domain helpers and inbound pipeline: structural link check → mask → LLM → block/operator policy |
+| `lib/operator/` | self-chat operator setup/review/unblock polls, commands, action notices, and bot session orchestration |
+| `jevlike_serve.py`, `mask_spans.py`, `lib/clients/jevlike-client.js` | local PII mask worker (`POST /v1/mask` required), its offline regex span/UTF-16 helpers, and HTTP client (`createMaskClient`) |
+| `lib/pipeline/link-rules.js`, `lib/core/url-extract.js`, `lib/pipeline/lookalike.js`, `lib/store/malicious-hosts.js` | structural URL/lookalike checks (no NL intent/warning regexes; `link-rules` is the public API over URL extraction and lookalike detection); `data/malicious-hosts.json` (blocklist) vs `data/threat-feed-hosts.json` (offline PhishTank/HKMA/Phishing.Database prompt note only, never archives/blocks) |
+| `lib/pipeline/context-llm.js`, `lib/pipeline/llm-review.js`, `lib/clients/chat-client.js`, `lib/store/recent-context.js` | masked transcript review (`CONTEXT_LLM_ENABLED`, default **on**), single-message fallback review, the chat HTTP boundary, and recent-context persistence |
+| `lib/core/block-policy.js`, `lib/clients/wa-actions.js`, `lib/store/operator-mode.js`, `lib/store/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
+| `lib/core/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
+| `lib/operator/commands.js`, `lib/store/bot-contact-names.js`, `lib/store/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
 | `tools/mini-whatsapp/` (index/bridge/ui/util + test), `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
 | `formal/lean/`, `.cursor/skills/verify-formal-invariants/SKILL.md` | Lean 4.16.0 machine-checked proofs for inbound policy, PII span merging, and UTF-16 conversion (`formal/lean/verify.sh`) |
@@ -32,7 +34,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 - **LLM review & cooldown:** `LLM_REVIEW_ENABLED` and `CONTEXT_LLM_ENABLED` default **on** (set `CONTEXT_LLM_ENABLED=0/false` for single-message `llm-review`; `LLM_REVIEW_ENABLED=false` disables both and fails closed). Archive requires `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`); errors, `unknown`, or low confidence fail closed. Per-chat cooldown (`LLM_REVIEW_COOLDOWN_MS`, default 10 min) skips ordinary messages after a deferred review recommendation or successful automatic archive; curated malicious-host hits bypass cooldown.
 - **First-message, pitch, & restored-chat guards:** On a first message from an unsaved sender with no prior turn, context-LLM archive requires `strong: true` or a current-message curated malicious-host match. Non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）` when the operator opts in with `PITCH_LABEL_ENABLED=true` (default `false`; tracked in the bot state database (`BOT_STATE_DB_PATH`) so bot-written labels do not count as saved contacts; removed via `DELETE /v1/contact/label` on confident `no_action` with `pitch: false`, never touching user-saved names or edited messages). User-restored chats (tracked in `BOT_STATE_DB_PATH`) defer ordinary verdicts to the review card; for unsaved senders, a current-message curated malicious-host match clears that deferral after AI confirmation (guided mode still asks). Full decision matrix: [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md#action-matrix-implemented).
 - **Offline-only & config discipline:** No runtime network lookup of phone numbers or URLs (`scripts/update-threat-feeds.js` is manual/cron-only). Change thresholds and toggles via environment variables, never by editing code constants.
-- **Enforcement:** Core invariants are locked in `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`, `scripts/ci-static-gates.js`, and `formal/lean/verify.sh`.
+- **Enforcement:** Core invariants are locked in `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`, `scripts/ci-static-gates.js`, `scripts/boundaries.js`, `lib/eslint-boundaries.test.js`, and `formal/lean/verify.sh`.
 
 ## Commands
 
