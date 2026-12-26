@@ -1634,6 +1634,9 @@ type extractedMessage struct {
 	isEdit         bool
 	editedTargetID string
 	isPollVote     bool
+	// previewText is the link-preview card shown with a text message. The sender's app
+	// supplies it, so it can name a different site than the text does.
+	previewText string
 	// content is the unwrapped message as received (for an edit, the edited
 	// content; view-once content stays wrapped), kept so the message can be forwarded.
 	content *waE2E.Message
@@ -1713,7 +1716,11 @@ func mediaContent(msg *waE2E.Message) (extractedMessage, bool) {
 		}
 		media := v.Message().Interface().(captionedMedia)
 		quotedID, isForwarded := extractContextMeta(media.GetContextInfo())
-		out = extractedMessage{msgType: msgType, body: media.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+		body := media.GetCaption()
+		if doc, isDocument := media.(*waE2E.DocumentMessage); isDocument {
+			body = appendReviewText(body, doc.GetTitle(), doc.GetFileName())
+		}
+		out = extractedMessage{msgType: msgType, body: body, quotedID: quotedID, isForwarded: isForwarded}
 		found = true
 		return false
 	})
@@ -1784,6 +1791,7 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 				body:           inner.body,
 				quotedID:       inner.quotedID,
 				isForwarded:    inner.isForwarded,
+				previewText:    inner.previewText,
 				isEdit:         true,
 				editedTargetID: pm.GetKey().GetID(),
 				content:        inner.content,
@@ -1801,6 +1809,7 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 			body:        ext.GetText(),
 			quotedID:    quotedID,
 			isForwarded: isForwarded,
+			previewText: linkPreviewText(ext),
 		}
 	}
 	if media, ok := mediaContent(msg); ok {
@@ -1839,6 +1848,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	// The owner's own text is matched as a command, so only received messages carry the card.
+	if !evt.Info.IsFromMe {
+		extracted.body = appendReviewText(extracted.body, extracted.previewText)
+	}
 	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
 		b.images.invalidate(string(evt.Info.ID))
 	}

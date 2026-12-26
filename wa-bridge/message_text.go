@@ -177,6 +177,26 @@ func joinReviewText(parts []string) string {
 	return strings.Join(lines, "\n")
 }
 
+// appendReviewText adds each part the body does not already show on its own line.
+// The body itself is kept exactly as sent.
+func appendReviewText(body string, parts ...string) string {
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" || strings.Contains(body, part) {
+			continue
+		}
+		if body != "" {
+			body += "\n"
+		}
+		body += part
+	}
+	return body
+}
+
+func linkPreviewText(ext *waE2E.ExtendedTextMessage) string {
+	return joinReviewText([]string{ext.GetTitle(), ext.GetDescription(), ext.GetMatchedText()})
+}
+
 func pollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {
 	for _, poll := range []*waE2E.PollCreationMessage{
 		msg.GetPollCreationMessage(),
@@ -219,7 +239,7 @@ func locationText(loc *waE2E.LocationMessage) []string {
 }
 
 func mediaHeaderText(img *waE2E.ImageMessage, vid *waE2E.VideoMessage, doc *waE2E.DocumentMessage, loc *waE2E.LocationMessage) []string {
-	return append([]string{img.GetCaption(), vid.GetCaption(), doc.GetCaption()}, locationText(loc)...)
+	return append([]string{img.GetCaption(), vid.GetCaption(), doc.GetCaption(), doc.GetTitle(), doc.GetFileName()}, locationText(loc)...)
 }
 
 func productText(p *waE2E.ProductMessage) []string {
