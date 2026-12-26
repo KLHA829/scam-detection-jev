@@ -214,14 +214,8 @@ function baseEnv({
     LLM_REVIEW_ENABLED: 'true',
     LLM_REVIEW_MIN_CONFIDENCE: '0.7',
     LLM_REVIEW_COOLDOWN_MS: String(cooldownMs),
-    LLM_REVIEW_COOLDOWN_PATH: path.join(
-      runtimeDir,
-      `${scenarioId}-cooldown.json`,
-    ),
+    BOT_STATE_DB_PATH: path.join(runtimeDir, `${scenarioId}-bot-state.db`),
     OPERATOR_MODE: 'auto',
-    OPERATOR_MODE_PATH: path.join(runtimeDir, `${scenarioId}-operator-mode.json`),
-    REVIEW_QUEUE_PATH: path.join(runtimeDir, `${scenarioId}-review-queue.json`),
-    BLOCK_LOG_PATH: path.join(runtimeDir, 'blocks.jsonl'),
     CONTEXT_LLM_ENABLED: contextOn ? '1' : '0',
     WA_ACTION_GAP_MS: '0',
   };
@@ -276,7 +270,7 @@ async function executeScenario({
   });
   const maskClient = new JevlikeClient({ env });
   const cooldownStore = createLlmReviewCooldownStore({
-    filePath: env.LLM_REVIEW_COOLDOWN_PATH,
+    filePath: env.BOT_STATE_DB_PATH,
     env,
   });
 

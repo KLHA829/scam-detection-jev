@@ -14,8 +14,8 @@
 # STATE:
 #   All mutable state lives under /var/lib/scam-detection-jev, outside the git
 #   checkout, so code upgrades never touch the WhatsApp session database.
-#   Keep wa-bridge.db, its -wal/-shm sidecars, wa-bridge-cursor.json, and
-#   wa-bridge-cursor.json.inbound.json together across restarts/backups.
+#   Keep wa-bridge.db and its -wal/-shm sidecars together with bot-state.db,
+#   its -wal/-shm sidecars, and any legacy JSON/JSONL backups across restarts.
 
 [Unit]
 Description=scam-detection-jev WhatsApp scam-filter bot (Node.js + wa-bridge)
@@ -42,14 +42,7 @@ Environment=JEVLIKE_BASE_URL=http://127.0.0.1:8765
 
 # Persistent state paths (override in bot.env only if you relocate state).
 Environment=WA_BRIDGE_DB_PATH=/var/lib/scam-detection-jev/wa-bridge.db
-Environment=WA_BRIDGE_CURSOR_PATH=/var/lib/scam-detection-jev/wa-bridge-cursor.json
-Environment=OPERATOR_MODE_PATH=/var/lib/scam-detection-jev/operator-mode.json
-Environment=REVIEW_QUEUE_PATH=/var/lib/scam-detection-jev/review-queue.json
-Environment=LLM_REVIEW_COOLDOWN_PATH=/var/lib/scam-detection-jev/llm-review-cooldown.json
-Environment=BOT_CONTACT_NAMES_PATH=/var/lib/scam-detection-jev/bot-contact-names.json
-Environment=USER_RESTORED_CHATS_PATH=/var/lib/scam-detection-jev/user-restored-chats.json
-Environment=RECENT_CONTEXT_PATH=/var/lib/scam-detection-jev/recent-context.json
-Environment=BLOCK_LOG_PATH=/var/lib/scam-detection-jev/blocks.jsonl
+Environment=BOT_STATE_DB_PATH=/var/lib/scam-detection-jev/bot-state.db
 Environment=WA_QR_OUT_PATH=/var/lib/scam-detection-jev/qr.html
 
 # Adjust if Node.js 22+ (>=22.13) is installed elsewhere (e.g. /usr/local/bin/node).

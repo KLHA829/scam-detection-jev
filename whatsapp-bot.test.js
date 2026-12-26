@@ -28,6 +28,7 @@ const { createRecentContext } = require('./lib/context-llm');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
 const { llmChatResponse } = require('./test/support/test-llm');
+const { withDb } = require('./lib/store/db');
 const { createStubJevlikeClient } = require('./stub-jevlike');
 
 describe('phone digits', () => {
@@ -797,23 +798,24 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     const { attachHandlers } = require('./whatsapp-bot');
     const filePath = path.join(dir, 'operator-mode.json');
     const owner = '85211111111@c.us';
-    fs.writeFileSync(filePath, JSON.stringify({
-      version: 2, byAccount: { [owner]: { mode: 'guided', setupPollId: 'saved-poll-1' } },
-    }));
+    withDb(filePath, (db) => {
+      db.prepare('INSERT INTO operator_mode (account_id, updated_at, data_json) VALUES (?, ?, ?)')
+        .run(owner, Date.now(), JSON.stringify({ mode: 'guided', setupPollId: 'saved-poll-1' }));
+    });
 
     let failCount = 1;
-    const origReadFileSync = fs.readFileSync;
+    const origOpenSync = fs.openSync;
     t.after(() => {
-      fs.readFileSync = origReadFileSync;
+      fs.openSync = origOpenSync;
     });
-    fs.readFileSync = function patchedRead(target, ...rest) {
-      if (failCount > 0 && target === filePath) {
+    fs.openSync = function patchedOpen(target, ...rest) {
+      if (failCount > 0 && typeof target === 'string' && path.resolve(target) === path.resolve(filePath)) {
         failCount -= 1;
-        const err = new Error('EBUSY: resource busy or locked');
+        const err = new Error('EBUSY: resource busy and locked');
         err.code = 'EBUSY';
         throw err;
       }
-      return origReadFileSync.call(this, target, ...rest);
+      return origOpenSync.call(this, target, ...rest);
     };
 
     const pollsSent = [];
@@ -832,7 +834,10 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     assert.equal(pollsSent.length, 0);
     assert.equal(operator.mode(), 'guided');
     assert.equal(operator.setupPollId(), 'saved-poll-1');
-    const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
+    const onDisk = withDb(filePath, (db) => {
+      const row = db.prepare('SELECT data_json FROM operator_mode WHERE account_id = ?').get(owner);
+      return JSON.parse(String(row.data_json));
+    });
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
   });
@@ -1547,12 +1552,7 @@ describe('graceful shutdown and QR cleanup', () => {
         env: {
           LLM_REVIEW_ENABLED: 'false',
           WA_QR_OUT_PATH: outPath,
-          RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
-          LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
-          BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
-          USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
-          OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
-          REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+          BOT_STATE_DB_PATH: path.join(dir, 'bot-state.db'),
         },
         maskClient: {
           baseURL: 'http://mask.test',
@@ -1597,12 +1597,7 @@ describe('graceful shutdown and QR cleanup', () => {
       env: {
         LLM_REVIEW_ENABLED: 'false',
         WA_QR_OUT_PATH: outPath,
-        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
-        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
-        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
-        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
-        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
-        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+        BOT_STATE_DB_PATH: path.join(dir, 'bot-state.db'),
       },
       maskClient: {
         baseURL: 'http://mask.test',
@@ -1667,12 +1662,7 @@ describe('graceful shutdown and QR cleanup', () => {
       env: {
         LLM_REVIEW_ENABLED: 'false',
         WA_QR_OUT_PATH: outPath,
-        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
-        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
-        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
-        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
-        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
-        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+        BOT_STATE_DB_PATH: path.join(dir, 'bot-state.db'),
       },
       maskClient: {
         baseURL: 'http://mask.test',

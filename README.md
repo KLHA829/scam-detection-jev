@@ -31,7 +31,7 @@ flowchart LR
 
 - **Filters & Structural Link Rules ([`lib/filters.js`](lib/filters.js), [`lib/link-rules.js`](lib/link-rules.js)):** Drops `fromMe`, groups, channels, and official WhatsApp chats. Checks current-message URLs/emails against [`data/malicious-hosts.json`](data/malicious-hosts.json) and brand lookalikes without natural-language intent regexes.
 - **Local PII Masking ([`jevlike_serve.py`](jevlike_serve.py), [`lib/jevlike-client.js`](lib/jevlike-client.js)):** Runs `hfl/chinese-roberta-wwm-ext` + `models/jevlike_hf_pii_mask.pt` (typed BIO or BioCRF head) locally; only allowlisted `officialHosts` remain readable in prompts.
-- **Context LLM & Decision Engine ([`lib/context-llm.js`](lib/context-llm.js), [`lib/block-policy.js`](lib/block-policy.js)):** Reviews masked recent 1:1 transcripts (`CONTEXT_LLM_ENABLED` defaults on). On user-restored chats (`USER_RESTORED_CHATS_PATH`), ordinary model verdicts defer to the review card, while for unsaved senders a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation (guided mode still asks first).
+- **Context LLM & Decision Engine ([`lib/context-llm.js`](lib/context-llm.js), [`lib/block-policy.js`](lib/block-policy.js)):** Reviews masked recent 1:1 transcripts (`CONTEXT_LLM_ENABLED` defaults on). On user-restored chats (tracked in `BOT_STATE_DB_PATH`), ordinary model verdicts defer to the review card, while for unsaved senders a current-message curated malicious-host match removes that restored-chat deferral after AI confirmation (guided mode still asks first).
 - **Owner warnings** start with local Cantonese advice to pause and check through a previously saved number. The original DM stays in its chat. The bot sends the review poll or automatic receipt and any unblock poll before requesting an optional explanation. The model sees a masked transcript and selects a reason from a fixed list. Only the corresponding locally written Cantonese sentence can appear in self-chat.
 
 <!-- TODO: Add redacted WhatsApp Review Card screenshot & live LLM latency -->
@@ -297,16 +297,14 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `HKMA_FRAUD_SCAMS_URL`, `HKMA_FRAUD_PAGE_SIZE`, `HKMA_FRAUD_MAX_PAGES` | HKMA API URL (`?lang=en`), `100`, `50` | HKMA Fraudulent Bank Scams API endpoint, per-request `limit` (clamped to the API maximum of `100`), and pagination safety cap for the manual/cron refresh script. |
 | `PHISHING_DATABASE_URL` | `https://phish.co.za/latest/phishing-domains-ACTIVE.txt` | Phishing.Database combined ACTIVE feed URL override for the manual/cron refresh script; when the filtered list exceeds the host cap, it is deterministically stride-sampled across the full A–Z list. |
 | `MALICIOUS_HOSTS_ALLOW_EMPTY` | Off | Set `1` or `true` to allow a reload with `hosts:[]` to clear the in-memory list. |
-| `BLOCK_LOG_PATH` | `./blocks.jsonl` | Local block history used by operator commands. |
-| `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune `blocks.jsonl` records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
-| `BOT_CONTACT_NAMES_PATH` | `./bot-contact-names.json` | Contacts whose name the bot wrote (block or `（可疑推銷）` label); only those names do not count as saved contacts. |
+| `BOT_STATE_DB_PATH` | `./bot-state.db` | Single SQLite database for all durable bot state (operator mode, review queue, cooldowns, bot labels, restored chats, recent context, block history, bridge cursor/checkpoints, inbound decisions, and legacy-corruption markers). On first start, legacy JSON/JSONL files in the same directory are imported once and left untouched as read-only backups. `0600`/`0700` permissions, WAL, `synchronous=FULL`. |
+| `BLOCK_LOG_PATH`, `BOT_CONTACT_NAMES_PATH`, `LLM_REVIEW_COOLDOWN_PATH`, `OPERATOR_MODE_PATH`, `RECENT_CONTEXT_PATH`, `REVIEW_QUEUE_PATH`, `USER_RESTORED_CHATS_PATH`, `WA_BRIDGE_CURSOR_PATH` | Legacy filenames next to `BOT_STATE_DB_PATH` | Optional legacy migration-only overrides; imported once on first start and left untouched as read-only backups. |
+| `BLOCK_LOG_RETENTION_DAYS` | `90` | Prune block-history records older than this many days when appending/pruning; `0` keeps all. Untimestamped legacy records are kept, and the latest active block per chat is kept even when older so it remains unblockable. |
 | `PITCH_LABEL_ENABLED` | `false` | Opt-in: set `true` to allow renaming an unsaved pitched sender to `（可疑推銷）` (and clearing that bot label later). Default `false` avoids contact-book mutations. |
-| `USER_RESTORED_CHATS_PATH` | `./user-restored-chats.json` | Chats the user moved out of the archive. |
 | `OPERATOR_MODE` | Unset | `auto` or `guided` pins mode; otherwise use saved choice, staying ask-first (warning-only) until setup is answered. |
 | `SETUP_REMINDER_MS`, `SETUP_REMINDER_MAX` | `86400000`, `3` | While the first-run poll is unanswered, remind in self-chat at this interval, at most this many times; `0` disables. |
 | `REVIEW_REMINDER_MS`, `REVIEW_REMINDER_MAX` | `86400000`, `3` | While a review card is unanswered, remind in self-chat and re-send its poll at this interval, at most this many times per card; `0` disables. |
 | `REVIEW_GUIDE_MAX_CHARS` | `80` | Maximum characters in the optional explanation sentence after a guided poll or automatic receipt. Longer sentences are omitted. The initial safety advice always appears in full. |
-| `OPERATOR_MODE_PATH`, `REVIEW_QUEUE_PATH` | `./operator-mode.json`, `./review-queue.json` | Saved operator mode and guided review queue. |
 | `REVIEW_QUEUE_MAX_OPEN` | `200` | Maximum unresolved open review cards (positive integer). When reached, new suspicious messages still get a clear safety warning in self-chat plus a tap-only `清走舊提示卡` recovery poll, no new review card is added, and existing unresolved cards are never evicted; confirming the poll clears only old review cards and never blocks, archives, or renames any chat. |
 | `CAREGIVER_ALERT_WEBHOOK_URL` | Unset | Optional HTTPS (or loopback HTTP for tests) webhook for PII-free critical operational alerts `{ event, timestamp, detail }` only: `wa_logged_out`, `wa_disconnected`, `bridge_auth_failure`, `mask_worker_down`, `llm_outage`, `state_corrupt`. Rate-limited per delivered event; failed deliveries do not consume the cooldown; never includes chat IDs, phone numbers, contact names, or message text. |
 | `HEARTBEAT_PING_URL`, `HEARTBEAT_INTERVAL_MS` | Unset, `300000` | Optional dead-man's-switch URL pinged only while WhatsApp is connected and screening is healthy; interval in ms (default 5 min). |
@@ -317,8 +315,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
-| `RECENT_CONTEXT_PATH` | `./recent-context.json` | Persist per-chat AI review context across restarts (cleared on logout or account switch). |
-| `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
+| `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns stored in `BOT_STATE_DB_PATH` older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
 | `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
 | `LLM_REVIEW_ENABLED` | `true` | Enable LLM judgment; disabling it fails closed with no archive or block. |
@@ -332,7 +329,6 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `LLM_REVIEW_MAX_TOKENS` | `400` | Maximum output tokens (`max_tokens`) sent per review request; positive integer or `0`/`off` to omit `max_tokens`; invalid values fail startup. |
 | `LLM_REVIEW_MIN_CONFIDENCE` | `0.7` | Minimum confidence for primary or context review to archive; must be within `[0, 1]` or startup fails. |
 | `LLM_REVIEW_COOLDOWN_MS` | `600000` | Per-chat cooldown in ms after successful automatic archive or guided archive recommendation; nonpositive disables it. |
-| `LLM_REVIEW_COOLDOWN_PATH` | `./llm-review-cooldown.json` | Persist cooldown across restarts. |
 | `WA_QR_OUT_PATH` | Unset | Optional path for a private (`0600`) self-contained HTML (or standalone SVG when the path ends in `.svg`) QR pairing page written on every `qr` event and deleted when `ready` fires; no external CDN links. |
 | `WA_TRANSPORT` | `whatsmeow` | Transport backend: `whatsmeow` (Chromium-free `wa-bridge` Go sidecar). |
 | `WA_BRIDGE_AUTO_START` | Auto (`On` if `WA_BRIDGE_URL`/`WA_BRIDGE_TOKEN` unset) | Spawn and supervise the local `wa-bridge` binary automatically. |
@@ -340,7 +336,6 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `WA_BRIDGE_URL` | `http://127.0.0.1:8767` | Loopback base URL (`127.0.0.1`, `localhost`, or `::1`) of an external `wa-bridge` process. |
 | `WA_BRIDGE_TOKEN` | Empty | Required bearer token when connecting to an external `wa-bridge`; auto-generated when `WA_BRIDGE_AUTO_START=1` leaves it unset. |
 | `WA_BRIDGE_DB_PATH` | `./wa-bridge.db` | SQLite database storing the `whatsmeow` session, poll options, and recent text message cache (`0600` on POSIX). |
-| `WA_BRIDGE_CURSOR_PATH` | `./wa-bridge-cursor.json` | SSE cursor, pending event IDs, owner fingerprint, latest recovery notice and handled self-message IDs. Keep the adjacent `.inbound.json` file across restarts and relinks. It holds the last 40,000 completed revision keys (including verified phone/LID aliases) and separate bounded records of pending actions and review offers. Pending actions include local contact details for recovery. |
 | `WA_BRIDGE_TIMEOUT_MS` | `15000` | HTTP/startup timeout in ms for `wa-bridge` calls. |
 | `WA_BRIDGE_CRASH_BACKOFF_MAX_MS` | `60000` | Maximum exponential backoff in ms for an auto-started `wa-bridge` that keeps exiting; resets only after 60s of healthy connected uptime. |
 | `WA_BRIDGE_SSE_IDLE_MS` | `60000` | Maximum time between bridge events or pings. Values outside 60000–2147483647 ms fall back to 60000. |
@@ -364,7 +359,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 
 ## Disclaimer
 
-Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review `blocks.jsonl` before trusting a block label as a final name. Local masking reduces risk but is not a zero-PII guarantee, and masked transcripts are sent to your configured LLM provider. Read [PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md) before deploying, and use `npm run wipe-data -- --confirm` to remove local runtime/PII files.
+Personal filter only. WhatsApp Web automation may violate WhatsApp terms and can log you out. Do not use it on accounts you do not own. Review block-history records before trusting a block label as a final name. Local masking reduces risk but is not a zero-PII guarantee, and masked transcripts are sent to your configured LLM provider. Read [PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md) before deploying, and use `npm run wipe-data -- --confirm` to remove local runtime/PII files.
 
 ### Known Limits & Unverified Areas
 

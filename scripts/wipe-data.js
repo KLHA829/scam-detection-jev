@@ -17,6 +17,7 @@ const path = require('path');
 
 const RUNTIME_PREFIXES = [
   'wa-bridge.db',
+  'bot-state.db',
   'wa-bridge-cursor.json',
   'blocks.jsonl',
   'recent-context.json',

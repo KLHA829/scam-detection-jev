@@ -72,7 +72,7 @@ const PRODUCTION_SYNTAX_RULES = [
 const PURE_BUILTIN_REQUIRE_SELECTOR =
   'CallExpression[callee.name="require"][arguments.0.value=/^(?:node:)?(?:fs|child_process|worker_threads|sqlite)$/]';
 const PURE_STATEFUL_REQUIRE_SELECTOR =
-  'CallExpression[callee.name="require"][arguments.0.value=/(?:^|\\/)(?:json-store|account-scope|review-queue|operator-mode|operator-handlers|wa-transport|jevlike-client|caregiver-alert|block-log|bot-contact-names|user-restored-chats|llm-review-cooldown)(?:\\.js)?(?:\\/|$)/]';
+  'CallExpression[callee.name="require"][arguments.0.value=/(?:^|\\/)(?:store|review-queue|operator-mode|operator-handlers|wa-transport|jevlike-client|caregiver-alert|block-log|bot-contact-names|user-restored-chats|llm-review-cooldown)(?:\\.js)?(?:\\/|$)/]';
 
 const PURE_SYNTAX_RULES = [
   {

@@ -1062,7 +1062,7 @@ func (s *BridgeStore) DeleteMeta(ctx context.Context, key string) error {
 	return nil
 }
 
-// ResetAccountState clears all account-scoped state (cached messages, polls,
+// ResetAccountState clears all per-account state (cached messages, polls,
 // archive state, bot contact labels, unreconciled markers, event journal, and
 // non-store_id metadata) and rotates store_id so SSE clients discard any
 // cursor from the logged-out account.

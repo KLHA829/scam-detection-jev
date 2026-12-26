@@ -3,6 +3,9 @@ node_modules/
 .wwebjs_cache/
 .env
 *.log
+bot-state.db
+bot-state.db-*
+bot-state.db.*
 blocks.jsonl
 operator-mode.json
 review-queue.json

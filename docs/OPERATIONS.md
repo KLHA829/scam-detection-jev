@@ -153,14 +153,7 @@ JEVLIKE_BASE_URL=http://127.0.0.1:8765
 
 # Unit already sets the state paths below; override only if relocating state:
 # WA_BRIDGE_DB_PATH=/var/lib/scam-detection-jev/wa-bridge.db
-# WA_BRIDGE_CURSOR_PATH=/var/lib/scam-detection-jev/wa-bridge-cursor.json
-# OPERATOR_MODE_PATH=/var/lib/scam-detection-jev/operator-mode.json
-# REVIEW_QUEUE_PATH=/var/lib/scam-detection-jev/review-queue.json
-# LLM_REVIEW_COOLDOWN_PATH=/var/lib/scam-detection-jev/llm-review-cooldown.json
-# BOT_CONTACT_NAMES_PATH=/var/lib/scam-detection-jev/bot-contact-names.json
-# USER_RESTORED_CHATS_PATH=/var/lib/scam-detection-jev/user-restored-chats.json
-# RECENT_CONTEXT_PATH=/var/lib/scam-detection-jev/recent-context.json
-# BLOCK_LOG_PATH=/var/lib/scam-detection-jev/blocks.jsonl
+# BOT_STATE_DB_PATH=/var/lib/scam-detection-jev/bot-state.db
 # WA_QR_OUT_PATH=/var/lib/scam-detection-jev/qr.html
 
 # Optional handling defaults:
@@ -337,15 +330,9 @@ them in an unencrypted archive with chat state).
 | `wa-bridge.db` | SQLite session/device keys, contact/message cache, bridge event journal. SQLite runs with WAL enabled and `synchronous=FULL`. |
 | `wa-bridge.db-wal` | SQLite write-ahead log; recent committed transactions may exist only here. Copy **with** `wa-bridge.db`; absent after a clean checkpoint/stop. |
 | `wa-bridge.db-shm` | SQLite shared-memory index for WAL. Do not mix a stale copy with another database snapshot. |
-| `wa-bridge-cursor.json` | SSE cursor per store/URL, pending checkpoints, recovered/handled self-message IDs, owner information. |
-| `wa-bridge-cursor.json.inbound.json` | Inbound decision file. The real path is `${WA_BRIDGE_CURSOR_PATH}.inbound.json`, so with the unit default it is `wa-bridge-cursor.json.inbound.json` (not `wa-bridge.db.inbound.json`). Holds the last 40,000 completed revision keys, bounded pending actions (including local contact details for recovery), and offered review records. `scripts/wipe-data.js` recognizes any `*.inbound.json`. |
-| `operator-mode.json` | Handling choice (`auto`/`guided`), `paused` flag, first-run/reconfigure poll IDs (account-scoped). |
-| `review-queue.json` | Open/resolved self-chat review cards, guided actions, pending poll IDs. |
-| `llm-review-cooldown.json` | Per-chat LLM cooldown timestamps. |
-| `bot-contact-names.json` | Names the bot itself wrote (blocks and `（可疑推銷）` labels), so bot labels are not treated as saved contacts. |
-| `user-restored-chats.json` | Chats the user moved out of the archive; ordinary verdicts defer to review cards there. |
-| `recent-context.json` | Recent raw inbound/own message turns used for masked context review and receipts (PII; default TTL 14 days). |
-| `blocks.jsonl` | Local block/unblock history with names, numbers, and reasons (default retention 90 days). |
+| `bot-state.db` | Single SQLite state database (WAL, `synchronous=FULL`, `0600` on POSIX): SSE cursor per store/URL, pending checkpoints, handled self-message IDs, inbound decisions (last 40,000 completed revision keys, bounded pending actions with local contact details, offered review records), operator mode, review queue, per-chat LLM cooldowns, bot-written contact labels, restored chats, recent raw context turns (PII; default TTL 14 days), and block/unblock history (default retention 90 days). |
+| `bot-state.db-wal` / `bot-state.db-shm` | SQLite WAL sidecars for `bot-state.db`; copy **with** the database. |
+| Legacy `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`, `bot-contact-names.json`, `user-restored-chats.json`, `recent-context.json`, `wa-bridge-cursor.json`, `wa-bridge-cursor.json.inbound.json`, `blocks.jsonl` | Imported once at startup into `bot-state.db` and left untouched as read-only backup files. `scripts/wipe-data.js` still recognizes and removes them. |
 
 Also consider backing up any `*.corrupt.*` files if you are investigating one,
 and the transient `qr.html` only if actively pairing (then delete it).
@@ -357,12 +344,12 @@ and the transient `qr.html` only if actively pairing (then delete it).
   `.db` and `-wal` at different moments) can lose session/journal records or
   produce a database/WAL mismatch. The `-shm` file is shared-memory state and
   must not be restored from an unrelated snapshot.
-- A plain `cp` of a live database can race page writes/locks. The bridge also
-  writes JSON state atomically; cursor, inbound decisions, review queue, and
-  DB can otherwise come from different moments, causing replay gaps or
+- A plain `cp` of a live database can race page writes/locks. Copy
+  `bot-state.db` together with its `-wal`/`-shm` sidecars at the same stopped
+  point as `wa-bridge.db`; mixing snapshots can cause replay gaps or
   duplicate/missing safety decisions.
 - **Use stop-backup-start for a consistent full backup.** For the database
-  alone while the bot must stay up, `sqlite3 /var/lib/scam-detection-jev/wa-bridge.db ".backup '/path/wa-bridge.db'"` uses SQLite's backup API and is WAL-safe, but the JSON stores still need a coherent snapshot, so it is not a full substitute.
+  alone while the bot must stay up, `sqlite3 /var/lib/scam-detection-jev/wa-bridge.db ".backup '/path/wa-bridge.db'"` uses SQLite's backup API and is WAL-safe, but `bot-state.db` still needs a coherent snapshot, so it is not a full substitute.
 
 ### Backup (stop → tar → start)
 
@@ -378,6 +365,7 @@ sudo install -d -m 700 -o root -g root /var/backups/scam-detection-jev
 sudo tar -C /var/lib/scam-detection-jev --ignore-failed-read -czf \
   "/var/backups/scam-detection-jev/state-${TS}.tar.gz" \
   wa-bridge.db wa-bridge.db-wal wa-bridge.db-shm \
+  bot-state.db bot-state.db-wal bot-state.db-shm \
   wa-bridge-cursor.json wa-bridge-cursor.json.inbound.json \
   operator-mode.json review-queue.json llm-review-cooldown.json \
   bot-contact-names.json user-restored-chats.json recent-context.json blocks.jsonl
@@ -438,7 +426,7 @@ starting the mask worker. Verify:
 
 ```bash
 sudo ls -l /var/lib/scam-detection-jev/wa-bridge.db \
-  /var/lib/scam-detection-jev/wa-bridge-cursor.json*
+  /var/lib/scam-detection-jev/bot-state.db*
 systemctl status scam-detection-jev.service --no-pager
 sudo journalctl -u scam-detection-jev.service -n 100 --no-pager
 ```
@@ -473,8 +461,8 @@ sudo -u scambot node /opt/scam-detection-jev/scripts/wipe-data.js --dir /var/lib
 The WhatsApp session lives in `/var/lib/scam-detection-jev/wa-bridge.db` and its
 sidecars/cursor files, outside the git checkout. `git pull`, `npm ci`, and
 `npm run wa-bridge:build` must not move or delete that directory. Keep
-`WA_BRIDGE_DB_PATH`, `WA_BRIDGE_CURSOR_PATH`, and the cursor-adjacent
-`.inbound.json` together across upgrades.
+`WA_BRIDGE_DB_PATH` and `BOT_STATE_DB_PATH` together across upgrades (legacy
+JSON/JSONL backup files are imported once on the first start, then kept read-only).
 
 ```bash
 # 1. Take a consistent backup first (Section 2), then stop the bot. The mask
@@ -503,7 +491,7 @@ curl -fsS http://127.0.0.1:8765/health
 # 5. Verify the session DB is still present and start the bot.
 sudo test -s /var/lib/scam-detection-jev/wa-bridge.db && echo "wa-bridge.db preserved"
 sudo ls -l /var/lib/scam-detection-jev/wa-bridge.db \
-  /var/lib/scam-detection-jev/wa-bridge-cursor.json*
+  /var/lib/scam-detection-jev/bot-state.db*
 sudo systemctl start scam-detection-jev.service
 ```
 
@@ -518,7 +506,7 @@ sudo journalctl -u scam-detection-jev.service -n 150 --no-pager
   login. In existing self-chat, send `狀態` / `status` and verify a recent
   successful check after a normal inbound message.
 - If a QR appears, stop: the session DB may have been moved, deleted, or the
-  `WA_BRIDGE_DB_PATH`/`WA_BRIDGE_CURSOR_PATH` paths changed. Restore the backup
+  `WA_BRIDGE_DB_PATH`/`BOT_STATE_DB_PATH` paths changed. Restore the backup
   from Section 2 rather than scanning immediately.
 - If a release notes a new PII mask checkpoint, update it deliberately with
   `sudo scripts/download_pii_mask_ckpt.sh` and re-export/copy the matching ONNX
@@ -553,7 +541,7 @@ warning. `lib/caregiver-alert.js` currently defines six events:
 | `bridge_auth_failure` | `bridge_token_rejected` | `wa-bridge` rejected the bot's bearer token (HTTP 401/403). With auto-start, the bot normally generates the token; check `bot.env` for a stale `WA_BRIDGE_TOKEN`/`WA_BRIDGE_URL`, or match tokens if using an external bridge, then restart `scam-detection-jev.service`. Never put `WA_BRIDGE_TOKEN` in `mask.env`. |
 | `mask_worker_down` | `mask_failed`, `mask_unavailable` | Local PII masking failed or the worker is unreachable. The bot fails closed: no LLM call, no archive/block. Check `systemctl status jevlike-mask`, `journalctl -u jevlike-mask`, `curl http://127.0.0.1:8765/health` (require `ok:true` **and** `pii_mask:true`), checkpoint/cache permissions, RAM/disk. Restart the mask worker; verify a follow-up message succeeds and check the self-chat gap notice. |
 | `llm_outage` | `llm_http_error`, `llm_timeout`, `llm_error`, `invalid_llm_json`, `invalid_llm_action` | Masked LLM review failed. The bot fails closed (no archive/block). Check provider status, `LLM_REVIEW_API_URL`, model name, API key/quota, DNS/network. A configured `LLM_REVIEW_DAILY_MAX_CALLS` cap (`daily_budget_exceeded`) fails closed without sending this alert. Confirm recovery with a normal message and check the gap notice. |
-| `state_corrupt` | `json_corrupt` | A JSON state store had malformed/truncated JSON; the store is backed up as `<file>.corrupt.<timestamp>` and the bot fails closed. See **4.3 Corrupt JSON fail-safe pause**. |
+| `state_corrupt` | `sqlite_corrupt` / `json_corrupt` / schema reason | `bot-state.db` or an imported legacy state file was malformed/corrupt; it is copied aside as `<file>.corrupt.<timestamp>` and the bot fails closed. See **4.3 Corrupt state fail-safe pause**. |
 
 Alerts are rate-limited per event (default 5-minute cooldown); failed deliveries
 do not consume the cooldown. `wa_logged_out`/`wa_disconnected`/`mask_worker_down`/
@@ -587,24 +575,27 @@ replay gap is unresolved.
   safe.** Tell the owner to use `狀態` / `status` and verify money requests by
   phone.
 
-### 4.3 Corrupt JSON fail-safe pause
+### 4.3 Corrupt state fail-safe pause
 
-`lib/json-store.js` atomically writes JSON; if a JSON file is malformed or
-unreadable it backs it up to `<name>.corrupt.<epoch-ms>`, emits `state_corrupt`
-(`json_corrupt`) on malformed JSON, and fails closed. In particular:
+`lib/store/db.js` owns the single SQLite database (`BOT_STATE_DB_PATH`). If the
+database is corrupt it copies the database (and any `-wal`/`-shm`) to
+`bot-state.db.corrupt.<epoch-ms>`, emits `state_corrupt` (`sqlite_corrupt`), and
+returns a fail-closed degraded handle: reads fail closed and writes throw. On
+first start `lib/store/migrate-legacy.js` imports legacy JSON/JSONL files once,
+leaves them untouched as backups, and backs up any corrupt legacy file to
+`<name>.corrupt.<epoch-ms>` while recording a fail-closed marker. In particular:
 
-- `operator-mode.json` unreadable, corrupt, or hitting a transient read error
-  forces `paused: true` (even if `OPERATOR_MODE` is pinned). All automatic
-  archives, blocks, labels, and label clears pause. In self-chat, `狀態` /
-  `status` shows `已暫停自動處理：唔會封鎖、收埋對話或者改聯絡人名。打「恢復」
+- Corrupt or unreadable operator state forces `paused: true` (even if
+  `OPERATOR_MODE` is pinned). All automatic archives, blocks, labels, and label
+  clears pause. In self-chat, `狀態` / `status` shows
+  `已暫停自動處理：唔會封鎖、收埋對話或者改聯絡人名。打「恢復」
   或者喺選單揀「恢復自動處理」就會開返。`
-- A corrupt `user-restored-chats.json` treats **every** chat as protected
+- A corrupt user-restored-chats state treats **every** chat as protected
   (unknown state, fail safe), so ordinary verdicts only alert the operator.
-- Invalid `wa-bridge-cursor.json.inbound.json` history logs
-  `invalid inbound decision history; automatic writes paused` (and malformed
-  JSON also produces `state_corrupt`) and refuses automatic writes. The file
-  contains completed revision keys and pending-recovery records; do not delete
-  it casually while actions may be in flight.
+- Invalid inbound decision history logs
+  `invalid inbound decision history; automatic writes paused` and refuses
+  automatic writes. It contains completed revision keys and pending-recovery
+  records; do not delete it casually while actions may be in flight.
 
 Diagnose and repair while stopped:
 
@@ -612,15 +603,19 @@ Diagnose and repair while stopped:
 sudo systemctl stop scam-detection-jev.service
 sudo journalctl -u scam-detection-jev.service -n 250 --no-pager
 sudo ls -l /var/lib/scam-detection-jev/*.corrupt.*
-# Validate a JSON file without printing its contents to a ticket:
-sudo python3 -m json.tool /var/lib/scam-detection-jev/operator-mode.json >/dev/null
+# Validate the state database without printing its contents to a ticket:
+sudo sqlite3 /var/lib/scam-detection-jev/bot-state.db "PRAGMA quick_check;"
 ```
 
 1. Prefer restoring the last good backup from Section 2 (restores the whole
    state set consistently). Keep the current `.corrupt.*` copy for diagnosis.
 2. If no backup exists, move the corrupt file aside (do not destroy it), for
-   example `sudo mv operator-mode.json operator-mode.json.bad-$(date +%s)`, and
-   restart. The bot creates fresh state; for `operator-mode.json` it returns to
+   example move `bot-state.db*` aside with `sudo mv bot-state.db bot-state.db.bad-$(date +%s)`.
+   Also move aside any offending corrupt legacy `.json`/`.jsonl` file where a
+   `.corrupt.*` backup exists (for example `operator-mode.json`,
+   `user-restored-chats.json`, `wa-bridge-cursor.json.inbound.json`), so the
+   startup one-shot migration does not re-import that corrupt legacy file.
+   Then restart. The bot creates fresh state; for operator mode it returns to
    ask-first setup (choose `每次問我先`/`幫我自動處理` in self-chat), and for
    pending queues/cards the previous pending items may be lost — tell the owner
    to reread recent suspicious messages.
@@ -631,8 +626,8 @@ sudo python3 -m json.tool /var/lib/scam-detection-jev/operator-mode.json >/dev/n
 
 ### 4.4 Disk-full handling
 
-Symptoms include `ENOSPC`/`no space left on device` in logs, failed atomic JSON
-writes, SQLite errors, failed mask-cache exports, crash/restart loops, or the
+Symptoms include `ENOSPC`/`no space left on device` in logs, failed SQLite
+writes, crash/restart loops, failed mask-cache exports, or the
 heartbeat stopping. The bot fails closed when it cannot persist state.
 
 ```bash
@@ -686,7 +681,7 @@ deletes the stale device, and automatically restarts pairing; the bot receives
    take a backup of the current state, and check the journal. As a **last
    resort**, move the session database aside together with its sidecars
    (`wa-bridge.db*`) so the bridge starts a clean pairing attempt; keep
-   `wa-bridge-cursor.json` and `wa-bridge-cursor.json.inbound.json` alongside
+   `bot-state.db` (with its `-wal`/`-shm`) alongside
    for replay/duplicate protection and gap reporting. Do not delete
    `mask-cache`, `models/`, or the env files. If switching to a different
    WhatsApp number, instead retire/wipe the old account's state (Section 2) and

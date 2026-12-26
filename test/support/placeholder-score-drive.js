@@ -13,7 +13,7 @@ async function drive(repo = path.resolve(__dirname, '../..'), options = {}) {
   const { createStubJevlikeClient } = require(path.join(repo, 'stub-jevlike'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'placeholder-score-'));
   const env = {
-    BLOCK_LOG_PATH: path.join(dir, 'blocks.jsonl'),
+    BOT_STATE_DB_PATH: path.join(dir, 'blocks.jsonl'),
     REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
     LLM_REVIEW_ENABLED: 'true',
     LLM_REVIEW_COOLDOWN_MS: '0',
@@ -56,8 +56,8 @@ async function drive(repo = path.resolve(__dirname, '../..'), options = {}) {
       }));
       queue.settle(pollId);
     }
-    const blockLines = fs.readFileSync(env.BLOCK_LOG_PATH, 'utf8').trim().split('\n');
-    const records = readRecentBlockRecords(20, env.BLOCK_LOG_PATH);
+    const blockLines = fs.readFileSync(env.BOT_STATE_DB_PATH, 'utf8').trim().split('\n');
+    const records = readRecentBlockRecords(20, env.BOT_STATE_DB_PATH);
     return { blockLines, records, entry, choices, legacy: createReviewQueue({ filePath: env.REVIEW_QUEUE_PATH }).get('legacy') };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
