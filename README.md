@@ -6,7 +6,7 @@ Protects WhatsApp users—especially elderly users for whom false blocks carry e
 
 ### Key Highlights
 
-- **Multi-Service Local Architecture:** Chromium-free pure-Go `whatsmeow` + SQLite sidecar (`wa-bridge/`), Node.js 20+ policy/orchestration engine (`whatsapp-bot.js`), and Python 3.11+ local PII mask worker (`jevlike_serve.py`).
+- **Multi-Service Local Architecture:** Chromium-free pure-Go `whatsmeow` + SQLite sidecar (`wa-bridge/`), Node.js 22+ policy/orchestration engine (`whatsapp-bot.js`), and Python 3.11+ local PII mask worker (`jevlike_serve.py`).
 - **Fail-Closed Local Masking (Not Zero-PII):** Replaces detected names, phone numbers, and IDs with typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>`) locally before outbound LLM calls; mask failure, missing PII head, or missing LLM config halts the pipeline with zero automated action. Because neural masking can miss unlabelled details or over-mask ambiguous names/brands (e.g. `我係周大福`), treat masking as risk reduction rather than a zero-PII guarantee.
 - **Ask-First Safe Default & Status Screen:** Before the owner answers setup, the bot stays ask-first (warning-only, no auto-archive or auto-block). Owners can tap **睇檢查狀態** (or send `狀態` / `status`) to see whether WhatsApp is connected, when a real message was last checked successfully, and whether messages may have been missed — no alert does not mean safe.
 - **Graded Enforcement & Safety Guards:** Unsaved contacts auto-block **only** on a current-message `data/malicious-hosts.json` URL match after AI confirms scam. Saved contacts, unresolved `@lid` / unknown saved status, and guided-mode chats always defer to an interactive self-chat review card.
@@ -113,7 +113,7 @@ npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
 
 ## Quick Start & Deployment
 
-**Prerequisites:** **Node.js 20+**, **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
+**Prerequisites:** **Node.js 22+** (>=22.13), **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
 
 ## Run the worker and the bot
 
@@ -222,7 +222,7 @@ The worker accepts `Host: host.docker.internal` (with optional port) in addition
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 20+**、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
+需要 **Node.js 22+** (>=22.13)、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev

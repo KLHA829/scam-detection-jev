@@ -241,7 +241,7 @@ async function recordOwnMessage(msg, { transport, recentContext, editedFrom = nu
   if (/@lid$/i.test(chatId)) {
     try {
       if (await isSelfChatId(transport, chatId)) return;
-    } catch {}
+    } catch { /* self-chat check is best-effort */ }
   }
   if (isCurrent && !isCurrent()) return;
   recordOutgoingMessage(
@@ -285,7 +285,7 @@ function notifyOperationalResult(caregiverAlert, result) {
   if (skipped === 'mask_failed' || skipped === 'mask_unavailable') {
     try {
       void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', skipped)).catch(() => {});
-    } catch {}
+    } catch { /* alert delivery failures must not block masking */ }
     return;
   }
   if (result.llmTrigger?.trigger && result.llmReview && result.llmReview.ok === false) {
@@ -293,11 +293,11 @@ function notifyOperationalResult(caregiverAlert, result) {
     if (reason === 'mask_failed' || reason === 'mask_unavailable') {
       try {
         void Promise.resolve(caregiverAlert.notify?.('mask_worker_down', reason)).catch(() => {});
-      } catch {}
+      } catch { /* alert delivery failures must not block masking */ }
     } else if (reason !== 'daily_budget_exceeded') {
       try {
         void Promise.resolve(caregiverAlert.notify?.('llm_outage', reason)).catch(() => {});
-      } catch {}
+      } catch { /* alert delivery failures must not interrupt handling */ }
     }
   }
 }
@@ -598,7 +598,7 @@ function attachHandlers(transport, deps) {
   const sendAlert = (event, detail) => {
     try {
       void Promise.resolve(caregiverAlert.notify?.(event, detail)).catch(() => {});
-    } catch {}
+    } catch { /* alert delivery failures must not break handling */ }
   };
   const qrOutPath = String((deps.env || process.env).WA_QR_OUT_PATH || '').trim();
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
@@ -1123,7 +1123,7 @@ function attachHandlers(transport, deps) {
       try {
         const chat = await msg.getChat();
         addChat(chat && chat.id);
-      } catch {}
+      } catch { /* chat lookup for revoke tracking is best-effort */ }
     }
     for (const revision of inFlight.values()) {
       if (revision.messageId !== id) continue;

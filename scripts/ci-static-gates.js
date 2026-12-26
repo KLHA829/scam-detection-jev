@@ -184,13 +184,13 @@ function gateNoCircularRequires() {
   const visiting = new Set();
   const visited = new Set();
   const stack = [];
-  /** @type {string[] | null} */
-  let cycle = null;
+  /** @type {{ cycle: string[] | null }} */
+  const state = { cycle: null };
 
   function dfs(file) {
-    if (cycle || visited.has(file)) return;
+    if (state.cycle || visited.has(file)) return;
     if (visiting.has(file)) {
-      cycle = stack.slice(stack.indexOf(file)).concat(file);
+      state.cycle = stack.slice(stack.indexOf(file)).concat(file);
       return;
     }
     visiting.add(file);
@@ -203,8 +203,8 @@ function gateNoCircularRequires() {
 
   for (const file of files) dfs(file);
 
-  if (cycle) {
-    fail(`circular require() dependency: ${cycle.map((file) => path.relative(ROOT, file)).join(' -> ')}`);
+  if (state.cycle) {
+    fail(`circular require() dependency: ${state.cycle.map((file) => path.relative(ROOT, file)).join(' -> ')}`);
   } else {
     pass('no circular require() dependencies in production JS');
   }

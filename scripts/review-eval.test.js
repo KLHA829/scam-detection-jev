@@ -76,7 +76,7 @@ async function withMockLlm(handler, fn) {
       let body = null;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch {}
+      } catch { /* ignore non-JSON test body */ }
       requests.push(body);
       const user = body && Array.isArray(body.messages)
         ? (body.messages.find((message) => message.role === 'user') || {}).content || ''
@@ -109,7 +109,7 @@ async function withMockMask(fn) {
       let body = null;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch {}
+      } catch { /* ignore non-JSON test body */ }
       requests.push({ method: req.method, url: req.url, body });
       const messages = body && Array.isArray(body.messages) ? body.messages : [];
       res.writeHead(200, { 'content-type': 'application/json' });

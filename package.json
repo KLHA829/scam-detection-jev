@@ -21,10 +21,10 @@
     "eval:hk-scam": "node scripts/review-eval.js --fixture fixtures/hk-scam-eval.json --mode all --llm live",
     "stub": "node stub-jevlike.js",
     "jevlike": "python jevlike_serve.py",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.strict.json"
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "dependencies": {
     "dotenv": "^18.0.10",

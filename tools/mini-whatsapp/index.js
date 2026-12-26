@@ -133,7 +133,7 @@ function createMiniWhatsApp(options = {}) {
     for (const fn of uiSubscribers) {
       try {
         fn();
-      } catch {}
+      } catch { /* UI subscriber errors must not break other updates */ }
     }
   }
 
@@ -712,7 +712,7 @@ function createMiniWhatsApp(options = {}) {
         if (client.timer) clearInterval(client.timer);
         try {
           client.res.end();
-        } catch {}
+        } catch { /* best-effort response close */ }
       }
       sseClients.clear();
       if (bridgeServer) {

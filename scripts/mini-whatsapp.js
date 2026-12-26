@@ -205,7 +205,7 @@ async function stopChildProcess(proc) {
   }));
   try {
     proc.kill();
-  } catch {}
+  } catch { /* best-effort stop */ }
   const done = await Promise.race([
     exited.then(() => true),
     new Promise((resolve) => setTimeout(() => resolve(false), 2500)),
@@ -213,7 +213,7 @@ async function stopChildProcess(proc) {
   if (!done && proc.exitCode == null) {
     try {
       proc.kill('SIGKILL');
-    } catch {}
+    } catch { /* best-effort forced stop */ }
     await Promise.race([
       exited,
       new Promise((resolve) => setTimeout(resolve, 1000)),
@@ -413,7 +413,7 @@ async function runCli(argv = process.argv.slice(2)) {
     unsubscribe();
     await stopChildProcess(botProc);
     if (uiServer) {
-      for (const r of [...uiSseClients]) { try { r.end(); } catch {} }
+      for (const r of [...uiSseClients]) { try { r.end(); } catch { /* best-effort SSE close */ } }
       if (typeof uiServer.closeAllConnections === 'function') uiServer.closeAllConnections();
       await /** @type {Promise<void>} */ (new Promise((resolve) => uiServer.close(() => resolve())));
     }
@@ -429,7 +429,7 @@ async function runCli(argv = process.argv.slice(2)) {
     if (tempStateDir) {
       try {
         fs.rmSync(tempStateDir, { recursive: true, force: true });
-      } catch {}
+      } catch { /* best-effort temp state cleanup */ }
     }
   };
 
