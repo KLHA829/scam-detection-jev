@@ -91,7 +91,7 @@ def validate_checkpoint(checkpoint: Path):
 
 
 def encoder_dir(cache_dir: Path, encoder_id: str) -> Path:
-    from pii_mask_head import encoder_cache_key
+    from onnx_cache import encoder_cache_key
 
     return cache_dir / "encoders" / encoder_cache_key(encoder_id)
 
@@ -108,7 +108,7 @@ def encoder_cache_valid(
     feature_layers: int = 0,
     source_encoder_id: str | None = None,
 ) -> bool:
-    from pii_mask_head import onnx_encoder_cache_valid
+    from onnx_cache import onnx_encoder_cache_valid
 
     return onnx_encoder_cache_valid(
         directory,
@@ -540,7 +540,7 @@ def export_encoder(
                 location="encoder.onnx.data",
             )
         tokenizer.backend_tokenizer.save(str(stage / "tokenizer.json"))
-        from pii_mask_head import encoder_source_identity
+        from onnx_cache import encoder_source_identity
 
         encoder_fingerprint, encoder_is_local = encoder_source_identity(load_encoder_id)
         meta = {

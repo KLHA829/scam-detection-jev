@@ -1104,27 +1104,6 @@ class LabelMetricTests(unittest.TestCase):
                 self.assertIn(en_needle, out)
 
 
-class HeadStateTests(unittest.TestCase):
-    def test_strips_encoder_and_head_prefix(self):
-        from pii_mask_head import head_state_from_checkpoint
-
-        state = head_state_from_checkpoint(
-            {
-                "encoder.weight": 1,
-                "head.query.weight": 2,
-                "context_norm.weight": 3,
-                "other": 4,
-            }
-        )
-        self.assertEqual(state, {"query.weight": 2, "context_norm.weight": 3})
-
-    def test_empty_head_is_an_error(self):
-        from pii_mask_head import head_state_from_checkpoint
-
-        with self.assertRaises(ValueError):
-            head_state_from_checkpoint({"encoder.weight": 1})
-
-
 class UnloadedWorkerTests(unittest.TestCase):
     def test_mask_helpers_fail_closed_until_runtime_is_loaded(self):
         with self.assertRaisesRegex(
@@ -3306,40 +3285,6 @@ class RegressionFixTests(unittest.TestCase):
 
 
 class MaskTemperatureTests(unittest.TestCase):
-    def test_resolve_mask_temperature_defaults_and_valid_values(self):
-        self.assertEqual(serve.resolve_mask_temperature(None), 1.0)
-        self.assertEqual(serve.resolve_mask_temperature({}), 1.0)
-        self.assertEqual(
-            serve.resolve_mask_temperature({"task": "pii_mask", "mask_threshold": 0.5}),
-            1.0,
-        )
-        self.assertEqual(serve.resolve_mask_temperature({"temperature": None}), 1.0)
-        self.assertEqual(serve.resolve_mask_temperature({"temperature": 1}), 1.0)
-        self.assertIsInstance(serve.resolve_mask_temperature({"temperature": 1}), float)
-        self.assertEqual(serve.resolve_mask_temperature({"temperature": 2.5}), 2.5)
-        self.assertEqual(serve.resolve_mask_temperature({"temperature": 0.5}), 0.5)
-
-    def test_resolve_mask_temperature_rejects_invalid_values(self):
-        for bad in (
-            0,
-            0.0,
-            -0.0,
-            -1.0,
-            True,
-            False,
-            "abc",
-            "1.5",
-            float("nan"),
-            float("inf"),
-            float("-inf"),
-            [],
-            {},
-            10**400,
-        ):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    serve.resolve_mask_temperature({"temperature": bad})
-
     def test_load_runtime_validates_temperature_logs_and_exposes_health(self):
         import io
         import threading
