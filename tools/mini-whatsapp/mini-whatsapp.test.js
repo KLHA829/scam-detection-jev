@@ -7,28 +7,28 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
-const { createMiniWhatsApp, canonicalizeJid } = require('./mini-whatsapp');
-const { renderMiniWhatsAppHtml } = require('./mini-whatsapp-ui');
+const { createMiniWhatsApp, canonicalizeJid } = require('./index');
+const { renderMiniWhatsAppHtml } = require('./ui');
 const {
   parseArgs,
   startMockLlmServer,
   buildBotEnv,
   isAllowedLoopbackHost,
   isAllowedUiOrigin,
-} = require('../scripts/mini-whatsapp');
-const { GUIDE_SYSTEM_PROMPT, parseGuide, SETUP_POLL_NAME } = require('./review-prompt');
-const { createWhatsmeowTransport } = require('./wa-transport/whatsmeow');
-const { attachHandlers } = require('../whatsapp-bot');
-const { createMaskClient } = require('./jevlike-client');
-const { createLlmReviewConfig } = require('./llm-review');
-const { createActionPacer } = require('./action-pacer');
-const { createRecentContext } = require('./context-llm');
-const { createOperatorState } = require('./operator-mode');
-const { createReviewQueue } = require('./review-queue');
-const { createLlmReviewCooldownStore } = require('./llm-review-cooldown');
-const { createBotContactNames } = require('./bot-contact-names');
-const { createUserRestoredChats } = require('./user-restored-chats');
-const { loadMaliciousHosts } = require('./malicious-hosts');
+} = require('../../scripts/mini-whatsapp');
+const { GUIDE_SYSTEM_PROMPT, parseGuide, SETUP_POLL_NAME } = require('../../lib/review-prompt');
+const { createWhatsmeowTransport } = require('../../lib/wa-transport/whatsmeow');
+const { attachHandlers } = require('../../whatsapp-bot');
+const { createMaskClient } = require('../../lib/jevlike-client');
+const { createLlmReviewConfig } = require('../../lib/llm-review');
+const { createActionPacer } = require('../../lib/action-pacer');
+const { createRecentContext } = require('../../lib/context-llm');
+const { createOperatorState } = require('../../lib/operator-mode');
+const { createReviewQueue } = require('../../lib/review-queue');
+const { createLlmReviewCooldownStore } = require('../../lib/llm-review-cooldown');
+const { createBotContactNames } = require('../../lib/bot-contact-names');
+const { createUserRestoredChats } = require('../../lib/user-restored-chats');
+const { loadMaliciousHosts } = require('../../lib/malicious-hosts');
 
 async function waitFor(fn, { timeoutMs = 6000, intervalMs = 25, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -728,7 +728,7 @@ test('mini-whatsapp CLI arg parser, stub guide JSON, isolated botEnv, and Web UI
   assert.equal(botEnv.LLM_REVIEW_MIN_CONFIDENCE, '0.7');
   assert.equal(botEnv.PITCH_LABEL_ENABLED, 'true');
   assert.equal(botEnv.JEVLIKE_API_KEY, '');
-  assert.equal(botEnv.MALICIOUS_HOSTS_PATH, path.join(__dirname, '..', 'data', 'malicious-hosts.json'));
+  assert.equal(botEnv.MALICIOUS_HOSTS_PATH, path.join(__dirname, '..', '..', 'data', 'malicious-hosts.json'));
 
   const isolatedRealMaskEnv = buildBotEnv({
     baseEnv: { JEVLIKE_API_KEY: 'real-worker-secret' },

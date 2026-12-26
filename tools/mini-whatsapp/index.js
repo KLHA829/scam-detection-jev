@@ -4,8 +4,8 @@
 const crypto = require('node:crypto');
 const http = require('node:http');
 
-const { SETUP_POLL_NAME, parseSetupChoice } = require('./review-prompt');
-const { createBridgeRequestHandler } = require('./mini-whatsapp-bridge');
+const { SETUP_POLL_NAME, parseSetupChoice } = require('../../lib/review-prompt');
+const { createBridgeRequestHandler } = require('./bridge');
 const {
   MAX_REPLAY_EVENTS,
   MAX_ACTIONS,
@@ -16,7 +16,7 @@ const {
   isChannelJid,
   isLidJid,
   writeJson,
-} = require('./mini-whatsapp-util');
+} = require('./util');
 
 const SANDBOX_PRESETS = [
   {

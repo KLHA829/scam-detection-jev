@@ -27,7 +27,7 @@ const { createActionPacer } = require('./lib/action-pacer');
 const { createRecentContext } = require('./lib/context-llm');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createReviewQueue } = require('./lib/review-queue');
-const { llmChatResponse } = require('./lib/test-llm');
+const { llmChatResponse } = require('./test/support/test-llm');
 const { createStubJevlikeClient } = require('./stub-jevlike');
 
 describe('phone digits', () => {
@@ -282,7 +282,7 @@ describe('processIncomingMessage', () => {
   });
 
   it('archives via callback when LLM says scam', async () => {
-    const { primaryPathDeps, scamLlmFetch } = require('./lib/test-llm');
+    const { primaryPathDeps, scamLlmFetch } = require('./test/support/test-llm');
     const reasons = [];
     const out = await processIncomingMessage(
       {
@@ -337,7 +337,7 @@ describe('processIncomingMessage', () => {
   });
 
   it('does not archive an unsaved non-local number when LLM says not_scam', async () => {
-    const { primaryPathDeps, notScamLlmFetch } = require('./lib/test-llm');
+    const { primaryPathDeps, notScamLlmFetch } = require('./test/support/test-llm');
     const reasons = [];
     const out = await processIncomingMessage(
       {

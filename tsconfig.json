@@ -15,6 +15,7 @@
     "whatsapp-bot.js",
     "lib/**/*.js",
     "scripts/**/*.js",
+    "tools/**/*.js",
     "stub-jevlike.js"
   ],
   "exclude": [

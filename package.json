@@ -6,7 +6,7 @@
   "description": "Local WhatsApp Web scam-risk bot: PII mask (jevlike worker) + OpenAI-compatible LLM judgment; malicious-host auto-block only.",
   "main": "whatsapp-bot.js",
   "scripts": {
-    "lint": "eslint whatsapp-bot.js whatsapp-bot.test.js lib scripts test stub-jevlike.js",
+    "lint": "eslint whatsapp-bot.js whatsapp-bot.test.js lib scripts test tools stub-jevlike.js",
     "start": "node whatsapp-bot.js",
     "wipe-data": "node scripts/wipe-data.js",
     "mini-wa": "node scripts/mini-whatsapp.js",
