@@ -539,13 +539,376 @@ class ExplicitFieldTests(unittest.TestCase):
             "公司全名：陳家記，機構英文名：Golden Star，Name: Golden Holdings",
             "Name: Apex Trading Co., Ltd.\nName: HK Postal Department\nName: ABC Corporation",
             "Company Name: Golden Star\nAddress: See the website, reference 20260515",
-            "公司地址：九龍展覽中心，地址：請見網站，電郵地址：help@example.org",
+            "公司地址：九龍展覽中心，地址：請見網站，電郵地址：請用表格",
             "我住喺香港，地址：訂單編號 19520908，會喺 5月8號送到",
             "記住喺九龍勝利道18號集合",
             "https://www.hsbc.com.hk/ 驗證碼 FPS WhatsApp 轉數快",
         ):
             with self.subTest(text=text):
                 self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+
+class HighPrecisionVerifierTests(unittest.TestCase):
+    def _covered_labels(self, text):
+        return [
+            (text[span["start"] : span["end"]], span["label"])
+            for span in serve.find_high_precision_spans(text)
+        ]
+
+    def _snap(self, text, part, label="model"):
+        start = text.index(part)
+        spans = serve.snap_atomic_span_boundaries(
+            text, [{"start": start, "end": start + len(part), "label": label}]
+        )
+        return [(text[span["start"] : span["end"]], span["label"]) for span in spans]
+
+    def test_hkid_check_digit_validation(self):
+        for raw in (
+            "A123456(3)",
+            "A1234563",
+            "A123456 (3)",
+            "AB123456(9)",
+            "ab123456(9)",
+            "AB000005(A)",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(serve.is_valid_hkid(raw))
+        for raw in (
+            "A123456(7)",
+            "AB123456(A)",
+            "SF7788990011",
+            "A12345(3)",
+            "123456(3)",
+            "",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(serve.is_valid_hkid(raw))
+
+    def test_luhn_card_validation(self):
+        for raw in (
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "5555 5555 5555 4444",
+            "3782 822463 10005",
+            "6011 1111 1111 1117",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(serve.is_valid_luhn_card(raw))
+        for raw in (
+            "4111 1111 1111 1112",
+            "8839201947",
+            "1234567890123",
+            "+852 6123 4567",
+            "0000 0000 0000 0000",
+            "1111 1111 1111 1111",
+            "SF7788990011",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(serve.is_valid_luhn_card(raw))
+
+    def test_high_precision_ids_cards_and_emails(self):
+        cases = (
+            ("身份證 A123456(3)", "A123456(3)", "id"),
+            ("身份證 AB000005(A)", "AB000005(A)", "id"),
+            ("信用卡 4111 1111 1111 1111", "4111 1111 1111 1111", "card"),
+            ("信用卡 5555-5555-5555-4444", "5555-5555-5555-4444", "card"),
+            ("電郵 kelvin_cheung@example.com 請回覆", "kelvin_cheung@example.com", "email"),
+            (
+                "聯絡 kelvin_cheung (at) example (dot) hk 多謝",
+                "kelvin_cheung (at) example (dot) hk",
+                "email",
+            ),
+            ("聯絡 user [at] example [dot] com", "user [at] example [dot] com", "email"),
+        )
+        for text, value, label in cases:
+            with self.subTest(text=text):
+                self.assertIn((value, label), self._covered_labels(text))
+
+        self.assertEqual(self._covered_labels("訂單編號 4111111111111111"), [])
+        self.assertEqual(self._covered_labels("meet (at) park (dot) good"), [])
+        self.assertEqual(self._covered_labels("信用卡 4111 1111 1111 1112"), [])
+
+    def test_high_precision_phones_and_accounts(self):
+        cases = (
+            ("電話 +852 6123 4567", "+852 6123 4567", "phone"),
+            ("手機 +86 138 0013 8000", "+86 138 0013 8000", "phone"),
+            ("call +44 20 7946 0958", "+44 20 7946 0958", "phone"),
+            ("我個手機 9 7 5 7 9 4 9 6", "9 7 5 7 9 4 9 6", "phone"),
+            ("FPS 轉數快 1029384756", "1029384756", "account"),
+            ("中銀戶口 012-883-9201947", "012-883-9201947", "account"),
+            ("銀行戶口：012-883-9201947", "012-883-9201947", "account"),
+        )
+        for text, value, label in cases:
+            with self.subTest(text=text):
+                self.assertIn((value, label), self._covered_labels(text))
+
+        self.assertEqual(self._covered_labels("普通訊息 9 7 5 7 9 4 9 6"), [])
+        self.assertEqual(self._covered_labels("地址 012-883-9201947"), [])
+
+    def test_cued_account_spans_cover_full_spaced_and_hyphenated_tokens(self):
+        for text, value, label in (
+            ("銀行戶口 1234 5678 9012 3456", "1234 5678 9012 3456", "account"),
+            ("中銀戶口 012-883-9201947 001", "012-883-9201947 001", "account"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], [label])
+
+        for text in (
+            "銀行戶口 1234 5678 9012 3456 7890 1234",
+            "銀行戶口 12345678 901234567890123",
+            "戶口 1234567890123456789",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
+
+    def test_complete_luhn_card_unions_over_partial_overlap(self):
+        for text, value, label in (
+            ("卡號 4111 1111 1111 1111", "4111 1111 1111 1111", "account"),
+            ("卡號 4111-1111 1111 1111", "4111-1111 1111 1111", "account"),
+            ("電話 4111 1111 1111 1111", "4111 1111 1111 1111", "card"),
+            ("聯絡 4111-1111 1111 1111", "4111-1111 1111 1111", "card"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], [label])
+
+    def test_finalize_keeps_lure_words_inside_explicit_field_spans(self):
+        text = "地址：新聞街18號"
+        spans = serve._finalize_mask_spans(text, [])
+        self.assertEqual(
+            [(text[span["start"] : span["end"]], span["label"]) for span in spans],
+            [("新聞街18號", "address")],
+        )
+
+    def test_cued_phone_does_not_mask_iso_dates(self):
+        for text in (
+            "聯絡日期 2026-08-19",
+            "聯絡 2026-08-19",
+            "聯絡日期 2026/08/19",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+        text = "聯絡日期 2026-08-19，電話 6123 4567"
+        self.assertIn(("6123 4567", "phone"), self._covered_labels(text))
+        self.assertNotIn(("2026-08-19", "phone"), self._covered_labels(text))
+
+    def test_generic_international_phone_keeps_multi_group_formats(self):
+        for text, value in (
+            ("+33 1 23 45 67 89", "+33 1 23 45 67 89"),
+            ("+44 20 7946 0958 12", "+44 20 7946 0958 12"),
+            ("call +44 20 7946 0958.", "+44 20 7946 0958"),
+        ):
+            with self.subTest(text=text):
+                spans = serve.find_high_precision_spans(text)
+                self.assertEqual(_covered(text, spans), value)
+                self.assertEqual([span["label"] for span in spans], ["phone"])
+
+        self.assertEqual(serve.find_high_precision_spans("+33 1 23 45 67 89 99 11"), [])
+
+    def test_atomic_boundary_snap_expands_digits_dates_emails_and_handles(self):
+        cases = (
+            ("卡號 9788 2210", "9788 221", [("9788 2210", "model")]),
+            ("卡嘅 CVV 係 739", "73", [("739", "model")]),
+            ("中銀戶口 012-883-9201947", "012", [("012-883-9201947", "model")]),
+            ("生日係 1961年4月7日", "1961年4月", [("1961年4月7日", "model")]),
+            ("生日 1952-09-08", "09-08", [("1952-09-08", "model")]),
+            ("Born 15th December 1952", "15th", [("15th December 1952", "model")]),
+            ("Born 15th December 1952", "December", [("15th December 1952", "model")]),
+            (
+                "Email kelvin_cheung@example.com ok",
+                "kelvin_cheung",
+                [("kelvin_cheung@example.com", "model")],
+            ),
+            (
+                "Email kelvin_cheung (at) example (dot) hk ok",
+                "example",
+                [("kelvin_cheung (at) example (dot) hk", "model")],
+            ),
+            ("Contact @john_doe now", "@john", [("@john_doe", "model")]),
+            ("Contact @john_doe now", "john_doe", [("@john_doe", "model")]),
+        )
+        for text, part, expected in cases:
+            with self.subTest(text=text, part=part):
+                self.assertEqual(self._snap(text, part), expected)
+
+    def test_atomic_boundary_snap_stops_before_units_and_guards_order_and_lure(self):
+        self.assertEqual(self._snap("用咗 80%", "8"), [("80", "model")])
+        self.assertEqual(self._snap("等 48小時後", "4"), [("48", "model")])
+        self.assertEqual(self._snap("739室", "73"), [("739", "model")])
+        self.assertEqual(self._snap("張明91234567", "張明"), [("張明", "model")])
+        self.assertEqual(self._snap("訂單編號 8839201947", "8839"), [])
+        self.assertEqual(
+            self._snap("驗證碼 123456 請小心", "123"),
+            [("123456", "model")],
+        )
+
+    def test_finalize_uses_snapped_and_verified_spans_with_utf16_offsets(self):
+        text = "😀 身份證 A123456(3)，卡 9788 2210"
+        partial_start = text.index("9788 221")
+        spans = serve._finalize_mask_spans(
+            text, [{"start": partial_start, "end": partial_start + len("9788 221"), "label": "model"}]
+        )
+        data = text.encode("utf-16-le")
+        covered = [data[2 * span["start"] : 2 * span["end"]].decode("utf-16-le") for span in spans]
+        self.assertEqual(covered, ["A123456(3)", "9788 2210"])
+        self.assertEqual(spans[0], {"start": 7, "end": 17, "label": "id"})
+        self.assertEqual(spans[1]["start"], partial_start + 1)
+
+    def test_finalize_masks_only_email_address_value(self):
+        text = "公司地址：九龍展覽中心，地址：請見網站，電郵地址：help@example.org"
+        spans = serve._finalize_mask_spans(text, [])
+        self.assertEqual(
+            [(text[span["start"] : span["end"]], span["label"]) for span in spans],
+            [("help@example.org", "email")],
+        )
+
+    def test_deterministic_hard_negatives_stay_completely_unmasked(self):
+        for text in (
+            "順豐速運：包裹已到荃灣自取點，取件碼 4821，48小時內取",
+            "快遞通知：你嘅包裹編號 SF7788990011 已到自取點",
+            "csl 提示：你的流動數據已用咗 80%，可以打 *111# 查詢。",
+            "入境事務處：預約換證日期 2026-08-19，地址 灣仔入境事務大樓",
+            "家庭群組：星期日拜山，朝早八點喺荃灣地鐵站等，記得帶遮",
+            "入學日期：1962-11-08，帶齊文件",
+            "Room 739",
+            "訂單編號 8839201947",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve.find_high_precision_spans(text), [])
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+
+class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
+    def test_finalize_masks_live_cue_gated_otps_without_model_spans(self):
+        for text, code in (
+            ("你嘅驗證碼係 839201，千祈唔好話畀人知", "839201"),
+            ("一次性密碼：482910", "482910"),
+            ("短訊密碼 739104", "739104"),
+            ("Your OTP is 654321", "654321"),
+            ("Your one-time password is 739104.", "739104"),
+            ("2FA: 482910", "482910"),
+            ("OTP 123 456", "123 456"),
+            ("驗證碼 1234-5678", "1234-5678"),
+            ("verification code: 918273", "918273"),
+            ("one-time passcode 551203", "551203"),
+        ):
+            with self.subTest(text=text):
+                spans = serve._finalize_mask_spans(text, [])
+                covered = [
+                    (text[span["start"] : span["end"]], span["label"])
+                    for span in spans
+                ]
+                self.assertIn((code, "otp"), covered)
+                self.assertNotIn("驗證碼", _covered(text, spans))
+                self.assertNotIn("密碼", _covered(text, spans))
+
+    def test_finalize_does_not_false_mask_non_otp_numbers(self):
+        for text in (
+            "promo code 2026",
+            "error code 4040",
+            "訂單編號：123456",
+            "驗證碼唔好畀人。金額 5000 元",
+            "驗證碼有效期至 2026-04-01",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+    def test_hk_institution_lures_clear_in_prose_but_stay_masked_in_urls(self):
+        import pii_mask_head as mh
+
+        terms = (
+            "滙豐",
+            "匯豐",
+            "恒生",
+            "恆生",
+            "中銀",
+            "中银",
+            "渣打",
+            "星展",
+            "花旗",
+            "東亞",
+            "东亚",
+            "八達通",
+            "八达通",
+            "支付寶",
+            "支付宝",
+            "順豐",
+            "顺丰",
+            "易通行",
+            "香港郵政",
+            "香港邮政",
+            "警察",
+            "警務處",
+            "警务处",
+            "反詐騙協調中心",
+            "反诈骗协调中心",
+            "海關",
+            "海关",
+            "入境處",
+            "入境处",
+            "稅務局",
+            "税务局",
+            "衛生署",
+            "衞生署",
+            "卫生署",
+            "醫管局",
+            "医管局",
+            "金管局",
+            "廉政公署",
+            "HSBC",
+            "BOCHK",
+            "DBS",
+            "HKMA",
+            "AlipayHK",
+            "Octopus",
+            "Carousell",
+        )
+        for term in terms:
+            text = (
+                f"呢度係 {term} 通知你"
+                if term.isascii()
+                else f"呢度係{term}銀行通知你"
+            )
+            start = text.index(term)
+            flags = [False] * len(text)
+            for index in range(start, start + len(term)):
+                flags[index] = True
+            out = mh.clear_lure_chars(text, list(flags))
+            spans = serve._finalize_mask_spans(
+                text,
+                [{"start": start, "end": start + len(term), "label": "model"}],
+            )
+            with self.subTest(term=term):
+                self.assertFalse(any(out[start : start + len(term)]), term)
+                self.assertNotIn(term, _covered(text, spans))
+
+        for text, term in (
+            ("睇 hsbc-secure.com 更新資料", "hsbc"),
+            ("HSBC.verify.biz", "HSBC"),
+            ("user@hsbc-fake.com", "hsbc"),
+            ("登入 https://hsbc-fake.com/login", "hsbc"),
+            ("myhsbc123", "hsbc"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertTrue(all(out[pos : pos + len(term)]), text)
+
+        for text, term in (
+            ("Your OTP.", "OTP"),
+            ("I'm the buyer from Carousell.", "Carousell"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertFalse(any(out[pos : pos + len(term)]), text)
 
 
 class MaskSpanTests(unittest.TestCase):
@@ -796,8 +1159,15 @@ class HeadStateTests(unittest.TestCase):
 
 
 class UnloadedWorkerTests(unittest.TestCase):
-    def test_mask_helpers_do_nothing_until_a_head_is_loaded(self):
-        self.assertEqual(serve.model_mask_spans("電話91234567"), [])
+    def test_mask_helpers_fail_closed_until_runtime_is_loaded(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "PII mask runtime is not fully initialized"
+        ):
+            serve.model_mask_spans("電話91234567")
+        with self.assertRaisesRegex(
+            RuntimeError, "PII mask runtime is not fully initialized"
+        ):
+            serve.model_mask_spans_batch(["電話91234567"])
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing.pt"
             with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(missing)}):
@@ -839,6 +1209,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             bad = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"not-json",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -862,6 +1233,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             not_object = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=b"[]",
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -871,6 +1243,7 @@ class UnloadedWorkerTests(unittest.TestCase):
             text_mask = Request(
                 f"http://127.0.0.1:{port}/v1/mask",
                 data=json.dumps({"text": "電話91234567"}).encode(),
+                headers={"content-type": "application/json"},
                 method="POST",
             )
             with self.assertRaises(HTTPError) as ctx:
@@ -901,7 +1274,10 @@ class UnloadedWorkerTests(unittest.TestCase):
                     f"http://127.0.0.1:{port}/v1/mask",
                     method="POST",
                     data=json.dumps({"messages": ["hi"]}).encode(),
-                    headers={"Authorization": "Bearer secret"},
+                    headers={
+                        "Authorization": "Bearer secret",
+                        "content-type": "application/json",
+                    },
                 )
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(valid_key)
@@ -933,6 +1309,232 @@ class UnloadedWorkerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+
+class MaskRuntimeFailClosedTests(unittest.TestCase):
+    def _start_server(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def _stop_server(self, server):
+        server.shutdown()
+        server.server_close()
+
+    def test_health_is_not_ready_when_any_runtime_global_is_missing(self):
+        from urllib.request import urlopen
+
+        server, port = self._start_server()
+        full_runtime = {
+            "_MASK_HEAD": object(),
+            "_ENCODER": object(),
+            "_TOKENIZER": object(),
+            "_DEVICE": "cpu",
+        }
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                for missing in full_runtime:
+                    values = dict(full_runtime)
+                    values[missing] = None
+                    with self.subTest(missing=missing), patch.multiple(serve, **values):
+                        with urlopen(f"http://127.0.0.1:{port}/health") as res:
+                            body = json.loads(res.read().decode())
+                        self.assertEqual(res.status, 200)
+                        self.assertFalse(body["ok"])
+                        self.assertFalse(body["pii_mask"])
+                        self.assertIsNone(body["pii_mask_threshold"])
+                        self.assertIsNone(body["mask_temperature"])
+                with patch.multiple(serve, **full_runtime):
+                    with urlopen(f"http://127.0.0.1:{port}/health") as res:
+                        body = json.loads(res.read().decode())
+                    self.assertEqual(res.status, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertTrue(body["pii_mask"])
+        finally:
+            self._stop_server(server)
+
+    def test_partial_runtime_mask_functions_raise_runtime_error(self):
+        full_runtime = {
+            "_MASK_HEAD": object(),
+            "_ENCODER": object(),
+            "_TOKENIZER": object(),
+            "_DEVICE": "cpu",
+        }
+        for missing in full_runtime:
+            values = dict(full_runtime)
+            values[missing] = None
+            with self.subTest(missing=missing), patch.multiple(serve, **values):
+                checks = (
+                    lambda: serve.mask_payload(["private"]),
+                    lambda: serve.model_mask_spans_batch(["private"]),
+                    lambda: serve.model_mask_spans("private"),
+                    lambda: serve._run_model_mask_spans_batch_bio_onnx(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_bio_torch(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_onnx(["private"]),
+                    lambda: serve._run_model_mask_spans_batch_attention(["private"]),
+                )
+                for check in checks:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "PII mask runtime is not fully initialized"
+                    ):
+                        check()
+
+    def test_partial_runtime_http_mask_returns_503(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.multiple(
+                    serve,
+                    _MASK_HEAD=object(),
+                    _ENCODER=object(),
+                    _TOKENIZER=object(),
+                    _DEVICE=None,
+                ),
+            ):
+                request = Request(
+                    f"http://127.0.0.1:{port}/v1/mask",
+                    data=json.dumps({"messages": ["private"]}).encode(),
+                    headers={"content-type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(request)
+                self.assertEqual(ctx.exception.code, 503)
+                error_body = json.loads(ctx.exception.read().decode())
+                self.assertEqual(
+                    error_body,
+                    {"error": "PII mask runtime is not fully initialized"},
+                )
+        finally:
+            self._stop_server(server)
+
+
+class KeepAliveBodyTests(unittest.TestCase):
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def test_get_with_content_length_closes_connection(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 200", response)
+        self.assertIn(b"connection: close", response.lower())
+
+    def test_post_with_non_chunked_transfer_encoding_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            with patch.object(serve, "API_KEY", ""):
+                response = self._exchange(
+                    port,
+                    b"POST /v1/mask HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: gzip\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"\r\n"
+                    b"\x1f\x8b\x08\x00",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
+    def test_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        cases = [
+            b"Content-Length: 2\r\nContent-Length: 5\r\n",
+            b"Content-Length: 2\r\nContent-Length: 2\r\n",
+            b"Content-Length: 2, 2\r\n",
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                port = server.server_address[1]
+                try:
+                    with patch.object(serve, "API_KEY", ""):
+                        response = self._exchange(
+                            port,
+                            b"POST /v1/mask HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + headers
+                            + b"\r\n"
+                            b"{}",
+                        )
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                self.assertIn(b"HTTP/1.1 400", response)
+                self.assertIn(b"connection: close", response.lower())
+
+    def test_get_duplicate_content_length_is_rejected_and_closes(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            response = self._exchange(
+                port,
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 5\r\n"
+                b"\r\n"
+                b"hello",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn(b"HTTP/1.1 400", response)
+        self.assertIn(b"connection: close", response.lower())
+
+
 class OnnxRuntimeSettingsTests(unittest.TestCase):
     def test_resolve_backend_defaults_and_validation(self):
         with patch.dict(os.environ, {"JEVLIKE_BACKEND": ""}):
@@ -957,6 +1559,236 @@ class OnnxRuntimeSettingsTests(unittest.TestCase):
             self.assertEqual(serve.resolve_onnx_cache_dir(), Path("/tmp/onnx-cache"))
         with patch.dict(os.environ, {"JEVLIKE_THREADS": "0"}):
             self.assertEqual(serve.resolve_threads(), min(4, os.cpu_count() or 2))
+
+
+class OnnxOnlyServingTests(unittest.TestCase):
+    def test_importing_worker_without_torch_succeeds(self):
+        import subprocess
+
+        script = "\n".join(
+            [
+                "import builtins, sys",
+                "real_import = builtins.__import__",
+                "def guarded(name, *args, **kwargs):",
+                "    if name.split('.', 1)[0] in {'torch', 'transformers', 'jevlike'}:",
+                "        raise ModuleNotFoundError(\"No module named 'torch'\", name='torch')",
+                "    return real_import(name, *args, **kwargs)",
+                "builtins.__import__ = guarded",
+                "import jevlike_serve as serve",
+                "assert 'torch' not in sys.modules",
+                "assert serve.resolve_backend() == 'auto'",
+                "assert isinstance(serve._onnx_deps_available(), bool)",
+                "print('ok')",
+            ]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ok", result.stdout)
+
+    def test_pre_exported_onnx_cache_loads_without_importing_torch(self):
+        import builtins
+        import types
+
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 8,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                real_import = builtins.__import__
+
+                def no_torch_import(name, *args, **kwargs):
+                    if name.split(".", 1)[0] in {"torch", "transformers", "jevlike"}:
+                        raise AssertionError(f"ONNX path imported {name}")
+                    return real_import(name, *args, **kwargs)
+
+                tokenizer_stub = types.SimpleNamespace(pad_token_id=0, padding_side="right")
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ENCODER": encoder_id,
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=tokenizer_stub),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                ):
+                    serve.load_runtime()
+            self.assertEqual(serve._BACKEND, "onnx")
+            self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+            self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+    def test_missing_onnx_cache_without_torch_reports_actionable_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertNotIn("No module named 'torch'", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
+
+    def test_auto_mode_missing_onnx_cache_without_torch_surfaces_onnx_error(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+
+        saved = _save_serve_globals()
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                cache = root / "onnx-cache"
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "auto",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
+                    patch.object(
+                        serve,
+                        "_module_available",
+                        side_effect=lambda name: name not in {"torch", "transformers", "onnx"},
+                    ),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        serve.load_runtime()
+                self.assertIn("pre-exported ONNX", str(ctx.exception))
+                self.assertIn(str(cache), str(ctx.exception))
+                self.assertNotIn("PyTorch is not installed", str(ctx.exception))
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+            _restore_serve_globals(saved)
 
 
 class OnnxMaskHeadParityTests(unittest.TestCase):
@@ -1592,6 +2424,348 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
             _restore_serve_globals(saved)
 
 
+class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
+    def _write_cache(self, cache_dir, meta, *, tokenizer_json=None, data=True):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "encoder.onnx").write_bytes(b"onnx")
+        if data:
+            (cache_dir / "encoder.onnx.data").write_bytes(b"data")
+        (cache_dir / "tokenizer.json").write_text(
+            json.dumps(tokenizer_json if tokenizer_json is not None else {}),
+            encoding="utf-8",
+        )
+        (cache_dir / "tokenizer_meta.json").write_text(
+            json.dumps(meta), encoding="utf-8"
+        )
+
+    def _valid_meta(self, encoder_id):
+        return {
+            "format_version": 1,
+            "encoder_id": encoder_id,
+            "encoder_fingerprint": "dir:" + "a" * 64,
+            "encoder_is_local": True,
+            "hidden_size": 16,
+            "feature_mode": "concat",
+            "feature_layers": 2,
+            "pad_token_id": 0,
+            "padding_side": "right",
+        }
+
+    def test_existing_local_encoder_still_verifies_directory_fingerprint(self):
+        from pii_mask_head import encoder_source_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "local-encoder"
+            source.mkdir()
+            (source / "config.json").write_text("v1", encoding="utf-8")
+            fingerprint, is_local = encoder_source_identity(str(source))
+            self.assertTrue(is_local)
+            self.assertTrue(fingerprint)
+            meta = self._valid_meta(str(source))
+            meta["encoder_fingerprint"] = fingerprint
+            cache = root / "cache"
+            self._write_cache(cache, meta)
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+            (source / "config.json").write_text("v2-updated", encoding="utf-8")
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+    def test_missing_local_encoder_accepts_self_contained_cache_in_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "host-only-encoder")
+            meta = self._valid_meta(missing_encoder)
+            cache = root / "cache"
+            self._write_cache(
+                cache,
+                meta,
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertFalse(Path(missing_encoder).exists())
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            optional_meta = dict(
+                meta,
+                max_length=512,
+                output_hidden_states=True,
+                external_data=True,
+            )
+            optional_cache = root / "optional-cache"
+            self._write_cache(
+                optional_cache,
+                optional_meta,
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    optional_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+    def test_missing_local_encoder_rejects_mismatched_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "missing-encoder")
+            cases = [
+                ("not_local", lambda meta: meta.update(encoder_is_local=False)),
+                ("fingerprint_none", lambda meta: meta.update(encoder_fingerprint=None)),
+                ("fingerprint_empty", lambda meta: meta.update(encoder_fingerprint="")),
+                ("fingerprint_prefix", lambda meta: meta.update(encoder_fingerprint="dir:")),
+                ("fingerprint_hf", lambda meta: meta.update(encoder_fingerprint="hf:rev:abc")),
+                ("hidden_missing", lambda meta: meta.pop("hidden_size")),
+                ("hidden_zero", lambda meta: meta.update(hidden_size=0)),
+                ("hidden_bool", lambda meta: meta.update(hidden_size=True)),
+                ("pad_token_id_missing", lambda meta: meta.pop("pad_token_id")),
+                ("pad_token_id_negative", lambda meta: meta.update(pad_token_id=-1)),
+                ("pad_token_id_bool", lambda meta: meta.update(pad_token_id=True)),
+                ("padding_side_missing", lambda meta: meta.pop("padding_side")),
+                ("padding_side_invalid", lambda meta: meta.update(padding_side="center")),
+                ("source_encoder_id_empty", lambda meta: meta.update(source_encoder_id=" ")),
+                ("lora_state_digest_empty", lambda meta: meta.update(lora_state_digest="")),
+                ("max_length_zero", lambda meta: meta.update(max_length=0)),
+                ("max_length_mismatch", lambda meta: meta.update(max_length=256)),
+                (
+                    "output_hidden_states_false",
+                    lambda meta: meta.update(output_hidden_states=False),
+                ),
+                (
+                    "output_hidden_states_non_bool",
+                    lambda meta: meta.update(output_hidden_states="yes"),
+                ),
+                ("feature_layers_zero", lambda meta: meta.update(feature_layers=0)),
+                (
+                    "external_data_bad_type",
+                    lambda meta: meta.update(external_data="true"),
+                ),
+            ]
+            for index, (name, mutate) in enumerate(cases):
+                meta = self._valid_meta(missing_encoder)
+                mutate(meta)
+                cache = root / f"cache-{index}"
+                self._write_cache(
+                    cache,
+                    meta,
+                    tokenizer_json={"model": {"max_position_embeddings": 512}},
+                )
+                with self.subTest(case=name):
+                    self.assertFalse(
+                        serve._onnx_encoder_cache_valid(
+                            cache,
+                            missing_encoder,
+                            feature_mode="concat",
+                            feature_layers=2,
+                        )
+                    )
+
+            layer_mismatch = root / "layer-mismatch"
+            self._write_cache(layer_mismatch, self._valid_meta(missing_encoder))
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    layer_mismatch,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=4,
+                )
+            )
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    layer_mismatch,
+                    missing_encoder,
+                    feature_mode="last",
+                )
+            )
+
+    def test_missing_local_encoder_checks_required_artifacts_and_external_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_encoder = str(root / "missing-encoder")
+            meta = self._valid_meta(missing_encoder)
+
+            no_data_cache = root / "no-data"
+            self._write_cache(no_data_cache, meta, data=False)
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    no_data_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            no_external_meta = dict(meta, external_data=False)
+            self._write_cache(no_data_cache, no_external_meta, data=False)
+            self.assertTrue(
+                serve._onnx_encoder_cache_valid(
+                    no_data_cache,
+                    missing_encoder,
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+            for artifact in ("encoder.onnx", "tokenizer.json", "tokenizer_meta.json"):
+                broken = root / f"missing-{artifact}"
+                self._write_cache(broken, meta)
+                (broken / artifact).unlink()
+                with self.subTest(artifact=artifact):
+                    self.assertFalse(
+                        serve._onnx_encoder_cache_valid(
+                            broken,
+                            missing_encoder,
+                            feature_mode="concat",
+                            feature_layers=2,
+                        )
+                    )
+
+    def test_embedded_onnx_without_external_data_passes_validation_and_loader(self):
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+        import types
+
+        class FakeOutput:
+            shape = ("batch", "seq", 8)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput()]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                missing_encoder = str(root / "host-only-encoder")
+                cache = root / "onnx-cache"
+                enc_dir = serve._encoder_cache_dir(cache, missing_encoder)
+                meta = self._valid_meta(missing_encoder)
+                meta.pop("feature_mode")
+                meta.pop("feature_layers")
+                meta.update(hidden_size=8, external_data=False)
+                self._write_cache(enc_dir, meta, data=False)
+
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-checkpoint")
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    head_npz,
+                    context_norm_weight=np.ones(8, dtype=np.float32),
+                    context_norm_bias=np.zeros(8, dtype=np.float32),
+                    option_norm_weight=np.ones(8, dtype=np.float32),
+                    option_norm_bias=np.zeros(8, dtype=np.float32),
+                    query_weight=np.ones((4, 8), dtype=np.float32),
+                    key_weight=np.ones((4, 8), dtype=np.float32),
+                )
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {
+                                "task": "pii_mask",
+                                "rank": 4,
+                                "mask_threshold": 0.5,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertFalse((enc_dir / "encoder.onnx.data").exists())
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    self.assertTrue(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+                self.assertIsInstance(runtime["head"], serve._OnnxMaskHeadAdapter)
+                self.assertEqual(runtime["encoder_id"], missing_encoder)
+
+                external_meta = dict(meta, external_data=True)
+                self._write_cache(enc_dir, external_meta, data=False)
+                self.assertFalse(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": missing_encoder,
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    self.assertRaisesRegex(RuntimeError, "encoder.onnx.data"),
+                ):
+                    serve._load_onnx_runtime(ckpt, 1)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_existing_empty_local_encoder_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "empty-local-encoder"
+            source.mkdir()
+            cache = root / "cache"
+            self._write_cache(
+                cache,
+                self._valid_meta(str(source)),
+                tokenizer_json={"model": {"max_position_embeddings": 512}},
+            )
+            self.assertFalse(
+                serve._onnx_encoder_cache_valid(
+                    cache,
+                    str(source),
+                    feature_mode="concat",
+                    feature_layers=2,
+                )
+            )
+
+
 class OnnxEndToEndParityTests(unittest.TestCase):
     def test_exported_onnx_runtime_matches_torch_spans_across_mixed_and_windowed_batches(self):
         try:
@@ -1997,6 +3171,76 @@ class MaskHeadLoadTests(unittest.TestCase):
         serve._MASK_PATH = saved["path"]
         serve._MASK_THRESHOLD = saved["threshold"]
         serve._MASK_OPTION_CACHE = saved["cache"]
+
+
+class LegacyEncoderLoadTests(unittest.TestCase):
+    """The default encoder ships only a legacy pickle that current PyTorch refuses."""
+
+    def _load(self, tmp, trusted):
+        import hashlib
+        import pickle
+        import types
+
+        import encoder_loader
+
+        weights = Path(tmp) / encoder_loader.LEGACY_WEIGHTS_NAME
+        weights.write_bytes(b"legacy weights")
+        calls = {"unpickled": [], "state": None}
+
+        class AutoModel:
+            @staticmethod
+            def from_pretrained(_name, **_kwargs):
+                raise pickle.UnpicklingError("not in the zipfile format")
+
+        class BertModel:
+            @staticmethod
+            def from_pretrained(name, *, config, state_dict, add_pooling_layer):
+                self.assertIsNone(name)
+                self.assertEqual(config, "config")
+                self.assertFalse(add_pooling_layer)
+                calls["state"] = state_dict
+                return "encoder"
+
+        def torch_load(handle, *, map_location, weights_only):
+            self.assertEqual((map_location, weights_only), ("cpu", False))
+            calls["unpickled"].append(handle.read())
+            return {"weight": 1}
+
+        torch_stub = types.ModuleType("torch")
+        torch_stub.load = torch_load
+        transformers_stub = types.ModuleType("transformers")
+        transformers_stub.AutoModel = AutoModel
+        transformers_stub.BertModel = BertModel
+        transformers_stub.AutoConfig = SimpleNamespace(from_pretrained=lambda _name: "config")
+        utils_stub = types.ModuleType("transformers.utils")
+        utils_stub.cached_file = lambda *_args: self.fail("a local directory needs no download")
+        digest = hashlib.sha256(b"legacy weights").hexdigest()
+        modules = {
+            "torch": torch_stub,
+            "transformers": transformers_stub,
+            "transformers.utils": utils_stub,
+        }
+        with patch.dict(sys.modules, modules), patch.object(
+            encoder_loader, "TRUSTED_LEGACY_SHA256", frozenset({digest} if trusted else ())
+        ):
+            try:
+                return encoder_loader.load_encoder_model(str(tmp)), calls
+            except RuntimeError as exc:
+                return exc, calls
+
+    def test_trusted_legacy_weights_load_when_pytorch_refuses_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, calls = self._load(tmp, trusted=True)
+        self.assertEqual(model, "encoder")
+        self.assertEqual(calls["unpickled"], [b"legacy weights"])
+        self.assertEqual(calls["state"], {"weight": 1})
+
+    def test_unknown_legacy_weights_are_never_unpickled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error, calls = self._load(tmp, trusted=False)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("not trusted", str(error))
+        self.assertEqual(calls["unpickled"], [])
 
 
 class RegressionFixTests(unittest.TestCase):
@@ -2888,6 +4132,417 @@ class PiiMaskNormTests(unittest.TestCase):
         )
         self.assertEqual(window_spans, [])
 
+    def test_normalize_emoji_and_cjk_whitespace_mode(self):
+        from pii_mask_norm import (
+            bridge_stripped_flags,
+            bridge_zero_width_flags,
+            is_stripped_noise_char,
+            normalize_text_with_map,
+        )
+
+        original = "😀電話 9123👨‍👩‍👧‍👦4567❤️ 👍🏽 我 個 手 機"
+        normalized, mapping = normalize_text_with_map(original, "nfkc_zw_ws_emoji")
+        self.assertEqual(normalized, "電話 91234567 我個手機")
+        starts = [span[0] for span in mapping]
+        self.assertEqual(starts, sorted(starts))
+        for start, end in mapping:
+            self.assertTrue(0 <= start < end <= len(original))
+        for raw in ("👨‍👩‍👧‍👦", "👍🏽", "❤️", "😀👍🎉"):
+            self.assertEqual(
+                normalize_text_with_map(raw, "nfkc_zw_ws_emoji"), ("", [])
+            )
+        self.assertEqual(
+            normalize_text_with_map("😀電話9😀1", "nfkc_zw_ws_emoji"),
+            ("電話91", [(1, 2), (2, 3), (3, 4), (5, 6)]),
+        )
+        self.assertEqual(
+            normalize_text_with_map("我 個 手 機", "nfkc_zw_ws_emoji")[0],
+            "我個手機",
+        )
+        self.assertEqual(
+            normalize_text_with_map("你 好， 嗎 ？", "nfkc_zw_ws_emoji")[0],
+            "你好,嗎?",
+        )
+        for text in ("hello world 123", "電話 9876 5432"):
+            self.assertEqual(
+                normalize_text_with_map(text, "nfkc_zw_ws_emoji")[0], text
+            )
+        self.assertEqual(
+            normalize_text_with_map("😀a\u200bb", "nfkc_zw_ws")[0], "😀ab"
+        )
+        self.assertTrue(is_stripped_noise_char("\u200b"))
+        self.assertTrue(is_stripped_noise_char("😀"))
+        self.assertTrue(is_stripped_noise_char("\ufe0f"))
+        self.assertFalse(is_stripped_noise_char("A"))
+        self.assertEqual(
+            bridge_stripped_flags(
+                "9😀👍🏽1", [True, False, False, False, True], include_emoji=True
+            ),
+            [True, True, True, True, True],
+        )
+        self.assertEqual(
+            bridge_stripped_flags("9😀1", [True, False, True]), [True, False, True]
+        )
+        self.assertEqual(
+            bridge_zero_width_flags("a\u200b\u200cb", [True, False, False, True]),
+            [True, True, True, True],
+        )
+
+    def test_normalize_preserves_spaces_around_ascii_punctuation(self):
+        from pii_mask_norm import normalize_text_with_map
+
+        for text in ("Hi! (there)", "See (a) (b)"):
+            with self.subTest(text=text):
+                normalized, mapping = normalize_text_with_map(
+                    text, "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(normalized, text)
+                self.assertEqual(
+                    mapping, [(index, index + 1) for index in range(len(text))]
+                )
+
+    def test_decode_bridges_cjk_interior_whitespace_and_finalize_keeps_span(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import bridge_unmapped_flags, normalize_text_with_map
+
+        original = "香 港 仔"
+        self.assertEqual(
+            bridge_unmapped_flags(
+                original,
+                [True, False, True, False, True],
+                [(0, 1), (2, 3), (4, 5)],
+            ),
+            [True, True, True, True, True],
+        )
+        for original in ("香 港 仔", "陳 大文"):
+            with self.subTest(original=original):
+                normalized, norm_map = normalize_text_with_map(
+                    original, "nfkc_zw_ws_emoji"
+                )
+                offsets = [(index, index + 1) for index in range(len(normalized))]
+                logits = np.tile(
+                    np.array([[-5.0, 5.0, -5.0]], dtype=np.float32),
+                    (len(normalized), 1),
+                )
+                logits[1:] = np.array([-5.0, -5.0, 5.0], dtype=np.float32)
+                spans = decode_bio_row_per_window(
+                    original,
+                    offsets,
+                    logits,
+                    0.1,
+                    labels=["O", "B-X", "I-X"],
+                    norm_map=norm_map,
+                    norm_len=len(normalized),
+                    norm_text=normalized,
+                    normalization="nfkc_zw_ws_emoji",
+                )
+                self.assertEqual(
+                    spans,
+                    [{"start": 0, "end": len(original), "label": "model"}],
+                )
+                final_spans = serve._finalize_mask_spans(original, spans)
+                self.assertEqual(
+                    _covered(original, final_spans),
+                    original,
+                )
+                self.assertEqual(
+                    [(span["start"], span["end"]) for span in final_spans],
+                    [(0, len(original))],
+                )
+
+    def test_emoji_normalization_roundtrips_utf16_spans_inside_and_before_pii(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+        from pii_mask_norm import normalize_text_with_map, to_utf16_spans
+
+        original = "😀電話9123😀4567"
+        normalized, norm_map = normalize_text_with_map(original, "nfkc_zw_ws_emoji")
+        self.assertEqual(normalized, "電話91234567")
+        offsets = [(index, index + 1) for index in range(len(normalized))]
+        logits = np.tile(
+            np.array([[-5.0, 5.0, -5.0]], dtype=np.float32),
+            (len(normalized), 1),
+        )
+        logits[1:] = np.array([-5.0, -5.0, 5.0], dtype=np.float32)
+        spans = decode_bio_row_per_window(
+            original,
+            offsets,
+            logits,
+            0.1,
+            labels=["O", "B-X", "I-X"],
+            norm_map=norm_map,
+            norm_len=len(normalized),
+            norm_text=normalized,
+            normalization="nfkc_zw_ws_emoji",
+        )
+        self.assertEqual(spans, [{"start": 1, "end": 12, "label": "model"}])
+        utf16 = to_utf16_spans(original, spans)
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in utf16], [(2, 14)]
+        )
+        data = original.encode("utf-16-le")
+        self.assertEqual(
+            data[2 * 2 : 2 * 14].decode("utf-16-le"), "電話9123😀4567"
+        )
+
+    def test_emoji_only_message_returns_empty_spans_without_truncation(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        safe_text, normalized, norm_map = serve._bio_normalize_text(
+            "😀👍🎉", "nfkc_zw_ws_emoji"
+        )
+        self.assertEqual(safe_text, "😀👍🎉")
+        self.assertEqual(normalized, "")
+        self.assertEqual(norm_map, [])
+        self.assertFalse(
+            serve.mask_coverage_truncated(normalized, [], tokenizer=None)
+        )
+        head = TypedBioLinearHead(
+            np.zeros((3, 4), dtype=np.float32),
+            np.zeros((3,), dtype=np.float32),
+            ["O", "B-X", "I-X"],
+            normalization="nfkc_zw_ws_emoji",
+        )
+
+        class FailTokenizer:
+            pad_token_id = 0
+
+            def encode_windows(self, *_args, **_kwargs):
+                raise AssertionError("empty normalized text must not be tokenized")
+
+        with (
+            patch.dict(os.environ, {"JEVLIKE_CONTEXT_TOKENS": ""}),
+            patch.multiple(
+                serve,
+                _MASK_HEAD=head,
+                _ENCODER=object(),
+                _TOKENIZER=FailTokenizer(),
+                _DEVICE="cpu",
+                _MASK_CFG={},
+                _MASK_THRESHOLD=0.1,
+            ),
+        ):
+            self.assertEqual(
+                serve._model_mask_spans_batch_bio_onnx(["😀👍🎉"]), [[]]
+            )
+
+    def test_center_logit_window_fusion_overrides_noisy_edges_and_keeps_true_ends(self):
+        import numpy as np
+
+        from pii_mask_head import decode_bio_row_per_window
+
+        labels = ["O", "B-X", "I-X"]
+
+        def window(offsets, classes):
+            logits = []
+            for cls in classes:
+                row = [-5.0, -5.0, -5.0]
+                row[cls] = 5.0
+                logits.append(row)
+            return offsets, np.asarray(logits, dtype=np.float32)
+
+        text = "abcdefghijk"
+        windows = [
+            window(
+                [(index, index + 1) for index in range(3)],
+                [1, 2, 0],
+            ),
+            window(
+                [(index, index + 1) for index in range(3, 9)],
+                [1, 2, 0, 0, 0, 0],
+            ),
+            window(
+                [(index, index + 1) for index in range(2, 11)],
+                [0, 0, 0, 0, 0, 0, 0, 1, 2],
+            ),
+        ]
+        offsets = []
+        logits_parts = []
+        boundaries = [0]
+        for window_offsets, window_logits in windows:
+            offsets.extend(window_offsets)
+            logits_parts.append(window_logits)
+            boundaries.append(boundaries[-1] + len(window_offsets))
+        logits = np.concatenate(logits_parts, axis=0)
+        union_spans = decode_bio_row_per_window(
+            text,
+            offsets,
+            logits,
+            0.1,
+            labels=labels,
+            window_starts=boundaries,
+            special=[False] * len(offsets),
+            window_fusion="union",
+        )
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in union_spans],
+            [(0, 2), (3, 5), (9, 11)],
+        )
+        fused_spans = decode_bio_row_per_window(
+            text,
+            offsets,
+            logits,
+            0.1,
+            labels=labels,
+            window_starts=boundaries,
+            special=[False] * len(offsets),
+            window_fusion="center_logit",
+        )
+        self.assertEqual(
+            [(span["start"], span["end"]) for span in fused_spans],
+            [(0, 2), (9, 11)],
+        )
+        with self.assertRaises(ValueError):
+            decode_bio_row_per_window(
+                text,
+                offsets,
+                logits,
+                0.1,
+                labels=labels,
+                window_fusion="unknown",
+            )
+
+    def test_window_fusion_and_normalization_config_and_env_overrides(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        weight = np.zeros((3, 4), dtype=np.float32)
+        bias = np.zeros((3,), dtype=np.float32)
+        labels = ["O", "B-X", "I-X"]
+        state = {"linear.weight": weight, "linear.bias": bias}
+        clear_env = {
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        with patch.dict(os.environ, clear_env):
+            head = TypedBioLinearHead.from_state_dict(
+                state,
+                {
+                    "labels": labels,
+                    "normalization": "nfkc_zw_ws_emoji",
+                    "window_fusion": "center_logit",
+                },
+            )
+            self.assertEqual(head.normalization, "nfkc_zw_ws_emoji")
+            self.assertEqual(head.window_fusion, "center_logit")
+            default_head = TypedBioLinearHead.from_state_dict(
+                state, {"labels": labels}
+            )
+            self.assertEqual(default_head.normalization, "none")
+            self.assertEqual(default_head.window_fusion, "union")
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "nfkc_zw_ws",
+                    "JEVLIKE_WINDOW_FUSION": "center_logit",
+                },
+            ):
+                env_head = TypedBioLinearHead.from_state_dict(
+                    state, {"labels": labels}
+                )
+                self.assertEqual(env_head.normalization, "nfkc_zw_ws")
+                self.assertEqual(env_head.window_fusion, "center_logit")
+            with self.assertRaises(ValueError):
+                TypedBioLinearHead(weight, bias, labels, window_fusion="bogus")
+
+    def test_serve_env_overrides_and_decode_plumbing(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
+        class Head:
+            normalization = "nfkc_zw_ws"
+            window_fusion = "union"
+
+        with patch.dict(
+            os.environ,
+            {
+                "JEVLIKE_MASK_NORMALIZATION": "",
+                "JEVLIKE_WINDOW_FUSION": "",
+                "JEVLIKE_CONTEXT_TOKENS": "",
+            },
+        ):
+            self.assertEqual(serve.resolve_bio_normalization(Head), "nfkc_zw_ws")
+            self.assertEqual(serve.resolve_bio_window_fusion(Head), "union")
+            saved_cfg = serve._MASK_CFG
+            try:
+                serve._MASK_CFG = {"context_tokens": 64}
+                self.assertEqual(serve.resolve_mask_context_tokens(), 64)
+            finally:
+                serve._MASK_CFG = saved_cfg
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "nfkc_zw_ws_emoji",
+                    "JEVLIKE_WINDOW_FUSION": "center_logit",
+                    "JEVLIKE_CONTEXT_TOKENS": "32",
+                },
+            ):
+                self.assertEqual(
+                    serve.resolve_bio_normalization(Head), "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(
+                    serve.resolve_bio_window_fusion(Head), "center_logit"
+                )
+                self.assertEqual(serve.resolve_mask_context_tokens(), 32)
+            with patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "bogus",
+                    "JEVLIKE_WINDOW_FUSION": "bogus",
+                },
+            ):
+                with self.assertRaises(ValueError):
+                    serve.resolve_bio_normalization(Head)
+                with self.assertRaises(ValueError):
+                    serve.resolve_bio_window_fusion(Head)
+
+        head = TypedBioLinearHead(
+            np.zeros((3, 4), dtype=np.float32),
+            np.zeros((3,), dtype=np.float32),
+            ["O", "B-X", "I-X"],
+            normalization="nfkc_zw_ws_emoji",
+            window_fusion="center_logit",
+        )
+        captured = {}
+
+        def fake_decode(*_args, **kwargs):
+            captured.update(kwargs)
+            return []
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ),
+            patch("pii_mask_head.decode_bio_row_per_window", side_effect=fake_decode),
+        ):
+            serve._decode_bio_prepared(
+                [
+                    {
+                        "safe_text": "a😀b",
+                        "normalized_text": "ab",
+                        "norm_map": [(0, 1), (2, 3)],
+                        "first_window": 0,
+                        "window_count": 1,
+                    }
+                ],
+                [{"offsets": [(0, 1), (1, 2)]}],
+                [np.zeros((2, 3), dtype=np.float32)],
+                head,
+            )
+        self.assertEqual(captured["normalization"], "nfkc_zw_ws_emoji")
+        self.assertEqual(captured["window_fusion"], "center_logit")
+
 
 def _save_tiny_bio_checkpoint(
     root: Path,
@@ -3366,6 +5021,2731 @@ class TypedBioOnnxExportAndServeTests(unittest.TestCase):
             serve._bio_encoder_feature_settings(cfg_hidden_only, head_meta=head_meta_width_only),
             ("concat", layers),
         )
+
+
+
+
+def _torch_normalized_features(raw, layers: int, hidden: int, mode: str, eps: float = 1e-5):
+    import torch
+    import torch.nn.functional as F
+
+    tensor = torch.as_tensor(raw, dtype=torch.float32)
+    if mode == "last":
+        return F.layer_norm(tensor[..., -hidden:], (hidden,), eps=eps)
+    reshaped = tensor.reshape(*tensor.shape[:-1], layers, hidden)
+    return F.layer_norm(reshaped, (hidden,), eps=eps).reshape(
+        *tensor.shape[:-1], layers * hidden
+    )
+
+
+def _torch_conv_head_reference(features, head_state, mask=None, eps: float = 1e-5):
+    import torch
+    import torch.nn.functional as F
+
+    x = torch.as_tensor(features, dtype=torch.float32)
+    squeeze = x.ndim == 2
+    mask_tensor = None if mask is None else torch.as_tensor(mask, dtype=torch.bool)
+    if squeeze:
+        x = x.unsqueeze(0)
+        if mask_tensor is not None:
+            mask_tensor = mask_tensor.unsqueeze(0)
+    x = F.layer_norm(x, (x.shape[-1],), head_state["norm.weight"], head_state["norm.bias"], eps)
+    hidden = F.gelu(F.linear(x, head_state["proj_in.weight"], head_state["proj_in.bias"]))
+    if mask_tensor is not None:
+        hidden = hidden * mask_tensor.to(hidden.dtype).unsqueeze(-1)
+    conv_weight = head_state["conv.weight"]
+    hidden_dim = int(conv_weight.shape[0])
+    conv_out = F.conv1d(
+        hidden.transpose(1, 2),
+        conv_weight,
+        head_state["conv.bias"],
+        padding=int(conv_weight.shape[-1]) // 2,
+        groups=hidden_dim,
+    ).transpose(1, 2)
+    hidden = hidden + conv_out
+    if mask_tensor is not None:
+        hidden = hidden * mask_tensor.to(hidden.dtype).unsqueeze(-1)
+    logits = F.linear(hidden, head_state["proj_out.weight"], head_state["proj_out.bias"])
+    return logits.squeeze(0) if squeeze else logits
+
+
+def _save_tiny_bio_crf_checkpoint(
+    root: Path,
+    *,
+    head_arch: str = "conv_mlp",
+    hidden_size: int = 4,
+    feature_layers: int = 2,
+    feature_mode: str = "concat",
+    head_hidden_dim: int = 5,
+    kernel_size: int = 3,
+    temperature=1.25,
+    mask_threshold: float = 0.25,
+    labels=("O", "B-X", "I-X"),
+    seed: int = 29,
+    lora_state: dict | None = None,
+):
+    import torch
+
+    enc_dir, _attention_ckpt = _save_tiny_bert_and_checkpoint(
+        root / "model",
+        hidden_size=hidden_size,
+        rank=2,
+        context_tokens=12,
+        seed=seed,
+    )
+    count = len(labels)
+    input_dim = hidden_size * feature_layers if feature_mode == "concat" else hidden_size
+    generator = torch.Generator().manual_seed(seed)
+    state = {}
+    if head_arch == "linear":
+        weight = torch.randn(count, input_dim, generator=generator) * 0.2
+        bias = torch.tensor(
+            [-2.0 if label == "O" else 2.0 for label in labels], dtype=torch.float32
+        )
+        state.update({"head.linear.weight": weight, "head.linear.bias": bias})
+    else:
+        norm = torch.nn.LayerNorm(input_dim)
+        proj_in = torch.nn.Linear(input_dim, head_hidden_dim)
+        conv = torch.nn.Conv1d(
+            head_hidden_dim,
+            head_hidden_dim,
+            kernel_size=kernel_size,
+            padding=kernel_size // 2,
+            groups=head_hidden_dim,
+        )
+        proj_out = torch.nn.Linear(head_hidden_dim, count)
+        modules = [norm, proj_in, conv, proj_out]
+        with torch.no_grad():
+            for module in modules:
+                for parameter in module.parameters():
+                    if parameter.ndim == 0:
+                        continue
+                    sample = torch.randn(parameter.shape, generator=generator) * 0.2
+                    parameter.copy_(sample)
+        state.update(
+            {
+                "head.norm.weight": norm.weight.detach(),
+                "head.norm.bias": norm.bias.detach(),
+                "head.proj_in.weight": proj_in.weight.detach(),
+                "head.proj_in.bias": proj_in.bias.detach(),
+                "head.conv.weight": conv.weight.detach(),
+                "head.conv.bias": conv.bias.detach(),
+                "head.proj_out.weight": proj_out.weight.detach(),
+                "head.proj_out.bias": proj_out.bias.detach(),
+            }
+        )
+    allowed = torch.zeros(count, count, dtype=torch.bool)
+    start_allowed = torch.ones(count, dtype=torch.bool)
+    for prev_index, prev_label in enumerate(labels):
+        for next_index, next_label in enumerate(labels):
+            if next_label.startswith("I-"):
+                span_type = next_label[2:]
+                allowed[prev_index, next_index] = prev_label in (
+                    f"B-{span_type}",
+                    f"I-{span_type}",
+                )
+            else:
+                allowed[prev_index, next_index] = True
+    for index, label in enumerate(labels):
+        if label.startswith("I-"):
+            start_allowed[index] = False
+    transitions = torch.randn(count, count, generator=generator) * 0.3
+    start_transitions = torch.randn(count, generator=generator) * 0.3
+    end_transitions = torch.randn(count, generator=generator) * 0.3
+    state.update(
+        {
+            "crf.transitions": transitions,
+            "crf.start_transitions": start_transitions,
+            "crf.end_transitions": end_transitions,
+            "crf.allowed_transitions": allowed,
+            "crf.allowed_start": start_allowed,
+        }
+    )
+    config = {
+        "task": "pii_mask",
+        "head_type": "bio_lora_crf",
+        "head_arch": head_arch,
+        "num_classes": count,
+        "input_dim": input_dim,
+        "head_hidden_dim": head_hidden_dim,
+        "head_dropout": 0.1,
+        "head_kernel_size": kernel_size,
+        "head_layer_norm_eps": 1e-5,
+        "feature_mode": feature_mode,
+        "feature_layers": feature_layers,
+        "feature_layer_norm_eps": 1e-5,
+        "labels": list(labels),
+        "normalization": "nfkc_zw_ws",
+        "threshold_semantics": "force_o_below_crf_marginal",
+        "temperature": temperature,
+        "mask_threshold": mask_threshold,
+        "illegal_score": -10000.0,
+        "context_tokens": 12,
+        "per_window_decode": True,
+        "hf_model": str(enc_dir),
+    }
+    payload = {
+        "format": "bio_lora_crf_v1",
+        "task": "pii_mask",
+        "head_type": "bio_lora_crf",
+        "config": config,
+        "state_dict": state,
+    }
+    if lora_state is not None:
+        payload["lora_state"] = lora_state
+    ckpt = root / f"bio-crf-{head_arch}.pt"
+    torch.save(payload, ckpt)
+    return enc_dir, ckpt
+
+
+class TypedBioCrfHeadTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_emission_head_linear_and_conv_mlp_parity_and_state_extraction(self):
+        import numpy as np
+        import torch
+
+        from pii_mask_head import TypedBioCrfHead, bio_crf_state_from_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = np.random.default_rng(31)
+            labels = ["O", "B-X", "I-X"]
+            hidden_size = 4
+            feature_layers = 2
+            input_dim = hidden_size * feature_layers
+            raw = rng.normal(size=(2, 5, input_dim)).astype(np.float32)
+            mask = np.array([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]], dtype=bool)
+
+            _enc_linear, linear_ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "linear", head_arch="linear", seed=41
+            )
+            linear_payload = torch.load(linear_ckpt, map_location="cpu", weights_only=True)
+            linear_state = bio_crf_state_from_checkpoint(linear_payload)
+            self.assertEqual(linear_state["arch"], "linear")
+            linear_head = TypedBioCrfHead.from_torch_checkpoint(linear_ckpt)
+            linear_hs = {
+                key[len("head.") :]: value
+                for key, value in linear_payload["state_dict"].items()
+                if key.startswith("head.")
+            }
+            features = _torch_normalized_features(
+                raw, feature_layers, hidden_size, "concat"
+            )
+            expected_linear = (
+                features @ linear_hs["linear.weight"].T + linear_hs["linear.bias"]
+            ).numpy()
+            actual_linear = linear_head.logits(raw)
+            self.assertLess(float(np.max(np.abs(actual_linear - expected_linear))), 1e-5)
+
+            _enc_conv, conv_ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "conv", head_arch="conv_mlp", seed=43
+            )
+            conv_payload = torch.load(conv_ckpt, map_location="cpu", weights_only=True)
+            conv_state = bio_crf_state_from_checkpoint(conv_payload)
+            self.assertEqual(conv_state["arch"], "conv_mlp")
+            self.assertEqual(conv_state["head_weights"]["conv_weight"].shape, (5, 3))
+            conv_head = TypedBioCrfHead.from_torch_checkpoint(conv_ckpt)
+            conv_hs = {
+                key[len("head.") :]: value
+                for key, value in conv_payload["state_dict"].items()
+                if key.startswith("head.")
+            }
+            expected_conv = _torch_conv_head_reference(features, conv_hs).numpy()
+            actual_conv = conv_head.logits(raw)
+            self.assertLess(float(np.max(np.abs(actual_conv - expected_conv))), 1e-5)
+            expected_masked = _torch_conv_head_reference(
+                features, conv_hs, mask=mask
+            ).numpy()
+            actual_masked = conv_head.logits(raw, mask=mask)
+            self.assertLess(
+                float(np.max(np.abs(actual_masked - expected_masked))), 1e-5
+            )
+            self.assertEqual(conv_head.head_arch, "conv_mlp")
+            self.assertEqual(conv_head.feature_mode, "concat")
+            self.assertEqual(conv_head.feature_layers, feature_layers)
+            self.assertEqual(conv_head.hidden_dim, hidden_size)
+            self.assertEqual(conv_head.input_dim, input_dim)
+            self.assertEqual(conv_head.labels, labels)
+            self.assertEqual(conv_head.temperature, 1.25)
+            self.assertEqual(conv_head.threshold, 0.25)
+            exported = conv_head.export_numpy_state()
+            self.assertEqual(exported["conv_weight"].shape, (5, 3))
+            self.assertEqual(exported["norm_weight"].shape, (input_dim,))
+            self.assertIn("transitions", exported)
+
+    def test_learned_crf_viterbi_illegal_transitions_threshold_and_temperature(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            bio_allowed_masks,
+            crf_marginal_pii_probs,
+            viterbi_decode_crf,
+        )
+
+        labels = ["O", "B-X", "I-X", "B-Y", "I-Y"]
+        count = len(labels)
+        allowed, start_allowed, o_index = bio_allowed_masks(labels)
+        self.assertFalse(bool(start_allowed[2]))
+        self.assertFalse(bool(allowed[0, 2]))
+
+        transitions = np.zeros((count, count), dtype=np.float32)
+        start = np.zeros(count, dtype=np.float32)
+        end = np.zeros(count, dtype=np.float32)
+
+        start_emissions = np.zeros((1, count), dtype=np.float32)
+        start_emissions[0, 2] = 12.0
+        decoded = viterbi_decode_crf(
+            start_emissions,
+            transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertNotEqual(decoded[0], 2)
+        self.assertEqual(decoded, [0])
+
+        illegal_emissions = np.zeros((2, count), dtype=np.float32)
+        illegal_emissions[0, 1] = 10.0
+        illegal_emissions[1, 4] = 10.0
+        illegal_transitions = transitions.copy()
+        illegal_transitions[1, 4] = 100.0
+        decoded_illegal = viterbi_decode_crf(
+            illegal_emissions,
+            illegal_transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+            illegal_score=-10000.0,
+        )
+        self.assertNotEqual(decoded_illegal[1], 4)
+        self.assertTrue(allowed[decoded_illegal[0], decoded_illegal[1]])
+
+        emissions = np.zeros((3, count), dtype=np.float32)
+        emissions[0, 1] = 10.0
+        emissions[1, 0] = 5.0
+        emissions[1, 2] = 5.0
+        emissions[2, 0] = 5.0
+        emissions[2, 2] = 5.0
+        prefer_i = np.zeros((count, count), dtype=np.float32)
+        prefer_i[1, 2] = 10.0
+        prefer_i[2, 2] = 10.0
+        prefer_o = np.zeros((count, count), dtype=np.float32)
+        prefer_o[1, 0] = 10.0
+        path_i = viterbi_decode_crf(
+            emissions,
+            prefer_i,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        path_o = viterbi_decode_crf(
+            emissions,
+            prefer_o,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertNotEqual(path_i, path_o)
+        high = viterbi_decode_crf(
+            emissions,
+            prefer_i,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        low_temp = viterbi_decode_crf(
+            emissions,
+            prefer_i,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+            temperature=2.0,
+        )
+        scaled = viterbi_decode_crf(
+            emissions / 2.0,
+            prefer_i,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertEqual(low_temp, scaled)
+        self.assertEqual(high, path_i)
+
+        probing = np.zeros((1, count), dtype=np.float32)
+        probing[0, 1] = 3.0
+        p_pii = crf_marginal_pii_probs(
+            probing,
+            transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertGreater(float(p_pii[0]), 0.8)
+        self.assertEqual(
+            viterbi_decode_crf(
+                probing,
+                transitions,
+                start,
+                end,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+                labels=labels,
+                o_index=o_index,
+                threshold=0.5,
+            ),
+            [1],
+        )
+        self.assertEqual(
+            viterbi_decode_crf(
+                probing,
+                transitions,
+                start,
+                end,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+                labels=labels,
+                o_index=o_index,
+                threshold=0.99,
+            ),
+            [0],
+        )
+
+        head_cold = TypedBioCrfHead(
+            {"arch": "linear", "weight": np.zeros((count, 1)), "bias": np.zeros(count)},
+            transitions,
+            start,
+            end,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=1.0,
+            threshold=0.8,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+        )
+        head_hot = TypedBioCrfHead(
+            {"arch": "linear", "weight": np.zeros((count, 1)), "bias": np.zeros(count)},
+            transitions,
+            start,
+            end,
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            temperature=10.0,
+            threshold=0.8,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+        )
+        self.assertEqual(head_cold.decode_row(probing), [1])
+        self.assertEqual(head_hot.decode_row(probing), [0])
+        self.assertEqual(
+            head_cold.decode_row(probing, apply_temperature=False),
+            head_cold.decode_scaled_row(probing),
+        )
+
+    def test_lora_merge_into_encoder_weights(self):
+        import numpy as np
+        import torch
+
+        from pii_mask_head import apply_lora_state_to_encoder
+
+        class ToyAttention(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.query = torch.nn.Linear(4, 4)
+
+        class ToyLayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = torch.nn.Module()
+                self.attention.self = ToyAttention()
+
+        class ToyEncoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = torch.nn.Module()
+                self.encoder.layer = torch.nn.ModuleList([ToyLayer()])
+
+        model = ToyEncoder()
+        target = model.encoder.layer[0].attention.self.query
+        with torch.no_grad():
+            target.weight.copy_(torch.arange(16, dtype=torch.float32).reshape(4, 4) / 10)
+        lora_a = np.array([[0.5, -0.5, 0.0, 0.25], [0.0, 0.5, 0.5, 0.0]], dtype=np.float32)
+        lora_b = np.array(
+            [[1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [-0.5, 0.25]], dtype=np.float32
+        )
+        lora_state = {
+            "encoder.layer.0.attention.self.query.lora_a": torch.from_numpy(lora_a),
+            "encoder.layer.0.attention.self.query.lora_b": torch.from_numpy(lora_b),
+        }
+        base = target.weight.detach().numpy().copy()
+        merged_count = apply_lora_state_to_encoder(
+            model, lora_state, {"lora_rank": 2, "lora_alpha": 4.0}
+        )
+        self.assertEqual(merged_count, 1)
+        expected = base + (lora_b @ lora_a) * 2.0
+        np.testing.assert_allclose(target.weight.detach().numpy(), expected, atol=1e-6)
+        with self.assertRaises(ValueError):
+            apply_lora_state_to_encoder(
+                model,
+                {"encoder.layer.0.attention.self.query.lora_a": torch.from_numpy(lora_a)},
+                {"lora_rank": 2, "lora_alpha": 4.0},
+            )
+        with self.assertRaises(ValueError):
+            apply_lora_state_to_encoder(
+                model,
+                {"encoder.missing.lora_a": torch.from_numpy(lora_a)},
+                {"lora_rank": 2, "lora_alpha": 4.0},
+            )
+
+    def test_crf_head_normalization_and_window_fusion_config_and_env_overrides(self):
+        import torch
+
+        from pii_mask_head import TypedBioCrfHead, bio_crf_state_from_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc, ckpt = _save_tiny_bio_crf_checkpoint(
+                Path(tmp) / "cfg", head_arch="conv_mlp", seed=71
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            state = bio_crf_state_from_checkpoint(payload)
+            config = dict(
+                state["config"],
+                normalization="nfkc_zw_ws_emoji",
+                window_fusion="center_logit",
+            )
+            clear_env = {"JEVLIKE_MASK_NORMALIZATION": "", "JEVLIKE_WINDOW_FUSION": ""}
+            with patch.dict(os.environ, clear_env):
+                head = TypedBioCrfHead.from_state_dict(state, config)
+                self.assertEqual(head.normalization, "nfkc_zw_ws_emoji")
+                self.assertEqual(head.window_fusion, "center_logit")
+                self.assertEqual(
+                    serve.resolve_bio_normalization(head), "nfkc_zw_ws_emoji"
+                )
+                self.assertEqual(
+                    serve.resolve_bio_window_fusion(head), "center_logit"
+                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_MASK_NORMALIZATION": "nfkc_zw_ws",
+                        "JEVLIKE_WINDOW_FUSION": "union",
+                        "JEVLIKE_CONTEXT_TOKENS": "24",
+                    },
+                ):
+                    env_head = TypedBioCrfHead.from_state_dict(state, config)
+                    self.assertEqual(env_head.normalization, "nfkc_zw_ws")
+                    self.assertEqual(env_head.window_fusion, "union")
+                    self.assertEqual(serve.resolve_mask_context_tokens(), 24)
+            with self.assertRaises(ValueError):
+                TypedBioCrfHead.from_state_dict(
+                    state, {**config, "normalization": "bogus"}
+                )
+            with self.assertRaises(ValueError):
+                TypedBioCrfHead.from_state_dict(
+                    state, {**config, "window_fusion": "bogus"}
+                )
+
+    def test_conv_mlp_crf_emoji_center_logit_decode_and_finalize_spans(self):
+        import numpy as np
+        import torch
+
+        from pii_mask_head import TypedBioCrfHead, bio_crf_state_from_checkpoint
+        from pii_mask_norm import normalize_text_with_map
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc, ckpt = _save_tiny_bio_crf_checkpoint(
+                Path(tmp) / "e2e", head_arch="conv_mlp", seed=73
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            state = bio_crf_state_from_checkpoint(payload)
+            config = dict(
+                state["config"],
+                normalization="nfkc_zw_ws_emoji",
+                window_fusion="center_logit",
+            )
+            with patch.dict(
+                os.environ,
+                {"JEVLIKE_MASK_NORMALIZATION": "", "JEVLIKE_WINDOW_FUSION": ""},
+            ):
+                head = TypedBioCrfHead.from_state_dict(state, config)
+            self.assertEqual(head.head_arch, "conv_mlp")
+            original = "😀付 9788 2210 身份證 A123456(3)😀"
+            normalized, norm_map = normalize_text_with_map(
+                original, "nfkc_zw_ws_emoji"
+            )
+            self.assertEqual(normalized, "付 9788 2210 身份證 A123456(3)")
+            target = "9788 221"
+            start = normalized.index(target)
+            end = start + len(target)
+            logits = np.full((len(normalized), 3), -8.0, dtype=np.float32)
+            logits[:, 0] = 8.0
+            logits[start, :] = -8.0
+            logits[start, 1] = 12.0
+            logits[start + 1 : end, :] = -8.0
+            logits[start + 1 : end, 2] = 12.0
+            offsets = [(index, index + 1) for index in range(len(normalized))]
+            boundaries = [0, len(normalized) // 2, len(normalized)]
+            spans = head.decode_spans(
+                original,
+                offsets,
+                logits,
+                threshold=0.0,
+                window_starts=boundaries,
+                norm_map=norm_map,
+                norm_len=len(normalized),
+                norm_text=normalized,
+            )
+            self.assertEqual(
+                [(original[s["start"] : s["end"]], s["label"]) for s in spans],
+                [("9788 221", "model")],
+            )
+            final_spans = serve._finalize_mask_spans(original, spans)
+            raw = original.encode("utf-16-le")
+            self.assertEqual(
+                [
+                    (
+                        raw[2 * s["start"] : 2 * s["end"]].decode("utf-16-le"),
+                        s["label"],
+                    )
+                    for s in final_spans
+                ],
+                [("9788 2210", "model"), ("A123456(3)", "id")],
+            )
+
+    def test_threshold_semantics_force_o_below_differs_from_crf_marginal(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioCrfHead, bio_allowed_masks
+
+        labels = ["O", "B-X", "I-X"]
+        allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+        transitions = np.zeros((3, 3), dtype=np.float32)
+        transitions[1, 2] = 5.0
+        transitions[1, 1] = 5.0
+        transitions[2, 2] = 5.0
+        transitions[2, 1] = 5.0
+        start = np.zeros(3, dtype=np.float32)
+        end = np.zeros(3, dtype=np.float32)
+        emissions = np.array(
+            [[0.0, 10.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float32
+        )
+        weight = np.zeros((3, 1), dtype=np.float32)
+        bias = np.zeros(3, dtype=np.float32)
+
+        def make(semantics):
+            return TypedBioCrfHead(
+                {"arch": "linear", "weight": weight, "bias": bias},
+                transitions,
+                start,
+                end,
+                labels,
+                feature_mode="last",
+                feature_layers=1,
+                hidden_dim=1,
+                threshold=0.7,
+                threshold_semantics=semantics,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+            )
+
+        self.assertEqual(
+            make("force_o_below_crf_marginal").decode_scaled_row(emissions), [1, 2]
+        )
+        self.assertEqual(make("crf_marginal").decode_scaled_row(emissions), [1, 2])
+        self.assertEqual(make("force_o_below").decode_scaled_row(emissions), [1, 0])
+        with self.assertRaises(ValueError):
+            make("bogus")
+
+    def test_crf_decode_bridges_cjk_interior_whitespace_and_finalizes(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioCrfHead, bio_allowed_masks
+        from pii_mask_norm import normalize_text_with_map
+
+        labels = ["O", "B-X", "I-X"]
+        allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+        head = TypedBioCrfHead(
+            {
+                "arch": "linear",
+                "weight": np.zeros((3, 1), dtype=np.float32),
+                "bias": np.zeros(3, dtype=np.float32),
+            },
+            np.zeros((3, 3), dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=1,
+            threshold=0.0,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+        )
+        for original in ("香 港 仔", "陳 大文"):
+            with self.subTest(original=original):
+                normalized, norm_map = normalize_text_with_map(
+                    original, "nfkc_zw_ws_emoji"
+                )
+                offsets = [(index, index + 1) for index in range(len(normalized))]
+                logits = np.full((len(normalized), 3), -5.0, dtype=np.float32)
+                logits[:, 1] = 5.0
+                spans = head.decode_spans(
+                    original,
+                    offsets,
+                    logits,
+                    threshold=0.0,
+                    norm_map=norm_map,
+                    norm_len=len(normalized),
+                    norm_text=normalized,
+                    normalization="nfkc_zw_ws_emoji",
+                )
+                self.assertEqual(
+                    spans,
+                    [{"start": 0, "end": len(original), "label": "model"}],
+                )
+                final_spans = serve._finalize_mask_spans(original, spans)
+                self.assertEqual(_covered(original, final_spans), original)
+                self.assertEqual(
+                    [(span["start"], span["end"]) for span in final_spans],
+                    [(0, len(original))],
+                )
+
+    def test_from_state_dict_auto_feature_mode_reads_encoder_hidden_dim(self):
+        import torch
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            bio_crf_state_from_checkpoint,
+            resolve_bio_feature_mode,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                Path(tmp) / "auto",
+                head_arch="conv_mlp",
+                hidden_size=4,
+                feature_layers=2,
+                head_hidden_dim=5,
+                seed=79,
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            config = dict(payload["config"])
+            config.pop("feature_mode", None)
+            config["encoder_hidden_dim"] = 4
+            payload["config"] = config
+            state = bio_crf_state_from_checkpoint(payload)
+            head = TypedBioCrfHead.from_state_dict(state)
+            self.assertEqual(head.feature_mode, "concat")
+            self.assertEqual(head.hidden_dim, 4)
+            self.assertEqual(head.feature_layers, 2)
+            self.assertEqual(head.input_dim, 8)
+            self.assertEqual(head.head_hidden_dim, 5)
+            with self.assertRaises(ValueError):
+                TypedBioCrfHead.from_state_dict(state, hidden_dim=8)
+
+            legacy_config = dict(config)
+            legacy_config.pop("encoder_hidden_dim")
+            legacy_config["hidden_dim"] = 4
+            legacy_payload = dict(payload)
+            legacy_payload["config"] = legacy_config
+            legacy_state = bio_crf_state_from_checkpoint(legacy_payload)
+            legacy_head = TypedBioCrfHead.from_state_dict(legacy_state)
+            self.assertEqual(legacy_head.feature_mode, "concat")
+            self.assertEqual(legacy_head.hidden_dim, 4)
+            self.assertEqual(
+                resolve_bio_feature_mode(
+                    {"layers": 2, "encoder_hidden_dim": 4, "input_dim": 8}
+                ),
+                ("concat", 2, 4),
+            )
+            with self.assertRaises(ValueError):
+                resolve_bio_feature_mode(
+                    {
+                        "layers": 2,
+                        "encoder_hidden_dim": 4,
+                        "hidden_dim": 8,
+                        "input_dim": 8,
+                    }
+                )
+
+
+class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy or torch is not installed")
+
+    def test_checkpoint_state_extraction_and_export_head_roundtrip(self):
+        import importlib.util
+
+        import numpy as np
+        import torch
+
+        from pii_mask_head import (
+            BIO_CRF_HEAD_TYPE,
+            TypedBioCrfHead,
+            bio_crf_state_from_checkpoint,
+        )
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for head_arch in ("linear", "conv_mlp"):
+                with self.subTest(head_arch=head_arch):
+                    _enc, ckpt = _save_tiny_bio_crf_checkpoint(
+                        root / head_arch, head_arch=head_arch, seed=37
+                    )
+                    payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+                    extracted = bio_crf_state_from_checkpoint(payload)
+                    self.assertEqual(extracted["arch"], head_arch)
+                    self.assertEqual(extracted["config"]["task"], "pii_mask")
+                    self.assertEqual(extracted["transitions"].shape, (3, 3))
+                    self.assertEqual(extracted["start_transitions"].shape, (3,))
+                    self.assertEqual(extracted["end_transitions"].shape, (3,))
+                    head = TypedBioCrfHead.from_state_dict(extracted)
+                    self.assertEqual(head.head_arch, head_arch)
+                    _p, loaded_config, head_state = exporter.validate_checkpoint(ckpt)
+                    self.assertTrue(exporter._is_bio_crf_config(loaded_config))
+                    cache = root / f"cache-{head_arch}"
+                    npz_path, json_path, exported = exporter.export_head(
+                        cache, ckpt, loaded_config, head_state
+                    )
+                    self.assertTrue(exported)
+                    with np.load(npz_path) as arrays:
+                        self.assertIn("transitions", arrays.files)
+                        self.assertIn("start_transitions", arrays.files)
+                        self.assertIn("end_transitions", arrays.files)
+                        self.assertIn("allowed_transitions", arrays.files)
+                        if head_arch == "linear":
+                            self.assertIn("weight", arrays.files)
+                            self.assertIn("bias", arrays.files)
+                        else:
+                            self.assertEqual(arrays["conv_weight"].shape, (5, 3))
+                            self.assertIn("proj_in_weight", arrays.files)
+                    meta = json.loads(json_path.read_text(encoding="utf-8"))
+                    self.assertEqual(meta["format_version"], 1)
+                    self.assertEqual(meta["head_type"], BIO_CRF_HEAD_TYPE)
+                    self.assertEqual(meta["head_arch"], head_arch)
+                    self.assertEqual(meta["labels"], ["O", "B-X", "I-X"])
+                    self.assertEqual(meta["temperature"], 1.25)
+                    self.assertEqual(meta["threshold"], 0.25)
+                    self.assertEqual(meta["hidden_size"], 4)
+                    self.assertEqual(meta["input_dim"], 8)
+                    self.assertEqual(meta["feature_mode"], "concat")
+                    self.assertEqual(meta["feature_layers"], 2)
+                    self.assertEqual(meta["normalization"], head.normalization)
+                    self.assertEqual(meta["window_fusion"], head.window_fusion)
+                    _npz2, _json2, exported2 = exporter.export_head(
+                        cache, ckpt, loaded_config, head_state
+                    )
+                    self.assertFalse(exported2)
+                    _npz3, _json3, exported3 = exporter.export_head(
+                        cache, ckpt, loaded_config, head_state, force=True
+                    )
+                    self.assertTrue(exported3)
+
+    def test_load_onnx_runtime_reads_bio_crf_cache_without_torch(self):
+        import builtins
+        import types
+
+        import numpy as np
+
+        class FakeOutput:
+            def __init__(self, name):
+                self.name = name
+                self.shape = ("batch", "seq", 4)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                self.session = True
+
+            def get_outputs(self):
+                return [
+                    FakeOutput("hidden_state_0"),
+                    FakeOutput("hidden_state_1"),
+                ]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+
+        from pii_mask_head import (
+            BIO_CRF_HEAD_TYPE,
+            TypedBioCrfHead,
+            bio_allowed_masks,
+        )
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-crf-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 4,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                labels = ["O", "B-X", "I-X"]
+                allowed, start_allowed, o_index = bio_allowed_masks(labels)
+                np.savez(
+                    head_npz,
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
+                    transitions=np.zeros((3, 3), dtype=np.float32),
+                    start_transitions=np.zeros((3,), dtype=np.float32),
+                    end_transitions=np.zeros((3,), dtype=np.float32),
+                    allowed_transitions=allowed.astype(np.uint8),
+                    allowed_start=start_allowed.astype(np.uint8),
+                    illegal_score=np.float32(-10000.0),
+                    o_index=np.int64(o_index),
+                )
+                config = {
+                    "task": "pii_mask",
+                    "head_type": "bio_lora_crf",
+                    "head_arch": "linear",
+                    "feature_mode": "concat",
+                    "feature_layers": 2,
+                    "input_dim": 8,
+                    "labels": labels,
+                    "normalization": "nfkc_zw_ws",
+                    "threshold_semantics": "force_o_below_crf_marginal",
+                    "temperature": 1.2,
+                    "mask_threshold": 0.05,
+                    "context_tokens": 12,
+                }
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "head_type": BIO_CRF_HEAD_TYPE,
+                            "head_arch": "linear",
+                            "hidden_size": 4,
+                            "input_dim": 8,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "config": config,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"JEVLIKE_ONNX_CACHE_DIR": str(cache), "JEVLIKE_ENCODER": encoder_id},
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+                self.assertIsInstance(runtime["head"], TypedBioCrfHead)
+                self.assertEqual(runtime["head"].head_arch, "linear")
+                self.assertEqual(runtime["head"].feature_mode, "concat")
+                self.assertEqual(runtime["head"].feature_layers, 2)
+                self.assertEqual(runtime["head"].labels, labels)
+                self.assertEqual(runtime["temperature"], 1.2)
+                self.assertEqual(runtime["threshold"], 0.05)
+                self.assertEqual(
+                    runtime["encoder"].output_names,
+                    ["hidden_state_0", "hidden_state_1"],
+                )
+                decode = runtime["head"].decode_row(
+                    np.array([[0.0, 40.0, 0.0], [0.0, 0.0, 40.0]], dtype=np.float32)
+                )
+                self.assertEqual(decode, [1, 2])
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_onnx_batch_path_decodes_bio_crf_spans_without_torch(self):
+        import builtins
+
+        import numpy as np
+
+        from pii_mask_head import TypedBioCrfHead, bio_allowed_masks
+
+        class FakeSession:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, _outputs, inputs):
+                self.calls += 1
+                ids = inputs["input_ids"]
+                hidden = ids.astype(np.float32)[..., None] + np.arange(8, dtype=np.float32)
+                return [hidden]
+
+        labels = ["O", "B-PHONE", "I-PHONE", "B-NAME", "I-NAME"]
+        allowed, start_allowed, o_index = bio_allowed_masks(labels)
+        weight = np.zeros((len(labels), 8), dtype=np.float32)
+        bias = np.full((len(labels),), -10.0, dtype=np.float32)
+        bias[o_index] = 0.0
+        bias[labels.index("B-NAME")] = 40.0
+        bias[labels.index("I-NAME")] = 40.0
+        transitions = np.zeros((len(labels), len(labels)), dtype=np.float32)
+        transitions[labels.index("B-NAME"), labels.index("I-NAME")] = 10.0
+        head = TypedBioCrfHead(
+            {"arch": "linear", "weight": weight, "bias": bias},
+            transitions,
+            np.zeros(len(labels), dtype=np.float32),
+            np.zeros(len(labels), dtype=np.float32),
+            labels,
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=8,
+            threshold=0.0,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+        )
+        session = FakeSession()
+        tokenizer = _MockFastTokenizer()
+        runtime = {
+            "_ENCODER": serve._OnnxEncoderAdapter(session),
+            "_TOKENIZER": tokenizer,
+            "_DEVICE": "cpu",
+            "_MASK_HEAD": head,
+            "_MASK_CFG": {"context_tokens": 96},
+            "_MASK_THRESHOLD": 0.0,
+            "_MASK_OPTION_CACHE": None,
+        }
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            patch.multiple(serve, **runtime),
+            patch.object(builtins, "__import__", side_effect=no_torch_import),
+        ):
+            rows = serve.mask_payload(["我叫阿明", ""])["messages"]
+        self.assertTrue(any(rows[0]["spans"]))
+        self.assertEqual(rows[1]["spans"], [])
+        self.assertGreaterEqual(session.calls, 1)
+
+    def test_conv_mlp_bio_crf_onnx_matches_torch_and_survives_window_batches(self):
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+            import transformers  # noqa: F401
+            import jevlike.model  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
+
+        from pii_mask_head import TypedBioCrfHead
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rows = ["我叫阿明", "", "電話91234567", "你" * 110 + "阿明"]
+                enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                    root / "conv", head_arch="conv_mlp", seed=51
+                )
+                cache = root / "cache"
+                base_env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                with patch.dict(os.environ, dict(base_env, JEVLIKE_BACKEND="torch")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "torch")
+                    self.assertIsInstance(serve._MASK_HEAD, TypedBioCrfHead)
+                    self.assertEqual(serve._MASK_HEAD.head_arch, "conv_mlp")
+                    torch_spans = serve.model_mask_spans_batch(rows)
+                with patch.dict(os.environ, dict(base_env, JEVLIKE_BACKEND="onnx")):
+                    serve.load_runtime()
+                    self.assertEqual(serve._BACKEND, "onnx")
+                    self.assertIsInstance(serve._MASK_HEAD, TypedBioCrfHead)
+                    self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
+                    onnx_spans = serve.model_mask_spans_batch(rows)
+                    single_spans = [serve.model_mask_spans(row) for row in rows]
+                self.assertEqual(onnx_spans, torch_spans)
+                self.assertEqual(single_spans, torch_spans)
+                self.assertEqual(onnx_spans[1], [])
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_lora_checkpoint_export_route_isolates_encoder_cache(self):
+        import importlib.util
+
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_lora_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lora_state = {
+                "encoder.layer.0.attention.self.query.lora_a": torch.randn(2, 4) * 0.1,
+                "encoder.layer.0.attention.self.query.lora_b": torch.randn(4, 2) * 0.1,
+            }
+            enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "lora",
+                head_arch="linear",
+                seed=67,
+                lora_state=lora_state,
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            payload["config"].update(
+                {
+                    "lora_rank": 2,
+                    "lora_alpha": 4.0,
+                    "base_encoder": str(enc_dir),
+                }
+            )
+            torch.save(payload, ckpt)
+            fake_enc_dir = root / "fake-encoder"
+            fake_enc_dir.mkdir()
+            (fake_enc_dir / "tokenizer_meta.json").write_text(
+                json.dumps({"format_version": 1, "hidden_size": 4}), encoding="utf-8"
+            )
+            captured = {}
+
+            def fake_export_encoder(
+                cache_dir,
+                encoder_id,
+                force,
+                *,
+                feature_mode,
+                feature_layers,
+                input_dim,
+                source_encoder_id=None,
+                lora_state=None,
+                lora_config=None,
+            ):
+                captured.update(
+                    {
+                        "encoder_id": encoder_id,
+                        "source_encoder_id": source_encoder_id,
+                        "lora_state": lora_state,
+                        "lora_config": lora_config,
+                        "feature_layers": feature_layers,
+                        "input_dim": input_dim,
+                    }
+                )
+                return fake_enc_dir, True
+
+            def fake_export_head(
+                cache_dir,
+                checkpoint,
+                config,
+                head_state,
+                force=False,
+                hidden_dim=None,
+                encoder_cache_id=None,
+            ):
+                captured["head_encoder_cache_id"] = encoder_cache_id
+                captured["head_hidden_dim"] = hidden_dim
+                return root / "head.npz", root / "head.json", True
+
+            with (
+                patch.object(exporter, "export_encoder", side_effect=fake_export_encoder),
+                patch.object(exporter, "export_head", side_effect=fake_export_head),
+            ):
+                summary = exporter.export_all(ckpt, root / "cache")
+            self.assertEqual(summary["encoder_id"], str(enc_dir))
+            self.assertIn("#lora:", captured["encoder_id"])
+            self.assertEqual(summary["encoder_cache_id"], captured["encoder_id"])
+            self.assertEqual(captured["source_encoder_id"], str(enc_dir))
+            self.assertEqual(set(captured["lora_state"]), set(lora_state))
+            self.assertEqual(captured["head_encoder_cache_id"], captured["encoder_id"])
+            self.assertEqual(captured["head_hidden_dim"], 4)
+            self.assertEqual(captured["feature_layers"], 2)
+            self.assertEqual(captured["input_dim"], 8)
+
+    def test_lora_cache_key_changes_with_lora_alpha(self):
+        import importlib.util
+
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_lora_alpha_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lora_state = {
+                "encoder.layer.0.attention.self.query.lora_a": torch.randn(2, 4) * 0.1,
+                "encoder.layer.0.attention.self.query.lora_b": torch.randn(4, 2) * 0.1,
+            }
+            enc_dir, base_ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "lora",
+                head_arch="linear",
+                seed=91,
+                lora_state=lora_state,
+            )
+            base_payload = torch.load(base_ckpt, map_location="cpu", weights_only=True)
+            fake_enc_dir = root / "fake-encoder"
+            fake_enc_dir.mkdir()
+            (fake_enc_dir / "tokenizer_meta.json").write_text(
+                json.dumps({"format_version": 1, "hidden_size": 4}),
+                encoding="utf-8",
+            )
+            cache_ids = {}
+            digests = {}
+            for alpha in (4.0, 8.0):
+                payload = dict(base_payload)
+                config = dict(base_payload["config"])
+                config.update(
+                    {
+                        "lora_rank": 2,
+                        "lora_alpha": alpha,
+                        "base_encoder": str(enc_dir),
+                    }
+                )
+                payload["config"] = config
+                ckpt = root / f"lora-alpha-{alpha}.pt"
+                torch.save(payload, ckpt)
+                captured = {}
+
+                def fake_export_encoder(
+                    cache_dir,
+                    encoder_id,
+                    force,
+                    *,
+                    feature_mode,
+                    feature_layers,
+                    input_dim,
+                    source_encoder_id=None,
+                    lora_state=None,
+                    lora_config=None,
+                    captured=captured,
+                ):
+                    captured["encoder_id"] = encoder_id
+                    return fake_enc_dir, True
+
+                def fake_export_head(
+                    cache_dir,
+                    checkpoint,
+                    config,
+                    head_state,
+                    force=False,
+                    hidden_dim=None,
+                    encoder_cache_id=None,
+                ):
+                    return root / "head.npz", root / "head.json", True
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"JEVLIKE_ENCODER": "", "JEVLIKE_HF_MODEL": ""},
+                    ),
+                    patch.object(
+                        exporter, "export_encoder", side_effect=fake_export_encoder
+                    ),
+                    patch.object(
+                        exporter, "export_head", side_effect=fake_export_head
+                    ),
+                ):
+                    summary = exporter.export_all(ckpt, root / f"cache-{alpha}")
+                cache_ids[alpha] = summary["encoder_cache_id"]
+                digests[alpha] = exporter._lora_state_digest(
+                    lora_state, {"lora_rank": 2, "lora_alpha": alpha}
+                )
+                self.assertEqual(summary["encoder_cache_id"], captured["encoder_id"])
+            self.assertNotEqual(cache_ids[4.0], cache_ids[8.0])
+            self.assertTrue(cache_ids[4.0].startswith(f"{enc_dir}#lora:"))
+            self.assertTrue(cache_ids[8.0].startswith(f"{enc_dir}#lora:"))
+            self.assertNotEqual(digests[4.0], digests[8.0])
+
+    def test_prebuilt_lora_onnx_cache_loads_with_base_encoder_without_export(self):
+        import builtins
+        import types
+
+        import numpy as np
+
+        class FakeOutput:
+            def __init__(self, name):
+                self.name = name
+                self.shape = ("batch", "seq", 4)
+
+        class FakeSession:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def get_outputs(self):
+                return [FakeOutput("hidden_state_0"), FakeOutput("hidden_state_1")]
+
+        class FakeSessionOptions:
+            def add_session_config_entry(self, *_args):
+                pass
+
+        ort_stub = types.ModuleType("onnxruntime")
+        ort_stub.SessionOptions = FakeSessionOptions
+        ort_stub.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+        ort_stub.InferenceSession = FakeSession
+
+        from pii_mask_head import bio_allowed_masks
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = ort_stub
+        real_import = builtins.__import__
+
+        def no_torch_import(name, *args, **kwargs):
+            if name.split(".", 1)[0] == "torch":
+                raise AssertionError("ONNX path imported torch")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                base_encoder = str(root / "base-encoder")
+                other_encoder = str(root / "hf-encoder")
+                cache_id = f"{base_encoder}#lora:deadbeef12345678"
+                ckpt = root / "head.pt"
+                ckpt.write_bytes(b"fake-lora-crf-checkpoint")
+                cache = root / "onnx-cache"
+                enc_dir = serve._encoder_cache_dir(cache, cache_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "encoder.onnx.data").write_bytes(b"data")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": cache_id,
+                            "source_encoder_id": base_encoder,
+                            "encoder_fingerprint": None,
+                            "encoder_is_local": False,
+                            "hidden_size": 4,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                            "lora_state_digest": "deadbeef12345678",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                labels = ["O", "B-X", "I-X"]
+                allowed, start_allowed, o_index = bio_allowed_masks(labels)
+                np.savez(
+                    head_npz,
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
+                    transitions=np.zeros((3, 3), dtype=np.float32),
+                    start_transitions=np.zeros((3,), dtype=np.float32),
+                    end_transitions=np.zeros((3,), dtype=np.float32),
+                    allowed_transitions=allowed.astype(np.uint8),
+                    allowed_start=start_allowed.astype(np.uint8),
+                    illegal_score=np.float32(-10000.0),
+                    o_index=np.int64(o_index),
+                )
+                config = {
+                    "task": "pii_mask",
+                    "head_type": "bio_lora_crf",
+                    "head_arch": "linear",
+                    "feature_mode": "concat",
+                    "feature_layers": 2,
+                    "input_dim": 8,
+                    "encoder_hidden_dim": 4,
+                    "labels": labels,
+                    "normalization": "nfkc_zw_ws",
+                    "threshold_semantics": "force_o_below_crf_marginal",
+                    "temperature": 1.2,
+                    "mask_threshold": 0.05,
+                    "context_tokens": 12,
+                    "base_encoder": base_encoder,
+                    "hf_model": other_encoder,
+                    "lora_rank": 2,
+                    "lora_alpha": 4.0,
+                }
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "head_type": "bio_lora_crf_v1",
+                            "head_arch": "linear",
+                            "hidden_size": 4,
+                            "encoder_hidden_dim": 4,
+                            "input_dim": 8,
+                            "feature_mode": "concat",
+                            "feature_layers": 2,
+                            "encoder_cache_id": cache_id,
+                            "config": config,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                valid_calls = []
+
+                def fake_valid(directory, encoder_id, **kwargs):
+                    valid_calls.append(
+                        {
+                            "directory": Path(directory),
+                            "encoder_id": encoder_id,
+                            **kwargs,
+                        }
+                    )
+                    return True
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": "",
+                            "JEVLIKE_HF_MODEL": "",
+                        },
+                    ),
+                    patch.object(
+                        serve, "_onnx_encoder_cache_valid", side_effect=fake_valid
+                    ),
+                    patch.object(
+                        serve,
+                        "_run_onnx_export",
+                        side_effect=AssertionError(
+                            "prebuilt LoRA cache must not export"
+                        ),
+                    ),
+                    patch.object(builtins, "__import__", side_effect=no_torch_import),
+                    patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
+                ):
+                    runtime = serve._load_onnx_runtime(ckpt, 1)
+            self.assertEqual(runtime["encoder_id"], base_encoder)
+            self.assertEqual(runtime["head"].feature_mode, "concat")
+            self.assertTrue(valid_calls)
+            for call in valid_calls:
+                self.assertEqual(call["encoder_id"], cache_id)
+                self.assertEqual(call["source_encoder_id"], base_encoder)
+                self.assertEqual(call["directory"], enc_dir)
+            with patch.dict(
+                os.environ,
+                {"JEVLIKE_ENCODER": other_encoder, "JEVLIKE_HF_MODEL": ""},
+            ):
+                self.assertEqual(
+                    serve._resolve_onnx_encoder_source(
+                        config, {"encoder_cache_id": cache_id}
+                    ),
+                    other_encoder,
+                )
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
+
+    def test_torch_runtime_accepts_per_class_temperature_list_for_bio_crf(self):
+        import numpy as np
+        import torch
+
+        from pii_mask_head import TypedBioCrfHead
+
+        saved = _save_serve_globals()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                    root / "torch-temp",
+                    head_arch="conv_mlp",
+                    seed=93,
+                    temperature=[1.0, 2.0, 4.0],
+                )
+                payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+                self.assertEqual(payload["config"]["temperature"], [1.0, 2.0, 4.0])
+                env = {
+                    "JEVLIKE_MASK_CKPT": str(ckpt),
+                    "JEVLIKE_ENCODER": str(enc_dir),
+                    "JEVLIKE_BACKEND": "torch",
+                    "JEVLIKE_DEVICE": "cpu",
+                }
+                with patch.dict(os.environ, env):
+                    serve.load_runtime()
+                self.assertEqual(serve._BACKEND, "torch")
+                self.assertIsInstance(serve._MASK_HEAD, TypedBioCrfHead)
+                self.assertEqual(serve._MASK_HEAD.temperature, [1.0, 2.0, 4.0])
+                np.testing.assert_allclose(
+                    serve._MASK_HEAD.temperature_vector, [1.0, 2.0, 4.0]
+                )
+                self.assertEqual(serve._MASK_TEMPERATURE, [1.0, 2.0, 4.0])
+        finally:
+            _restore_serve_globals(saved)
+
+    def test_export_all_auto_feature_mode_matches_encoder_and_head_cache(self):
+        import importlib.util
+
+        import torch
+
+        from pii_mask_head import resolve_bio_feature_mode
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_crf_auto_mode_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _enc_dir, ckpt = _save_tiny_bio_crf_checkpoint(
+                root / "auto-export",
+                head_arch="conv_mlp",
+                hidden_size=4,
+                feature_layers=2,
+                seed=83,
+            )
+            payload = torch.load(ckpt, map_location="cpu", weights_only=True)
+            config = dict(payload["config"])
+            config.pop("feature_mode", None)
+            config.pop("encoder_hidden_dim", None)
+            config["input_dim"] = 8
+            config["feature_layers"] = 2
+            payload["config"] = config
+            torch.save(payload, ckpt)
+            fake_enc_dir = root / "fake-encoder"
+            fake_enc_dir.mkdir()
+            captured = {}
+
+            def fake_export_encoder(
+                cache_dir,
+                encoder_id,
+                force,
+                *,
+                feature_mode,
+                feature_layers,
+                input_dim,
+                source_encoder_id=None,
+                lora_state=None,
+                lora_config=None,
+            ):
+                mode, layers, _hidden = resolve_bio_feature_mode(
+                    {
+                        "feature_mode": feature_mode,
+                        "feature_layers": feature_layers,
+                        "input_dim": input_dim,
+                    },
+                    input_dim=input_dim,
+                    hidden_dim=4,
+                )
+                captured.update(
+                    {
+                        "feature_mode": feature_mode,
+                        "resolved_mode": mode,
+                        "feature_layers": layers,
+                    }
+                )
+                meta = {
+                    "format_version": 1,
+                    "encoder_id": encoder_id,
+                    "encoder_fingerprint": None,
+                    "encoder_is_local": False,
+                    "hidden_size": 4,
+                    "pad_token_id": 0,
+                    "padding_side": "right",
+                }
+                if mode == "concat":
+                    meta["feature_mode"] = "concat"
+                    meta["feature_layers"] = layers
+                (fake_enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(meta), encoding="utf-8"
+                )
+                return fake_enc_dir, True
+
+            with patch.object(
+                exporter, "export_encoder", side_effect=fake_export_encoder
+            ):
+                summary = exporter.export_all(ckpt, root / "cache")
+            self.assertEqual(captured["feature_mode"], "auto")
+            self.assertEqual(captured["resolved_mode"], "concat")
+            self.assertEqual(captured["feature_layers"], 2)
+            encoder_meta = json.loads(
+                (fake_enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8")
+            )
+            head_meta = json.loads(
+                Path(summary["head_json"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(encoder_meta.get("feature_mode"), "concat")
+            self.assertEqual(head_meta["feature_mode"], "concat")
+            self.assertEqual(head_meta["feature_layers"], 2)
+            self.assertEqual(head_meta["hidden_size"], 4)
+            self.assertEqual(head_meta["encoder_hidden_dim"], 4)
+
+    def test_bio_lora_crf_conv_mlp_checkpoint_compatibility(self):
+        import torch
+
+        from pii_mask_head import (
+            BIO_LABELS,
+            TypedBioCrfHead,
+            bio_allowed_masks,
+            bio_crf_state_from_checkpoint,
+        )
+
+        labels = list(BIO_LABELS)
+        count = len(labels)
+        encoder_hidden = 768
+        feature_layers = 4
+        input_dim = encoder_hidden * feature_layers
+        head_hidden = 8
+        kernel_size = 3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "conv_crf_v2cache.pt"
+            allowed, start_allowed, _o_index = bio_allowed_masks(labels)
+            generator = torch.Generator().manual_seed(17)
+
+            def randn(*shape, scale=0.02):
+                return torch.randn(*shape, generator=generator) * scale
+
+            state_dict = {
+                "head.norm.weight": torch.ones(input_dim, dtype=torch.float32),
+                "head.norm.bias": torch.zeros(input_dim, dtype=torch.float32),
+                "head.proj_in.weight": randn(head_hidden, input_dim),
+                "head.proj_in.bias": torch.zeros(head_hidden, dtype=torch.float32),
+                "head.conv.weight": randn(head_hidden, 1, kernel_size),
+                "head.conv.bias": torch.zeros(head_hidden, dtype=torch.float32),
+                "head.proj_out.weight": randn(count, head_hidden),
+                "head.proj_out.bias": torch.zeros(count, dtype=torch.float32),
+                "crf.transitions": randn(count, count, scale=0.05),
+                "crf.start_transitions": randn(count, scale=0.05),
+                "crf.end_transitions": randn(count, scale=0.05),
+                "crf.allowed_transitions": torch.as_tensor(allowed),
+                "crf.allowed_start": torch.as_tensor(start_allowed),
+            }
+            config = {
+                "task": "pii_mask",
+                "head_type": "bio_lora_crf",
+                "head_arch": "conv_mlp",
+                "feature_mode": "concat",
+                "feature_layers": feature_layers,
+                "encoder_hidden_dim": encoder_hidden,
+                "head_hidden_dim": head_hidden,
+                "input_dim": input_dim,
+                "head_kernel_size": kernel_size,
+                "head_layer_norm_eps": 1e-5,
+                "feature_layer_norm_eps": 1e-5,
+                "labels": labels,
+                "normalization": "nfkc_zw_ws",
+                "threshold_semantics": "force_o_below_crf_marginal",
+                "temperature": 2.1045,
+                "mask_threshold": 0.25,
+                "illegal_score": -10000.0,
+                "context_tokens": 96,
+                "per_window_decode": True,
+            }
+            torch.save(
+                {
+                    "format": "bio_lora_crf_v1",
+                    "task": "pii_mask",
+                    "head_type": "bio_lora_crf",
+                    "config": config,
+                    "state_dict": state_dict,
+                },
+                checkpoint,
+            )
+            payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            state = bio_crf_state_from_checkpoint(payload)
+            head = TypedBioCrfHead.from_state_dict(state)
+        self.assertEqual(head.head_arch, "conv_mlp")
+        self.assertEqual(head.input_dim, 3072)
+        self.assertEqual(head.hidden_dim, 768)
+        self.assertEqual(head.feature_mode, "concat")
+        self.assertEqual(head.feature_layers, 4)
+        self.assertEqual(head.temperature, 2.1045)
+        self.assertEqual(head.threshold, 0.25)
+        self.assertEqual(head.labels[0], "O")
+        rng = __import__("numpy").random.default_rng(3)
+        raw = rng.normal(size=(1, 4, 3072)).astype("float32")
+        logits = head.logits(raw)
+        self.assertEqual(logits.shape, (1, 4, 23))
+        self.assertTrue(bool(__import__("numpy").isfinite(logits).all()))
+        self.assertEqual(len(head.decode_row(logits[0])), 4)
+
+
+
+class PythonWorkerOptimizationParityTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+    def test_gelu_and_layernorm_inplace_helpers_are_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            _gelu_numpy,
+            _gelu_numpy_inplace,
+            _layernorm_numpy,
+            _layernorm_numpy_inplace,
+        )
+
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(3, 5, 17)) * 4.0
+        original = x.copy()
+        expected = _gelu_numpy(x)
+        self.assertTrue(np.array_equal(x, original))
+        actual = _gelu_numpy_inplace(x.astype(np.float64).copy())
+        self.assertTrue(np.array_equal(expected, actual))
+        edge = np.array(
+            [-np.inf, -1.0, 0.0, 1.0, np.inf, np.nan], dtype=np.float64
+        )
+        with np.errstate(invalid="ignore"):
+            self.assertTrue(
+                np.array_equal(
+                    _gelu_numpy(edge),
+                    _gelu_numpy_inplace(edge.copy()),
+                    equal_nan=True,
+                )
+            )
+
+        weight = rng.normal(size=17)
+        bias = rng.normal(size=17)
+        expected_norm = _layernorm_numpy(x, weight, bias, 1e-5)
+        actual_norm = _layernorm_numpy_inplace(
+            x.astype(np.float64).copy(), weight, bias, 1e-5
+        )
+        self.assertTrue(np.array_equal(expected_norm, actual_norm))
+
+    def test_gelu_helpers_support_scalar_and_zero_d_inputs(self):
+        import math
+
+        import numpy as np
+
+        from pii_mask_head import _gelu_numpy, _gelu_numpy_inplace
+
+        for value in (0.5, np.float64(-1.25), np.array(0.5)):
+            expected = 0.5 * float(np.asarray(value)) * (
+                1.0 + math.erf(float(np.asarray(value)) / math.sqrt(2.0))
+            )
+            with self.subTest(value=repr(value)):
+                self.assertAlmostEqual(float(_gelu_numpy(value)), expected, places=12)
+                self.assertAlmostEqual(
+                    float(_gelu_numpy_inplace(value)), expected, places=12
+                )
+
+    def test_numpy_erf_fallback_is_vectorized_and_matches_math_erf(self):
+        import builtins
+        import math as math_module
+
+        import numpy as np
+
+        import pii_mask_head
+
+        saved_erf = pii_mask_head._ERF_FUNC
+        real_import = builtins.__import__
+
+        def no_scipy_import(name, *args, **kwargs):
+            if name == "scipy" or name.startswith("scipy."):
+                raise ImportError("scipy unavailable for fallback test")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            pii_mask_head._ERF_FUNC = None
+            with patch.object(builtins, "__import__", side_effect=no_scipy_import):
+                erf_func = pii_mask_head._resolve_erf()
+            self.assertIs(erf_func, pii_mask_head._erf_numpy)
+            values = np.linspace(-10.0, 10.0, 20001, dtype=np.float64)
+            expected = np.fromiter(
+                (math_module.erf(float(value)) for value in values),
+                dtype=np.float64,
+                count=values.size,
+            )
+            actual = np.asarray(erf_func(values), dtype=np.float64)
+            max_error = float(np.max(np.abs(actual - expected)))
+            self.assertLess(max_error, 1e-14)
+
+            edges = np.array(
+                [-np.inf, -6.0, 0.0, 6.0, np.inf, np.nan], dtype=np.float64
+            )
+            edge_actual = np.asarray(erf_func(edges), dtype=np.float64)
+            edge_expected = np.array(
+                [math_module.erf(float(value)) for value in edges[:-1]] + [np.nan],
+                dtype=np.float64,
+            )
+            with np.errstate(invalid="ignore"):
+                self.assertTrue(
+                    np.array_equal(edge_actual, edge_expected, equal_nan=True)
+                )
+            scalar = pii_mask_head._gelu_numpy(0.5)
+            expected_scalar = 0.5 * 0.5 * (
+                1.0 + math_module.erf(0.5 / math_module.sqrt(2.0))
+            )
+            self.assertAlmostEqual(float(scalar), expected_scalar, places=12)
+        finally:
+            pii_mask_head._ERF_FUNC = saved_erf
+
+    def test_logsumexp_step_inplace_matches_reference_axes_and_nonfinite(self):
+        import numpy as np
+
+        from pii_mask_head import _logsumexp_numpy, _logsumexp_step_inplace
+
+        rng = np.random.default_rng(11)
+        base = rng.normal(size=(7, 7)) * 3.0
+        for axis in (0, 1):
+            expected = _logsumexp_numpy(base, axis=axis)
+            buffer = base.copy()
+            out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(buffer, axis, out)
+            self.assertTrue(np.array_equal(expected, out))
+
+            edge = base.copy()
+            edge[0, 0] = np.nan
+            edge[1, 2] = np.inf
+            edge[2, 1] = -np.inf
+            expected_edge = _logsumexp_numpy(edge, axis=axis)
+            edge_buffer = edge.copy()
+            edge_out = np.empty(7, dtype=np.float64)
+            _logsumexp_step_inplace(edge_buffer, axis, edge_out)
+            self.assertTrue(
+                np.array_equal(expected_edge, edge_out, equal_nan=True)
+            )
+
+    def test_crf_head_cached_matrices_match_public_crf_bit_exact(self):
+        import numpy as np
+
+        from pii_mask_head import (
+            TypedBioCrfHead,
+            _effective_crf_matrices,
+            bio_allowed_masks,
+            crf_marginal_pii_probs,
+            viterbi_decode_crf,
+        )
+
+        labels = ["O", "B-X", "I-X", "B-Y", "I-Y"]
+        count = len(labels)
+        allowed, start_allowed, o_index = bio_allowed_masks(labels)
+        allowed = allowed.copy()
+        allowed[1, 4] = True
+        rng = np.random.default_rng(19)
+        transitions = (rng.normal(size=(count, count)) * 0.4).astype(np.float32)
+        start = (rng.normal(size=count) * 0.2).astype(np.float32)
+        end = (rng.normal(size=count) * 0.2).astype(np.float32)
+        weight = (rng.normal(size=(count, 2)) * 0.3).astype(np.float32)
+        bias = (rng.normal(size=count) * 0.1).astype(np.float32)
+        emissions = (rng.normal(size=(6, count)) * 2.0).astype(np.float32)
+
+        def make_head(semantics):
+            return TypedBioCrfHead(
+                {"arch": "linear", "weight": weight, "bias": bias},
+                transitions,
+                start,
+                end,
+                labels,
+                feature_mode="last",
+                feature_layers=1,
+                hidden_dim=2,
+                threshold=0.45,
+                threshold_semantics=semantics,
+                allowed_transitions=allowed,
+                allowed_start=start_allowed,
+                illegal_score=-10000.0,
+            )
+
+        head = make_head("force_o_below_crf_marginal")
+        expected_matrices = _effective_crf_matrices(
+            count,
+            transitions,
+            start,
+            end,
+            allowed,
+            start_allowed,
+            -10000.0,
+            labels,
+        )
+        self.assertTrue(
+            np.array_equal(head._crf_transitions_eff, expected_matrices[0])
+        )
+        self.assertTrue(np.array_equal(head._crf_start_eff, expected_matrices[1]))
+        self.assertTrue(np.array_equal(head._crf_end_eff, expected_matrices[2]))
+
+        for semantics in (
+            "force_o_below_crf_marginal",
+            "crf_marginal",
+            "force_o_below",
+        ):
+            head = make_head(semantics)
+            snapshot = emissions.copy()
+            actual = head.decode_scaled_row(emissions)
+            self.assertTrue(np.array_equal(emissions, snapshot))
+            if semantics == "force_o_below":
+                values = np.asarray(emissions, dtype=np.float64)
+                shifted = values - values.max(axis=1, keepdims=True)
+                exp_values = np.exp(shifted)
+                probabilities = exp_values / np.maximum(
+                    exp_values.sum(axis=1, keepdims=True), 1e-300
+                )
+                p_pii_force = 1.0 - probabilities[:, o_index]
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    force_o_mask=p_pii_force < 0.45,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=None,
+                )
+            else:
+                expected = viterbi_decode_crf(
+                    emissions,
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    o_index=o_index,
+                    labels=labels,
+                    temperature=1.0,
+                    threshold=0.45,
+                )
+            self.assertEqual(actual, expected)
+
+        public_probs = crf_marginal_pii_probs(
+            emissions,
+            transitions,
+            start,
+            end,
+            allowed_transitions=allowed,
+            allowed_start=start_allowed,
+            illegal_score=-10000.0,
+            labels=labels,
+            o_index=o_index,
+        )
+        self.assertTrue(
+            np.array_equal(
+                head.pii_probs(emissions, apply_temperature=False),
+                public_probs,
+            )
+        )
+        batched = np.stack([emissions, emissions[::-1]], axis=0)
+        batched_probs = head.pii_probs(batched, apply_temperature=False)
+        self.assertTrue(
+            np.array_equal(batched_probs[0], public_probs)
+        )
+        self.assertTrue(
+            np.array_equal(
+                batched_probs[1],
+                crf_marginal_pii_probs(
+                    emissions[::-1],
+                    transitions,
+                    start,
+                    end,
+                    allowed_transitions=allowed,
+                    allowed_start=start_allowed,
+                    illegal_score=-10000.0,
+                    labels=labels,
+                    o_index=o_index,
+                ),
+            )
+        )
+
+    def test_normalize_text_sanitized_helper_parity_and_single_sanitize(self):
+        import pii_mask_norm
+        from pii_mask_norm import (
+            _normalize_text_with_map_sanitized,
+            normalize_text_with_map,
+            sanitize_surrogates,
+        )
+
+        texts = (
+            "a\ud800b😀電話 ９１２３４５６７",
+            "",
+            "我 個 手 機\u200b係",
+            "ｱｲｳ ＡＢＣ！",
+        )
+        for mode in ("none", "nfkc_zw_ws", "nfkc_zw_ws_emoji"):
+            for text in texts:
+                safe = sanitize_surrogates(text)
+                expected = normalize_text_with_map(safe, mode)
+                self.assertEqual(
+                    _normalize_text_with_map_sanitized(safe, mode), expected
+                )
+                if mode != "none":
+                    self.assertEqual(
+                        normalize_text_with_map(text, mode), expected
+                    )
+
+        with patch.object(
+            pii_mask_norm,
+            "sanitize_surrogates",
+            wraps=pii_mask_norm.sanitize_surrogates,
+        ) as spy:
+            safe_text, normalized, mapping = serve._bio_normalize_text(
+                "電話\ud800😀", "nfkc_zw_ws_emoji"
+            )
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(safe_text, "電話\ufffd😀")
+        self.assertEqual(
+            (normalized, mapping),
+            normalize_text_with_map(safe_text, "nfkc_zw_ws_emoji"),
+        )
+
+    def test_mask_span_folded_helpers_and_regexes_match_public_paths(self):
+        from mask_spans import (
+            _WIDTH_FOLD,
+            _find_high_precision_spans_folded,
+            _obfuscated_tld,
+            _snap_atomic_span_boundaries_folded,
+            find_high_precision_spans,
+            snap_atomic_span_boundaries,
+        )
+
+        sample = "電話 ９１２３４５６７ 我係陳大文 生日1990年1月2日 郵件a＠b.com"
+        folded = sample.translate(_WIDTH_FOLD)
+        self.assertEqual(
+            _find_high_precision_spans_folded(folded),
+            find_high_precision_spans(sample),
+        )
+        model_spans = [{"start": 3, "end": 11, "label": "model"}]
+        self.assertEqual(
+            _snap_atomic_span_boundaries_folded(folded, model_spans),
+            snap_atomic_span_boundaries(sample, model_spans),
+        )
+        self.assertEqual(
+            _obfuscated_tld("a(AT)b[dot]example[DOT]com  "), "com"
+        )
+        self.assertEqual(_obfuscated_tld("ExampleCOM "), "examplecom")
+        self.assertEqual(_obfuscated_tld("Example[dot]COM "), "com")
+
+    def test_trim_malloc_only_after_multi_window_batches(self):
+        with patch.object(serve, "_trim_malloc") as trim:
+            serve._trim_malloc_after_batch(0)
+            serve._trim_malloc_after_batch(1)
+            serve._trim_malloc_after_batch(4)
+            trim.assert_not_called()
+            serve._trim_malloc_after_batch(5)
+            trim.assert_called_once_with()
+
+    def test_http11_keepalive_and_daemon_threads(self):
+        import http.client
+        import threading
+
+        self.assertTrue(serve.ThreadingHTTPServer.daemon_threads)
+        self.assertEqual(serve.Handler.protocol_version, "HTTP/1.1")
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            for _ in range(2):
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.version, 11)
+                self.assertFalse(body["ok"])
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+
+class StartupConfigValidationTests(unittest.TestCase):
+    def test_resolve_port_accepts_blank_and_valid_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_PORT": ""}):
+            self.assertEqual(serve.resolve_port(), serve.DEFAULT_PORT)
+        with patch.dict(os.environ, {"JEVLIKE_PORT": " 9001 "}):
+            self.assertEqual(serve.resolve_port(), 9001)
+        for raw in ("not-a-port", "0", "-1", "65536", "1.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_PORT": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_port()
+                self.assertIn("JEVLIKE_PORT", str(ctx.exception))
+                self.assertIn("65535", str(ctx.exception))
+
+    def test_resolve_max_body_accepts_blank_and_positive_values_and_rejects_bad_ones(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": ""}):
+            self.assertEqual(serve.resolve_max_body(), serve.DEFAULT_MAX_BODY)
+        with patch.dict(os.environ, {"JEVLIKE_MAX_BODY": " 1234 "}):
+            self.assertEqual(serve.resolve_max_body(), 1234)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"JEVLIKE_MAX_BODY": raw}):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_body()
+                self.assertIn("JEVLIKE_MAX_BODY", str(ctx.exception))
+
+    def test_resolve_max_concurrent_requests_accepts_blank_and_positive_and_rejects_bad(self):
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": ""}):
+            self.assertEqual(
+                serve.resolve_max_concurrent_requests(),
+                serve.DEFAULT_MAX_CONCURRENT_REQUESTS,
+            )
+        with patch.dict(os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": " 3 "}):
+            self.assertEqual(serve.resolve_max_concurrent_requests(), 3)
+        for raw in ("not-a-number", "0", "-1", "12.5"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"JEVLIKE_MAX_CONCURRENT_REQUESTS": raw}
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.resolve_max_concurrent_requests()
+                self.assertIn("JEVLIKE_MAX_CONCURRENT_REQUESTS", str(ctx.exception))
+
+    def test_validate_mask_env_config_accepts_blank_and_known_modes(self):
+        with patch.dict(
+            os.environ,
+            {
+                "JEVLIKE_CONTEXT_TOKENS": "",
+                "JEVLIKE_MASK_NORMALIZATION": "",
+                "JEVLIKE_WINDOW_FUSION": "",
+            },
+        ):
+            serve.validate_mask_env_config()
+        for normalization in sorted(serve._BIO_NORMALIZATION_MODES):
+            for fusion in sorted(serve._BIO_WINDOW_FUSION_MODES):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "JEVLIKE_CONTEXT_TOKENS": "",
+                        "JEVLIKE_MASK_NORMALIZATION": normalization,
+                        "JEVLIKE_WINDOW_FUSION": fusion,
+                    },
+                ):
+                    serve.validate_mask_env_config()
+
+    def test_validate_mask_env_config_accepts_valid_context_tokens(self):
+        for raw in ("", "8", "32", "96", "512", " 64 "):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": raw,
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ):
+                serve.validate_mask_env_config()
+                if raw.strip():
+                    self.assertEqual(serve.resolve_mask_context_tokens(), int(raw))
+
+    def test_validate_mask_env_config_rejects_invalid_context_tokens(self):
+        for raw in ("abc", "0", "-1", "7", "12.5", "513", "999999"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": raw,
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                },
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.validate_mask_env_config()
+                self.assertIn("JEVLIKE_CONTEXT_TOKENS", str(ctx.exception))
+                self.assertIn(raw, str(ctx.exception))
+                with self.assertRaises(ValueError) as resolve_ctx:
+                    serve.resolve_mask_context_tokens()
+                self.assertIn("JEVLIKE_CONTEXT_TOKENS", str(resolve_ctx.exception))
+
+    def test_validate_mask_env_config_rejects_unknown_modes(self):
+        for key in ("JEVLIKE_MASK_NORMALIZATION", "JEVLIKE_WINDOW_FUSION"):
+            with self.subTest(key=key), patch.dict(
+                os.environ,
+                {
+                    "JEVLIKE_CONTEXT_TOKENS": "",
+                    "JEVLIKE_MASK_NORMALIZATION": "",
+                    "JEVLIKE_WINDOW_FUSION": "",
+                    key: "bogus",
+                },
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    serve.validate_mask_env_config()
+                self.assertIn(key, str(ctx.exception))
+                self.assertIn("bogus", str(ctx.exception))
+
+    def test_main_rejects_bad_safety_env_before_loading_runtime(self):
+        import io
+        import sys
+
+        base_env = {
+            "JEVLIKE_PORT": "",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
+            "JEVLIKE_CONTEXT_TOKENS": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        cases = [
+            ("JEVLIKE_PORT", "not-a-port"),
+            ("JEVLIKE_PORT", "0"),
+            ("JEVLIKE_PORT", "65536"),
+            ("JEVLIKE_MAX_BODY", "not-a-number"),
+            ("JEVLIKE_MAX_BODY", "0"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "not-a-number"),
+            ("JEVLIKE_MAX_CONCURRENT_REQUESTS", "0"),
+            ("JEVLIKE_CONTEXT_TOKENS", "abc"),
+            ("JEVLIKE_CONTEXT_TOKENS", "0"),
+            ("JEVLIKE_CONTEXT_TOKENS", "7"),
+            ("JEVLIKE_CONTEXT_TOKENS", "513"),
+            ("JEVLIKE_MASK_NORMALIZATION", "bogus"),
+            ("JEVLIKE_WINDOW_FUSION", "bogus"),
+        ]
+        for var, value in cases:
+            stderr_buf = io.StringIO()
+            with (
+                self.subTest(var=var, value=value),
+                patch.dict(os.environ, {**base_env, var: value}),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "load_runtime") as mock_load,
+                patch.object(serve, "ThreadingHTTPServer") as mock_server,
+                patch.object(sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    serve.main()
+                self.assertEqual(ctx.exception.code, 1)
+                mock_load.assert_not_called()
+                mock_server.assert_not_called()
+                output = stderr_buf.getvalue()
+                self.assertIn("[ERROR]", output)
+                self.assertIn(var, output)
+                self.assertIn("必須", output)
+
+    def test_cli_reports_clear_config_error_for_bad_port(self):
+        import subprocess
+        import sys
+
+        env = os.environ.copy()
+        case_env = {
+            "JEVLIKE_PORT": "not-a-port",
+            "JEVLIKE_MAX_BODY": "",
+            "JEVLIKE_MAX_CONCURRENT_REQUESTS": "",
+            "JEVLIKE_CONTEXT_TOKENS": "",
+            "JEVLIKE_MASK_NORMALIZATION": "",
+            "JEVLIKE_WINDOW_FUSION": "",
+        }
+        for key in list(env):
+            if key in (
+                "JEVLIKE_PORT",
+                "JEVLIKE_MAX_BODY",
+                "JEVLIKE_MAX_CONCURRENT_REQUESTS",
+                "JEVLIKE_CONTEXT_TOKENS",
+                "JEVLIKE_MASK_NORMALIZATION",
+                "JEVLIKE_WINDOW_FUSION",
+            ):
+                env.pop(key, None)
+        env.update(case_env)
+        proc = subprocess.run(
+            [sys.executable, str(serve.ROOT / "jevlike_serve.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("JEVLIKE_PORT", proc.stderr)
+        self.assertIn("must be an integer", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+class WorkerHardeningTests(unittest.TestCase):
+    def _start_server(self):
+        import threading
+
+        server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port
+
+    def _stop_server(self, server):
+        server.shutdown()
+        server.server_close()
+
+    def _exchange(self, port, request):
+        import socket
+
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _parse_response(self, raw):
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = int(lines[0].split(b" ", 2)[1])
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(b":")
+            headers[name.decode().strip().lower()] = value.decode().strip()
+        return status, headers, body
+
+    def _request(self, port, method, path, *, headers=None, body=b""):
+        lines = [f"{method} {path} HTTP/1.1", "Connection: close"]
+        merged = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+        for name, value in merged.items():
+            lines.append(f"{name}: {value}")
+        if body:
+            lines.append(f"Content-Length: {len(body)}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        return self._parse_response(self._exchange(port, raw))
+
+    def test_rejects_bad_host_browser_origin_and_non_json_content_type(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "127.0.0.1"}
+                )
+                self.assertEqual(status, 200)
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.example"}
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": "https://evil.example"},
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Origin": f"http://127.0.0.1:{port}"},
+                )
+                self.assertEqual(status, 200)
+                body = b'{"messages":["hi"]}'
+                json_headers = {"Content-Type": "application/json"}
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Origin": "https://evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={**json_headers, "Host": "evil.example"},
+                    body=body,
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "text/plain"},
+                    body=body,
+                )
+                self.assertEqual(status, 415)
+                status, _, _ = self._request(port, "POST", "/v1/mask", body=body)
+                self.assertEqual(status, 415)
+        finally:
+            self._stop_server(server)
+
+    def test_allows_docker_bridge_host_header_but_rejects_evil_host(self):
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_ENCODER", None),
+                patch.object(serve, "_MASK_HEAD", None),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Host": "host.docker.internal:8766"},
+                )
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["ok"])
+                status, _, _ = self._request(
+                    port, "GET", "/health", headers={"Host": "evil.com"}
+                )
+                self.assertEqual(status, 403)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_drain_waits_for_in_flight_request(self):
+        import threading
+        import time
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        def request():
+            result["response"] = self._request(
+                port,
+                "POST",
+                "/v1/mask",
+                headers={"Content-Type": "application/json"},
+                body=b'{"messages":["hi"]}',
+            )
+
+        def drain():
+            result["drained"] = serve._ACTIVE_REQUESTS.wait_idle(5)
+            result["drained_event"].set()
+
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                result["drained_event"] = threading.Event()
+                request_thread = threading.Thread(target=request, daemon=True)
+                request_thread.start()
+                self.assertTrue(started.wait(5))
+                server.shutdown()
+                drain_thread = threading.Thread(target=drain, daemon=True)
+                drain_thread.start()
+                time.sleep(0.1)
+                self.assertFalse(result["drained_event"].is_set())
+                release.set()
+                request_thread.join(5)
+                drain_thread.join(5)
+                self.assertTrue(result["drained_event"].is_set())
+                self.assertTrue(result["drained"])
+                self.assertEqual(result["response"][0], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_health_redacts_paths_for_unauthenticated_and_shows_full_when_authenticated(self):
+        server, port = self._start_server()
+        try:
+            secret_path = Path("/secret/private/model-checkpoint.pt")
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_TOKENIZER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertTrue(payload["ok"])
+                self.assertTrue(payload["pii_mask"])
+                self.assertNotIn("pii_mask_checkpoint", payload)
+                self.assertNotIn("encoder", payload)
+                self.assertNotIn(b"/secret/private", body)
+                self.assertNotIn(b"secret/encoder-id", body)
+
+            with (
+                patch.object(serve, "_ENCODER", object()),
+                patch.object(serve, "_TOKENIZER", object()),
+                patch.object(serve, "_MASK_HEAD", object()),
+                patch.object(serve, "_MASK_PATH", secret_path),
+                patch.object(serve, "_ENCODER_ID", "secret/encoder-id"),
+                patch.object(serve, "_DEVICE", "cpu"),
+                patch.object(serve, "_BACKEND", "onnx"),
+                patch.object(serve, "_MASK_CFG", {"context_tokens": 96}),
+                patch.object(serve, "API_KEY", "secret"),
+                patch.object(serve, "HOST", "127.0.0.1"),
+            ):
+                status, _, body = self._request(port, "GET", "/health")
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"/secret/private", body)
+                status, _, body = self._request(
+                    port,
+                    "GET",
+                    "/health",
+                    headers={"Authorization": "Bearer secret"},
+                )
+                self.assertEqual(status, 200)
+                payload = json.loads(body)
+                self.assertEqual(payload["pii_mask_checkpoint"], str(secret_path))
+                self.assertEqual(payload["encoder"], "secret/encoder-id")
+                self.assertEqual(payload["backend"], "onnx")
+        finally:
+            self._stop_server(server)
+
+    def test_returns_503_with_retry_after_when_semaphore_saturated(self):
+        import threading
+
+        server, port = self._start_server()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_mask(messages):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {
+                "ok": True,
+                "model": "jevlike",
+                "method": "jevlike_pii_head",
+                "messages": [{"spans": []} for _ in messages],
+            }
+
+        first_result = {}
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(1)),
+                patch.object(serve, "mask_payload", side_effect=slow_mask),
+            ):
+                def first_request():
+                    status, _headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/mask",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"messages":["hi"]}',
+                    )
+                    first_result["status"] = status
+                    first_result["body"] = body
+
+                thread = threading.Thread(target=first_request, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(5))
+                status, headers, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"messages":["hi"]}',
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("retry-after"), "2")
+                self.assertEqual(json.loads(body), {"error": "mask worker busy"})
+                release.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(first_result["status"], 200)
+        finally:
+            release.set()
+            self._stop_server(server)
+
+    def test_invalid_body_is_rejected_before_semaphore_acquire(self):
+        import threading
+
+        server, port = self._start_server()
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(0)),
+            ):
+                status, _, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b"not-json",
+                )
+                self.assertEqual(status, 422)
+                self.assertEqual(json.loads(body), {"error": "invalid json"})
+                status, headers, body = self._request(
+                    port,
+                    "POST",
+                    "/v1/mask",
+                    headers={"Content-Type": "application/json"},
+                    body=b'{"messages":["hi"]}',
+                )
+                self.assertEqual(status, 503)
+                self.assertEqual(headers.get("retry-after"), "2")
+                self.assertEqual(json.loads(body), {"error": "mask worker busy"})
+        finally:
+            self._stop_server(server)
+
+    def test_slow_request_body_does_not_hold_mask_semaphore(self):
+        import socket
+        import threading
+        import time
+
+        server, port = self._start_server()
+        slow_body = b'{"messages":["hi"]}'
+        prefix = b'{"messages":["h'
+        try:
+            with (
+                patch.object(serve, "API_KEY", ""),
+                patch.object(serve, "HOST", "127.0.0.1"),
+                patch.object(serve, "_MASK_SEMAPHORE", threading.BoundedSemaphore(1)),
+                patch.object(
+                    serve,
+                    "mask_payload",
+                    return_value={
+                        "ok": True,
+                        "model": "jevlike",
+                        "method": "jevlike_pii_head",
+                        "messages": [{"spans": []}],
+                    },
+                ),
+            ):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as slow_sock:
+                    header = (
+                        "POST /v1/mask HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(slow_body)}\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                    ).encode()
+                    slow_sock.sendall(header + prefix)
+                    deadline = time.monotonic() + 2.0
+                    while (
+                        serve._ACTIVE_REQUESTS.active < 1
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.01)
+                    time.sleep(0.2)
+
+                    status, _, _ = self._request(
+                        port,
+                        "POST",
+                        "/v1/mask",
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"messages":["second"]}',
+                    )
+                    self.assertEqual(status, 200)
+
+                    slow_sock.sendall(slow_body[len(prefix) :])
+                    chunks = []
+                    while True:
+                        chunk = slow_sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    status, _, _ = self._parse_response(b"".join(chunks))
+                    self.assertEqual(status, 200)
+        finally:
+            self._stop_server(server)
+
+    def test_shutdown_handlers_call_server_shutdown_in_helper_thread(self):
+        import threading
+        import time
+
+        called = threading.Event()
+        threads = []
+
+        class FakeServer:
+            def shutdown(self):
+                threads.append(threading.current_thread().name)
+                called.set()
+
+        installed = {}
+
+        def fake_signal(sig, handler):
+            installed[sig] = handler
+            return lambda *_args: None
+
+        with patch.object(serve.signal, "signal", side_effect=fake_signal):
+            restore = serve._install_shutdown_handlers(FakeServer())
+            installed[serve.signal.SIGTERM](serve.signal.SIGTERM, None)
+            self.assertTrue(called.wait(2))
+            self.assertEqual(len(threads), 1)
+            self.assertNotEqual(threads[0], threading.current_thread().name)
+            installed[serve.signal.SIGINT](serve.signal.SIGINT, None)
+            time.sleep(0.05)
+            self.assertEqual(len(threads), 1)
+            restore()
 
 
 if __name__ == "__main__":

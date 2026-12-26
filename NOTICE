@@ -1,0 +1,66 @@
+Third-Party NOTICE
+==================
+
+This repository's original code is licensed under the MIT License (see
+LICENSE). Files under wa-bridge/ that carry MPL-2.0 headers remain under
+Mozilla Public License 2.0 (MPL-2.0). This NOTICE lists key third-party
+software, data, and model sources; it is not exhaustive. Dependency license
+texts are distributed with their respective packages and source repositories.
+
+Software components
+-------------------
+
+- whatsmeow (go.mau.fi/whatsmeow, pinned in wa-bridge/go.mod)
+  License: Mozilla Public License 2.0 (MPL-2.0).
+  Source: https://github.com/tulir/whatsmeow
+  wa-bridge/ files derived from whatsmeow retain their original MPL-2.0 headers.
+
+- modernc.org/sqlite (pinned in wa-bridge/go.mod)
+  Pure-Go SQLite driver used by the wa-bridge sidecar.
+  License: BSD-3-Clause (see the module's LICENSE file).
+  Source: https://gitlab.com/cznic/sqlite
+
+Data and threat-feed sources
+----------------------------
+
+- PhishTank
+  Verified online phishing feed used only by the manual/cron refresh script
+  scripts/update-threat-feeds.js to build the offline prompt-note snapshot
+  data/threat-feed-hosts.json. Feed matches never archive or block.
+  Source: https://phishtank.org/ ; feed: https://data.phishtank.com/data/online-valid.csv
+  Use is subject to PhishTank's terms and conditions.
+
+- Hong Kong Monetary Authority (HKMA) Fraudulent Bank Scams API
+  Data from DATA.GOV.HK / the Government of the Hong Kong SAR, used under the
+  DATA.GOV.HK / HKSAR Government PSI Terms of Use. Used only by
+  scripts/update-threat-feeds.js for the offline prompt-note snapshot.
+  Source: https://api.hkma.gov.hk/public/bank-svf-info/fraudulent-bank-scams
+  Terms: https://data.gov.hk/en/terms-and-conditions
+
+- Phishing.Database
+  License: MIT License.
+  Source: https://github.com/MitchellKrogza/Phishing.Database
+  Feed: https://phish.co.za/latest/phishing-domains-ACTIVE.txt
+  Used only by scripts/update-threat-feeds.js for the offline prompt-note snapshot.
+
+- HKCERT (Hong Kong Computer Emergency Response Team Coordination Centre)
+  Curated malicious-host entries in data/malicious-hosts.json were derived
+  with provenance from HKCERT phishing bulletins and themes (see the
+  `_provenance` field in data/malicious-hosts.json). Attribution does not
+  imply HKCERT endorsement of this project.
+
+Models and PII-mask components
+------------------------------
+
+- hfl/chinese-roberta-wwm-ext
+  Base Chinese RoBERTa encoder for the local PII mask worker; subject to the
+  model's published license and terms on Hugging Face.
+  Source: https://huggingface.co/hfl/chinese-roberta-wwm-ext
+
+- jevlike
+  Sequence-labeling/runtime component pinned in requirements.txt
+  (github.com/vinnylarouge/jevlike). Subject to its repository license.
+  Source: https://github.com/vinnylarouge/jevlike
+
+This project is not affiliated with or endorsed by WhatsApp, Meta, PhishTank,
+HKMA, HKCERT, or the maintainers of the components above.

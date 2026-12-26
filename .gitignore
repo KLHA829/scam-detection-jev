@@ -10,6 +10,9 @@ llm-review-cooldown.json
 bot-contact-names.json
 user-restored-chats.json
 recent-context.json
+qr.html
+*.qr.svg
+onnx-cache/
 wa-data/
 *.candidate.json
 image-hash-inbox/

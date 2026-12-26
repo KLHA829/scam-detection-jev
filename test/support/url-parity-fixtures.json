@@ -147,8 +147,51 @@
       "expectedHost": "evil.example",
       "mustMask": ["ｓｅｃｒｅｔ"],
       "mustKeep": ["）"]
+    },
+    {
+      "name": "zero-width inside host",
+      "text": "https://evil\u200c.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "bidi override inside host",
+      "text": "https://evil\u202e.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "arabic letter mark inside host",
+      "text": "https://evil\u061c.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "bidi isolate inside host",
+      "text": "https://secure-hsbc\u2067.com/login",
+      "expectedHost": "secure-hsbc.com",
+      "mustMask": ["/login"]
+    },
+    {
+      "name": "deprecated format char inside host",
+      "text": "https://wsd-gov\u206a.com/pay",
+      "expectedHost": "wsd-gov.com",
+      "mustMask": ["/pay"]
+    },
+    {
+      "name": "defanged hxxps and bracket dot",
+      "text": "hxxps://evil[.]example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
+      "name": "defanged hxxp with caption",
+      "text": "睇 hxxp://evil[.]example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
     }
   ],
+  "trailingDefangCases": ["try hxxp", "hxxp", "hxxps"],
   "classificationCases": [
     { "text": "https://evil.example/x", "expected": "URL" },
     { "text": "https:/evil.example/x", "expected": "URL" },

@@ -45,11 +45,15 @@ jobs:
               - '**/*.py'
               - 'requirements.txt'
               - 'requirements-onnx.txt'
+              - 'requirements-onnx-runtime.txt'
               - 'ruff.toml'
               - '.github/workflows/test.yml'
             docker:
               - 'Dockerfile'
+              - 'Dockerfile.mask'
+              - 'docker-compose.yml'
               - '.dockerignore'
+              - 'requirements-onnx-runtime.txt'
               - 'package.json'
               - 'package-lock.json'
               - 'whatsapp-bot.js'
@@ -247,6 +251,23 @@ jobs:
       - name: smoke check container
         run: |
           docker run --rm --entrypoint sh scam-detection-jev:ci -c "test -x /app/wa-bridge/wa-bridge && node -e \"require('./lib/handle-incoming'); console.log('node', process.version, 'ok')\""
+      - name: build mask worker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.mask
+          load: true
+          push: false
+          tags: scam-detection-jev-mask:ci
+          cache-from: type=gha,scope=mask
+          cache-to: type=gha,mode=max,scope=mask
+      - name: smoke check mask worker image is PyTorch-free
+        run: |
+          docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'onnx'; print('mask runtime ok')"
+          if docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import torch" 2>/dev/null; then
+            echo "torch must not be installed in the runtime-only mask image" >&2
+            exit 1
+          fi
 
   security:
     runs-on: ubuntu-latest

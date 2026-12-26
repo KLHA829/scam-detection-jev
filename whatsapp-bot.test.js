@@ -13,7 +13,16 @@ const { matchObviousScam } = require('./lib/link-rules');
 const { applyBlockPolicy } = require('./lib/block-policy');
 const { JevlikeClient, resolveMaskUrl } = require('./lib/jevlike-client');
 const { processIncomingMessage } = require('./lib/handle-incoming');
-const { handleWaMessage } = require('./whatsapp-bot');
+const {
+  handleWaMessage,
+  main,
+  attachHandlers: attachBotHandlers,
+  createGracefulShutdown,
+  runStartupPreflight,
+  resolveInboundMaxConcurrency,
+  createConcurrencyLimiter,
+  DEFAULT_INBOUND_MAX_CONCURRENCY,
+} = require('./whatsapp-bot');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createRecentContext } = require('./lib/context-llm');
 const { createOperatorState } = require('./lib/operator-mode');
@@ -465,7 +474,8 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
     assert.equal(sent.length, 2);
-    assert.match(String(sent[0]), /已封存，未封鎖/);
+    assert.match(String(sent[0]), /已收埋對話，未封鎖/);
+    assert.match(String(sent[0]), /已封存.*取消封存/);
     assert.match(sent[1], /AI 點睇.*可能.*驗證碼/);
   });
 
@@ -491,7 +501,7 @@ describe('mask cache reuse through WhatsApp orchestration', () => {
     await out.explanation;
     assertBodiesMaskedOnce(batches, prompts, prior, current);
     assert.equal(sent.length, 3);
-    assert.match(sent[0], /^先停一停/);
+    assert.match(sent[0], /^🤖 先停一停/);
     assert.match(sent[1].name, /點處理/);
     assert.match(sent[2], /AI 點睇.*可能.*驗證碼/);
   });
@@ -825,5 +835,874 @@ describe('attachHandlers cross-account re-pair isolation', () => {
     const onDisk = JSON.parse(origReadFileSync.call(fs, filePath, 'utf8')).byAccount[owner];
     assert.equal(onDisk.mode, 'guided');
     assert.equal(onDisk.setupPollId, 'saved-poll-1');
+  });
+
+  it('writes a private self-contained QR pairing page on qr and removes it on ready', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-pairing-page-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const outPath = path.join(dir, 'nested', 'qr.html');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    attachHandlers(transport, { env: { WA_QR_OUT_PATH: outPath } });
+
+    transport.emit('qr', 'first-pairing-payload');
+    assert.equal(fs.existsSync(outPath), true);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+    }
+    const first = fs.readFileSync(outPath, 'utf8');
+    assert.match(first, /<svg /);
+    assert.doesNotMatch(first, /https?:\/\//);
+    assert.doesNotMatch(first, /<script|<link/i);
+    assert.doesNotMatch(first, /first-pairing-payload/);
+
+    transport.emit('qr', 'refreshed-pairing-payload');
+    const refreshed = fs.readFileSync(outPath, 'utf8');
+    assert.notEqual(refreshed, first);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+    }
+
+    transport.emit('ready');
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('writes SVG when WA_QR_OUT_PATH ends in .svg and survives write failures', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-pairing-svg-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { attachHandlers } = require('./whatsapp-bot');
+    const svgPath = path.join(dir, 'qr.svg');
+    const transport = makeEmitterTransport('85211111111@c.us');
+    attachHandlers(transport, { env: { WA_QR_OUT_PATH: svgPath } });
+    transport.emit('qr', 'svg-pairing-payload');
+    const svg = fs.readFileSync(svgPath, 'utf8');
+    assert.match(svg, /^<\?xml /);
+    assert.match(svg, /<svg /);
+    assert.doesNotMatch(svg, /<html/i);
+    transport.emit('ready');
+    assert.equal(fs.existsSync(svgPath), false);
+
+    const blocker = path.join(dir, 'not-a-directory');
+    fs.writeFileSync(blocker, '');
+    const failing = makeEmitterTransport('85222222222@c.us');
+    attachHandlers(failing, { env: { WA_QR_OUT_PATH: path.join(blocker, 'qr.html') } });
+    assert.doesNotThrow(() => failing.emit('qr', 'unwritable-pairing-payload'));
+  });
+});
+
+
+describe('INBOUND_MAX_CONCURRENCY', () => {
+  it('defaults and validates a positive integer', () => {
+    assert.equal(resolveInboundMaxConcurrency({}), DEFAULT_INBOUND_MAX_CONCURRENCY);
+    assert.equal(resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: '' }), 4);
+    assert.equal(resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: ' 2 ' }), 2);
+    for (const raw of ['0', '-1', '1.5', 'abc', '99999999999999999999999']) {
+      assert.throws(
+        () => resolveInboundMaxConcurrency({ INBOUND_MAX_CONCURRENCY: raw }),
+        /INBOUND_MAX_CONCURRENCY/,
+        raw,
+      );
+    }
+  });
+
+  it('rejects an invalid value during startup before connecting', async () => {
+    let initialized = false;
+    await assert.rejects(
+      main({
+        env: { LLM_REVIEW_ENABLED: 'false', INBOUND_MAX_CONCURRENCY: '0' },
+        maskClient: {
+          async health() { return { ok: true, pii_mask: true }; },
+          async maskMessages() { return { messages: [{ spans: [] }] }; },
+        },
+        transport: { async initialize() { initialized = true; } },
+      }),
+      /INBOUND_MAX_CONCURRENCY/,
+    );
+    assert.equal(initialized, false);
+  });
+
+  it('limits active tasks in FIFO order and releases on failure', async () => {
+    const limiter = createConcurrencyLimiter(2);
+    assert.throws(() => createConcurrencyLimiter(0), /positive integer/);
+    const releases = [];
+    const started = [];
+    const task = (name) => limiter.run(async () => {
+      started.push(name);
+      await new Promise((resolve) => releases.push(resolve));
+      if (name === 'second') throw new Error('boom');
+      return name;
+    });
+    const first = task('first');
+    const second = task('second');
+    const third = task('third');
+    await Promise.resolve();
+    assert.deepEqual(started, ['first', 'second']);
+    assert.equal(limiter.active, 2);
+    assert.equal(limiter.pending, 1);
+    releases.shift()();
+    await first;
+    await Promise.resolve();
+    assert.deepEqual(started, ['first', 'second', 'third']);
+    releases.shift()();
+    await assert.rejects(second, /boom/);
+    await Promise.resolve();
+    releases.shift()();
+    assert.equal(await third, 'third');
+    assert.equal(limiter.active, 0);
+    assert.equal(limiter.pending, 0);
+  });
+
+  function makeInboundHarness() {
+    const handlers = new Map();
+    const pending = [];
+    const transport = {
+      name: 'test',
+      getSelfWid: () => '85211111111@c.us',
+      getSessionId: () => 'session-1',
+      on(event, fn) {
+        const list = handlers.get(event) || [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of handlers.get(event) || []) {
+          const value = fn(...args);
+          if (event === 'message') pending.push(Promise.resolve(value));
+        }
+      },
+      async sendText() { return { id: 'text-1' }; },
+      async sendPoll() { return { id: 'poll-1' }; },
+    };
+    return { transport, pending };
+  }
+
+  function inboundMessage(chatId, body, id) {
+    const chat = { id: chatId, isGroup: false };
+    const contact = {
+      id: chatId,
+      number: chatId.split('@')[0],
+      isMyContact: true,
+      isMe: false,
+      pushname: 'Saved',
+      name: 'Saved',
+    };
+    return {
+      id,
+      from: chatId,
+      chatId,
+      type: 'chat',
+      body,
+      getChat: async () => chat,
+      getContact: async () => contact,
+    };
+  }
+
+  function inboundDeps(env, maskMessages) {
+    return {
+      env: {
+        LLM_REVIEW_ENABLED: 'true',
+        LLM_REVIEW_API_URL: 'http://llm.test/v1',
+        LLM_REVIEW_COOLDOWN_MS: '0',
+        LLM_REVIEW_MIN_CONFIDENCE: '0.7',
+        CONTEXT_LLM_ENABLED: 'false',
+        ...env,
+      },
+      maskClient: { maskMessages },
+      llmReview: {
+        enabled: true,
+        apiUrl: 'http://llm.test/v1',
+        fetchImpl: llmChatResponse({ action: 'no_action', confidence: 0.99 }),
+      },
+      pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),
+      recentContext: createRecentContext({ limit: 6 }),
+    };
+  }
+
+  it('caps concurrent inbound reviews across chats', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '2' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    for (let i = 0; i < 6; i += 1) {
+      transport.emit('message', inboundMessage(`8526000000${i}@c.us`, `hello ${i}`, `m-${i}`));
+    }
+    await Promise.all(pending);
+    assert.equal(maxActive, 2);
+  });
+
+  it('does not let one chat backlog occupy concurrency slots from other chats', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    let releaseA;
+    const aGate = new Promise((resolve) => { releaseA = resolve; });
+    let timedOut = false;
+    let timer;
+    const aReleased = Promise.race([
+      aGate,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 300);
+      }),
+    ]);
+    let bStarted = false;
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '2' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (messages.some((text) => text.startsWith('b-'))) {
+          bStarted = true;
+          releaseA();
+        } else {
+          await aReleased;
+        }
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    const chatA = '85260001000@c.us';
+    const chatB = '85260002000@c.us';
+    for (let i = 0; i < 4; i += 1) {
+      transport.emit('message', inboundMessage(chatA, `a-${i}`, `a-msg-${i}`));
+    }
+    transport.emit('message', inboundMessage(chatB, 'b-0', 'b-msg-0'));
+    try {
+      await Promise.all(pending);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.equal(timedOut, false);
+    assert.equal(bStarted, true);
+    assert.equal(maxActive, 2);
+  });
+
+  it('preserves per-chat review order while bounded', async () => {
+    const { attachHandlers } = require('./whatsapp-bot');
+    const { transport, pending } = makeInboundHarness();
+    const seen = [];
+    let active = 0;
+    let maxActive = 0;
+    attachHandlers(transport, inboundDeps({ INBOUND_MAX_CONCURRENCY: '3' }, async (messages) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      seen.push(messages.join('|'));
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { messages: messages.map(() => ({ spans: [] })) };
+      } finally {
+        active -= 1;
+      }
+    }));
+    const chatId = '85260009999@c.us';
+    transport.emit('message', inboundMessage(chatId, 'first', 'same-1'));
+    transport.emit('message', inboundMessage(chatId, 'second', 'same-2'));
+    transport.emit('message', inboundMessage(chatId, 'third', 'same-3'));
+    await Promise.all(pending);
+    assert.deepEqual(seen, ['first', 'second', 'third']);
+    assert.equal(maxActive, 1);
+  });
+});
+
+describe('startup preflight', () => {
+  function maskStub(overrides = {}) {
+    const calls = { health: 0, mask: [] };
+    return {
+      calls,
+      baseURL: 'http://mask.test',
+      async health() {
+        calls.health += 1;
+        return { ok: true, pii_mask: true };
+      },
+      async maskMessages(messages) {
+        calls.mask.push(messages);
+        return { messages: messages.map(() => ({ spans: [] })) };
+      },
+      ...overrides,
+    };
+  }
+
+  it('passes with a ready mask worker and a configured LLM URL', async () => {
+    const maskClient = maskStub();
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'true', LLM_REVIEW_API_URL: 'http://llm.test/v1' },
+      maskClient,
+    });
+    assert.equal(maskClient.calls.health, 1);
+    assert.deepEqual(maskClient.calls.mask, [['ok']]);
+    assert.equal(out.llmUrl, 'http://llm.test/v1/chat/completions');
+  });
+
+  it('does not require an LLM URL when review is disabled', async () => {
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'false' },
+      maskClient: maskStub(),
+    });
+    assert.equal(out.llmUrl, null);
+  });
+
+  it('fails fast when the worker health does not report pii_mask', async () => {
+    for (const health of [
+      async () => ({ ok: true, pii_mask: false }),
+      async () => ({ ok: true }),
+      async () => ({ ok: false, pii_mask: true }),
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false' },
+          maskClient: maskStub({ health }),
+        }),
+        (err) => {
+          assert.equal(err.name, 'StartupPreflightError');
+          assert.equal(err.code, 'mask_not_ready');
+          assert.match(err.message, /pii_mask/);
+          assert.match(err.message, /未準備好/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('reports an unreachable worker with a bilingual error', async () => {
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ health: async () => { throw new Error('connect ECONNREFUSED'); } }),
+      }),
+      (err) => {
+        assert.equal(err.code, 'mask_not_ready');
+        assert.match(err.message, /python jevlike_serve\.py/);
+        assert.match(err.message, /JEVLIKE_BASE_URL/);
+        return true;
+      },
+    );
+  });
+
+  it('fails fast on mask API key mismatch during the smoke check', async () => {
+    const denied = Object.assign(new Error('jevlike HTTP 401: {"error":"unauthorized"}'), { status: 401 });
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ maskMessages: async () => { throw denied; } }),
+      }),
+      (err) => {
+        assert.equal(err.name, 'StartupPreflightError');
+        assert.equal(err.code, 'mask_auth_failed');
+        assert.match(err.message, /401/);
+        assert.match(err.message, /JEVLIKE_API_KEY/);
+        return true;
+      },
+    );
+  });
+
+  it('reports other smoke check failures and malformed mask replies', async () => {
+    for (const maskMessages of [
+      async () => { throw new Error('mask down'); },
+      async () => ({ ok: true }),
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false' },
+          maskClient: maskStub({ maskMessages }),
+        }),
+        (err) => err.code === 'mask_smoke_failed' && /JEVLIKE_BASE_URL/.test(err.message),
+      );
+    }
+  });
+
+  it('rejects a missing health or maskMessages method', async () => {
+    await assert.rejects(
+      runStartupPreflight({ env: { LLM_REVIEW_ENABLED: 'false' }, maskClient: {} }),
+      (err) => err.code === 'mask_health_unavailable',
+    );
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false' },
+        maskClient: maskStub({ maskMessages: undefined }),
+      }),
+      (err) => err.code === 'mask_unavailable',
+    );
+  });
+
+  it('fails fast when LLM review is enabled with a blank or invalid URL', async () => {
+    for (const env of [
+      { LLM_REVIEW_ENABLED: 'true' },
+      { LLM_REVIEW_ENABLED: 'true', OPENAI_BASE_URL: 'not a url' },
+    ]) {
+      await assert.rejects(
+        runStartupPreflight({ env, maskClient: maskStub() }),
+        (err) => {
+          assert.equal(err.name, 'StartupPreflightError');
+          assert.equal(err.code, 'llm_url_missing');
+          assert.match(err.message, /LLM_REVIEW_API_URL/);
+          assert.match(err.message, /OPENAI_BASE_URL/);
+          assert.match(err.message, /OPENAI_API_BASE/);
+          assert.match(err.message, /LLM_REVIEW_ENABLED=false/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('rejects an out-of-range confidence at preflight', async () => {
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MIN_CONFIDENCE: '-1' },
+        maskClient: maskStub(),
+      }),
+      /LLM_REVIEW_MIN_CONFIDENCE/,
+    );
+    await assert.rejects(
+      runStartupPreflight({
+        env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MIN_CONFIDENCE: '5' },
+        maskClient: maskStub(),
+      }),
+      /LLM_REVIEW_MIN_CONFIDENCE/,
+    );
+  });
+
+  it('rejects invalid LLM_REVIEW_MAX_TOKENS at preflight', async () => {
+    for (const raw of ['-1', '12.5', 'nope']) {
+      await assert.rejects(
+        runStartupPreflight({
+          env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: raw },
+          maskClient: maskStub(),
+        }),
+        /LLM_REVIEW_MAX_TOKENS/,
+        raw,
+      );
+    }
+    const out = await runStartupPreflight({
+      env: { LLM_REVIEW_ENABLED: 'false', LLM_REVIEW_MAX_TOKENS: 'off' },
+      maskClient: maskStub(),
+    });
+    assert.equal(out.llmUrl, null);
+  });
+
+  it('main refuses to initialize WhatsApp when preflight fails', async () => {
+    let initialized = false;
+    await assert.rejects(
+      main({
+        env: { LLM_REVIEW_ENABLED: 'true' },
+        maskClient: maskStub(),
+        transport: { async initialize() { initialized = true; } },
+      }),
+      (err) => err.code === 'llm_url_missing',
+    );
+    assert.equal(initialized, false);
+  });
+});
+
+describe('graceful shutdown and QR cleanup', () => {
+  function makeEmitterTransport(initialWid = null) {
+    const handlers = new Map();
+    return {
+      on(event, fn) {
+        const list = handlers.get(event) || [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      emit(event, ...args) {
+        for (const fn of handlers.get(event) || []) fn(...args);
+      },
+      getSelfWid() {
+        return initialWid;
+      },
+      getSessionId() {
+        return 'session-1';
+      },
+    };
+  }
+
+  function makeSignalTarget() {
+    const listeners = new Map();
+    return {
+      on(event, fn) {
+        const list = listeners.get(event) || [];
+        list.push(fn);
+        listeners.set(event, list);
+      },
+      off(event, fn) {
+        const list = listeners.get(event) || [];
+        listeners.set(event, list.filter((item) => item !== fn));
+      },
+      once(event, fn) {
+        const wrapped = (...args) => {
+          this.off(event, wrapped);
+          fn(...args);
+        };
+        this.on(event, wrapped);
+      },
+      emit(event, ...args) {
+        for (const fn of [...(listeners.get(event) || [])]) fn(...args);
+      },
+      listenerCount(event) {
+        return (listeners.get(event) || []).length;
+      },
+    };
+  }
+
+  function withTimeout(promise, ms = 1000) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('timed out waiting for shutdown')), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  it('attachHandlers stop clears timers, stops heartbeat, removes QR, and is idempotent', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-cleanup-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    const createdIntervals = [];
+    const clearedIntervals = [];
+    global.setInterval = (...args) => {
+      const handle = origSetInterval(...args);
+      createdIntervals.push(handle);
+      return handle;
+    };
+    global.clearInterval = (handle) => {
+      clearedIntervals.push(handle);
+      return origClearInterval(handle);
+    };
+
+    try {
+      const heartbeatStops = [];
+      const transport = makeEmitterTransport('85211111111@c.us');
+      const { stop } = attachBotHandlers(transport, {
+        env: { WA_QR_OUT_PATH: outPath },
+        caregiverAlert: {
+          startHeartbeat: () => () => heartbeatStops.push('stopped'),
+        },
+      });
+      assert.equal(typeof stop, 'function');
+
+      transport.emit('qr', 'pairing-payload');
+      assert.equal(fs.existsSync(outPath), true);
+
+      stop();
+      stop();
+
+      assert.equal(createdIntervals.length >= 1, true);
+      assert.equal(createdIntervals.every((handle) => clearedIntervals.includes(handle)), true);
+      assert.deepEqual(heartbeatStops, ['stopped']);
+      assert.equal(fs.existsSync(outPath), false);
+    } finally {
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
+
+  it('shutdown stops cleanup and watcher, removes QR, destroys transport, and deduplicates signals', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const calls = [];
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        async destroy() {
+          calls.push('destroy');
+        },
+      },
+      cleanup: {
+        stop() {
+          calls.push('cleanup');
+        },
+      },
+      stopWatcher() {
+        calls.push('watcher');
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+
+    const first = shutdown('SIGTERM');
+    const duplicate = shutdown('SIGINT');
+    assert.equal(first, duplicate);
+    const code = await withTimeout(first);
+    assert.equal(code, 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+    assert.equal(fs.existsSync(outPath), false);
+
+    const again = await shutdown('SIGTERM');
+    assert.equal(again, 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+  });
+
+  it('shutdown isolates a failing cleanup step and still removes QR without cleanup', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-fail-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const calls = [];
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        async destroy() {
+          calls.push('destroy');
+        },
+      },
+      cleanup: {
+        stop() {
+          calls.push('cleanup');
+          throw new Error('cleanup boom');
+        },
+      },
+      stopWatcher() {
+        calls.push('watcher');
+        throw new Error('watcher boom');
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+
+    assert.equal(await withTimeout(shutdown('SIGTERM')), 0);
+    assert.deepEqual(calls, ['cleanup', 'watcher', 'destroy']);
+    assert.deepEqual(exits, [0]);
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('shutdown bounds a never-resolving destroy and reports failure', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-shutdown-timeout-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+
+    const exits = [];
+    const started = Date.now();
+    const shutdown = createGracefulShutdown({
+      transport: {
+        destroy: () => new Promise(() => {}),
+      },
+      env: { WA_QR_OUT_PATH: outPath },
+      timeoutMs: 20,
+      onExit: (code) => exits.push(code),
+    });
+
+    const code = await withTimeout(shutdown('SIGTERM'), 1000);
+    assert.equal(code, 1);
+    assert.deepEqual(exits, [1]);
+    assert.equal(fs.existsSync(outPath), false);
+    assert.equal(Date.now() - started < 1000, true);
+  });
+
+  it('shutdown reports a rejecting destroy as failure', async () => {
+    const exits = [];
+    const shutdown = createGracefulShutdown({
+      transport: {
+        destroy: async () => {
+          throw new Error('destroy boom');
+        },
+      },
+      env: {},
+      timeoutMs: 100,
+      onExit: (code) => exits.push(code),
+    });
+    assert.equal(await withTimeout(shutdown('SIGTERM')), 1);
+    assert.deepEqual(exits, [1]);
+  });
+
+  it('main cleans up watcher, timers, listeners, and QR when initialize rejects', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-init-fail-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const watcherStops = [];
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {
+      throw new Error('initialize failed');
+    };
+
+    await assert.rejects(
+      main({
+        env: {
+          LLM_REVIEW_ENABLED: 'false',
+          WA_QR_OUT_PATH: outPath,
+          RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+          LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+          BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+          USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+          OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+          REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+        },
+        maskClient: {
+          baseURL: 'http://mask.test',
+          async health() { return { ok: true, pii_mask: true }; },
+          async maskMessages() { return { messages: [{ spans: [] }] }; },
+        },
+        transport,
+        signalTarget,
+        stopWatcher: () => watcherStops.push('stopped'),
+      }),
+      /initialize failed/,
+    );
+
+    assert.deepEqual(watcherStops, ['stopped']);
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+    assert.equal(fs.existsSync(outPath), false);
+  });
+
+  it('main handles an injected SIGTERM through signalTarget cleanly', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-sigterm-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const watcherStops = [];
+    const destroys = [];
+    let exitCode;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {};
+    transport.destroy = async () => {
+      destroys.push('destroy');
+    };
+
+    await main({
+      env: {
+        LLM_REVIEW_ENABLED: 'false',
+        WA_QR_OUT_PATH: outPath,
+        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+      },
+      maskClient: {
+        baseURL: 'http://mask.test',
+        async health() { return { ok: true, pii_mask: true }; },
+        async maskMessages() { return { messages: [{ spans: [] }] }; },
+      },
+      transport,
+      signalTarget,
+      stopWatcher: () => watcherStops.push('stopped'),
+      shutdownTimeoutMs: 100,
+      onExit: (code) => {
+        exitCode = code;
+        resolveExit(code);
+      },
+    });
+
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 1);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 1);
+
+    signalTarget.emit('SIGTERM');
+    signalTarget.emit('SIGTERM');
+
+    await withTimeout(exited);
+    assert.equal(exitCode, 0);
+    assert.deepEqual(watcherStops, ['stopped']);
+    assert.deepEqual(destroys, ['destroy']);
+    assert.equal(fs.existsSync(outPath), false);
+    assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+    assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+  });
+
+  it('keeps its signal listener attached while a transport once-listener runs during shutdown', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-main-coordinated-signal-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const outPath = path.join(dir, 'qr.html');
+    fs.writeFileSync(outPath, 'qr');
+    const water = require('./lib/malicious-hosts');
+    t.after(() => water.stopMaliciousHostsWatcher());
+
+    const signalTarget = makeSignalTarget();
+    const events = [];
+    let listenersSeenByTransport = 0;
+    let standaloneExit = false;
+    let resolveExit;
+    const exited = new Promise((resolve) => { resolveExit = resolve; });
+
+    const transport = makeEmitterTransport(null);
+    transport.initialize = async () => {
+      signalTarget.once('SIGTERM', () => {
+        listenersSeenByTransport = signalTarget.listenerCount('SIGTERM');
+        if (listenersSeenByTransport === 0) standaloneExit = true;
+        events.push('transport-signal');
+      });
+    };
+    transport.destroy = async () => {
+      events.push('destroy-start');
+      await Promise.resolve();
+      events.push('destroy-end');
+    };
+
+    await main({
+      env: {
+        LLM_REVIEW_ENABLED: 'false',
+        WA_QR_OUT_PATH: outPath,
+        RECENT_CONTEXT_PATH: path.join(dir, 'recent-context.json'),
+        LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
+        BOT_CONTACT_NAMES_PATH: path.join(dir, 'names.json'),
+        USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
+        OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
+        REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
+      },
+      maskClient: {
+        baseURL: 'http://mask.test',
+        async health() { return { ok: true, pii_mask: true }; },
+        async maskMessages() { return { messages: [{ spans: [] }] }; },
+      },
+      transport,
+      signalTarget,
+      stopWatcher: () => events.push('watcher-stop'),
+      shutdownTimeoutMs: 100,
+      onExit: (code) => {
+        events.push(`exit:${code}`);
+        assert.equal(signalTarget.listenerCount('SIGTERM'), 0);
+        assert.equal(signalTarget.listenerCount('SIGINT'), 0);
+        resolveExit(code);
+      },
+    });
+
+    signalTarget.emit('SIGTERM');
+
+    await withTimeout(exited);
+    assert.equal(listenersSeenByTransport > 0, true);
+    assert.equal(standaloneExit, false);
+    assert.deepEqual(events, [
+      'watcher-stop',
+      'transport-signal',
+      'destroy-start',
+      'destroy-end',
+      'exit:0',
+    ]);
+    assert.equal(fs.existsSync(outPath), false);
   });
 });

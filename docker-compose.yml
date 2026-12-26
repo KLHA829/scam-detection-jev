@@ -1,0 +1,68 @@
+services:
+  mask-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.mask
+    init: true
+    environment:
+      JEVLIKE_HOST: 0.0.0.0
+      JEVLIKE_PORT: "8766"
+      JEVLIKE_MASK_CKPT: /models/jevlike_hf_pii_mask.pt
+      JEVLIKE_ONNX_CACHE_DIR: /cache
+      JEVLIKE_BACKEND: onnx
+      JEVLIKE_API_KEY: ${JEVLIKE_API_KEY:?set JEVLIKE_API_KEY in .env (required for the non-loopback mask worker bind inside Compose)}
+      JEVLIKE_THREADS: ${JEVLIKE_THREADS:-0}
+      JEVLIKE_MAX_BODY: ${JEVLIKE_MAX_BODY:-65536}
+      JEVLIKE_MAX_CONCURRENT_REQUESTS: ${JEVLIKE_MAX_CONCURRENT_REQUESTS:-8}
+    restart: unless-stopped
+    mem_limit: 1536m
+    volumes:
+      - mask-models:/models
+      - mask-cache:/cache
+    networks:
+      - internal
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  whatsapp-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    env_file: .env
+    environment:
+      WA_TRANSPORT: whatsmeow
+      WA_BRIDGE_AUTO_START: "1"
+      JEVLIKE_BASE_URL: http://mask-worker:8766
+      JEVLIKE_API_KEY: ${JEVLIKE_API_KEY:?set JEVLIKE_API_KEY in .env (required for the non-loopback mask worker bind inside Compose)}
+      WA_QR_OUT_PATH: ${WA_QR_OUT_PATH:-/data/qr.html}
+    depends_on:
+      mask-worker:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 512m
+    volumes:
+      - bot-data:/data
+    networks:
+      - internal
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  bot-data:
+  mask-models:
+  mask-cache:

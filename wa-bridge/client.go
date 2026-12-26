@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -30,13 +31,15 @@ import (
 )
 
 const (
-	defaultSyncRetryDelay        = 2 * time.Second
-	maxSyncAttempts              = 5
-	defaultPairingRetryDelay     = 2 * time.Second
-	maxPairingRetryDelay         = 30 * time.Second
-	maxArchiveTransitionsPerChat = 64
-	metaKeyContactImportRevision = "lid_contact_import_revision"
-	lidContactImportRevision     = "1"
+	defaultSyncRetryDelay         = 2 * time.Second
+	maxSyncAttempts               = 5
+	defaultPairingRetryDelay      = 2 * time.Second
+	maxPairingRetryDelay          = 30 * time.Second
+	maxArchiveTransitionsPerChat  = 64
+	metaKeyContactImportRevision  = "lid_contact_import_revision"
+	lidContactImportRevision      = "1"
+	incrementalContactSyncTimeout = 30 * time.Second
+	fullContactSyncTimeout        = 2 * time.Minute
 )
 
 type putArchiveTransition struct {
@@ -180,8 +183,14 @@ type WhatsmeowBridge struct {
 	syncRetryWake         chan struct{}
 	pairingOpMu           sync.RWMutex
 	pairingWG             sync.WaitGroup
+	syncWG                sync.WaitGroup
+	eventWG               sync.WaitGroup
+	closeOnce             sync.Once
+	closeErr              error
 
 	mu                  sync.RWMutex
+	lifecycleStop       func() bool
+	closing             bool
 	connected           bool
 	loggedIn            bool
 	readyEmitted        bool
@@ -231,16 +240,54 @@ func chmodSQLiteSidecars(dbPath string) {
 	_ = os.Chmod(dbPath+"-shm", 0o600)
 }
 
+func sqliteBridgeDSN(dbPath string) string {
+	pragmas := []string{
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"busy_timeout(5000)",
+		"cache_size(-1024)",
+		"mmap_size(0)",
+		"journal_size_limit(4194304)",
+		"temp_store(FILE)",
+		"synchronous(FULL)",
+	}
+	base := dbPath
+	fragment := ""
+	if i := strings.IndexByte(dbPath, '#'); i >= 0 {
+		base = dbPath[:i]
+		fragment = dbPath[i:]
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+		if strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&") {
+			sep = ""
+		}
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	b.WriteString(sep)
+	for i, pragma := range pragmas {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString("_pragma=")
+		b.WriteString(pragma)
+	}
+	b.WriteString(fragment)
+	return b.String()
+}
+
 func openBridgeSQLite(ctx context.Context, dbPath string) (*sql.DB, error) {
 	if err := ensurePrivateSQLiteFile(dbPath); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqliteBridgeDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE;`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE; PRAGMA synchronous = FULL;`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
@@ -328,17 +375,27 @@ func (b *WhatsmeowBridge) currentClient() *whatsmeow.Client {
 func (b *WhatsmeowBridge) newWhatsmeowClient(deviceStore *store.Device) *whatsmeow.Client {
 	cli := whatsmeow.NewClient(deviceStore, b.log.Sub("client"))
 	cli.EmitAppStateEventsOnFullSync = true
+	cli.ManualHistorySyncDownload = true
 	b.attachClientEventHandler(cli)
 	return cli
 }
 
 func (b *WhatsmeowBridge) attachClientEventHandler(cli *whatsmeow.Client) {
 	cli.AddEventHandler(func(rawEvt any) {
-		if b.currentClient() != cli {
-			return
-		}
-		b.handleEvent(rawEvt)
+		b.dispatchClientEvent(cli, rawEvt)
 	})
+}
+
+func (b *WhatsmeowBridge) dispatchClientEvent(cli *whatsmeow.Client, rawEvt any) {
+	b.mu.RLock()
+	if b.closing || b.client != cli {
+		b.mu.RUnlock()
+		return
+	}
+	b.eventWG.Add(1)
+	b.mu.RUnlock()
+	defer b.eventWG.Done()
+	b.handleEvent(rawEvt)
 }
 
 func (b *WhatsmeowBridge) shouldForceFullContactImport(ctx context.Context, requestedFullSync bool) (bool, error) {
@@ -742,7 +799,41 @@ func (b *WhatsmeowBridge) runPairingLoop(
 	}
 }
 
+func (b *WhatsmeowBridge) connectionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		base := b.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		return base, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if base := b.ctx; base != nil && base != parent {
+		context.AfterFunc(base, cancel)
+	}
+	return ctx, cancel
+}
+
+func (b *WhatsmeowBridge) bindLifecycleContext(ctx context.Context) {
+	if ctx == nil || b.cancel == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		b.cancel()
+		return
+	}
+	stop := context.AfterFunc(ctx, b.cancel)
+	b.mu.Lock()
+	prior := b.lifecycleStop
+	b.lifecycleStop = stop
+	b.mu.Unlock()
+	if prior != nil {
+		prior()
+	}
+}
+
 func (b *WhatsmeowBridge) Start(ctx context.Context) error {
+	b.bindLifecycleContext(ctx)
 	cli := b.currentClient()
 	if cli == nil || cli.Store == nil {
 		return errNotReady
@@ -766,17 +857,30 @@ func (b *WhatsmeowBridge) Start(ctx context.Context) error {
 		go b.runPairingLoop(loopCtx, loopCancel, stopAfter, gen, qrChan, false, false)
 		return nil
 	}
-	connectCtx := b.ctx
-	if connectCtx == nil {
-		connectCtx = context.Background()
-	}
+	connectCtx, cancelConnect := b.connectionContext(ctx)
 	if err := cli.ConnectContext(connectCtx); err != nil {
+		cancelConnect()
 		return fmt.Errorf("connect whatsmeow: %w", err)
 	}
 	return nil
 }
 
 func (b *WhatsmeowBridge) Close() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.closeInternal()
+	})
+	return b.closeErr
+}
+
+func (b *WhatsmeowBridge) closeInternal() error {
+	b.mu.Lock()
+	b.closing = true
+	stopLifecycle := b.lifecycleStop
+	b.lifecycleStop = nil
+	b.mu.Unlock()
+	if stopLifecycle != nil {
+		stopLifecycle()
+	}
 	if b.cancel != nil {
 		b.cancel()
 	}
@@ -786,16 +890,37 @@ func (b *WhatsmeowBridge) Close() error {
 		cli.Disconnect()
 	}
 	b.pairingWG.Wait()
+	b.syncWG.Wait()
+	b.eventWG.Wait()
 	var journalErr error
 	if b.hub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
 		journalErr = b.hub.CloseJournal(ctx)
 		cancel()
+		b.hub.Close()
+	}
+	var storeErr error
+	if b.store != nil {
+		storeErr = b.store.Close()
 	}
 	if b.db != nil {
-		return errors.Join(journalErr, b.db.Close())
+		return errors.Join(journalErr, storeErr, b.db.Close())
 	}
-	return journalErr
+	return errors.Join(journalErr, storeErr)
+}
+
+func (b *WhatsmeowBridge) startSyncContacts(ctx context.Context, gen uint64) {
+	b.mu.Lock()
+	if b.closing {
+		b.mu.Unlock()
+		return
+	}
+	b.syncWG.Add(1)
+	b.mu.Unlock()
+	go func() {
+		defer b.syncWG.Done()
+		b.syncContacts(ctx, gen)
+	}()
 }
 
 func (b *WhatsmeowBridge) markContactsSyncedForGen(gen uint64) {
@@ -836,6 +961,13 @@ func (b *WhatsmeowBridge) isGenActive(gen uint64) bool {
 	return active
 }
 
+func (b *WhatsmeowBridge) contactSyncAttemptTimeout(fullSync bool) time.Duration {
+	if fullSync {
+		return fullContactSyncTimeout
+	}
+	return incrementalContactSyncTimeout
+}
+
 func (b *WhatsmeowBridge) syncContacts(ctx context.Context, gen uint64) {
 	delay := b.syncRetryDelay
 	if delay <= 0 {
@@ -851,7 +983,13 @@ func (b *WhatsmeowBridge) syncContacts(ctx context.Context, gen uint64) {
 		b.bridgeFetchInFlight = true
 		b.mu.Unlock()
 
-		syncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		forcedFullSync, forceErr := b.shouldForceFullContactImport(ctx, fullSync)
+		if forceErr != nil {
+			b.log.Warnf("contact app state sync attempt %d/%d: determine full-sync timeout failed, using full timeout: %v", attempt+1, maxSyncAttempts, forceErr)
+			forcedFullSync = true
+		}
+
+		syncCtx, cancel := context.WithTimeout(ctx, b.contactSyncAttemptTimeout(fullSync || forcedFullSync))
 		err := b.fetchContactsFn(syncCtx, fullSync)
 		cancel()
 
@@ -923,6 +1061,13 @@ func clientJIDs(cli *whatsmeow.Client) (string, string) {
 	return canonicalJID(cli.Store.GetJID()), canonicalJID(cli.Store.GetLID())
 }
 
+func (b *WhatsmeowBridge) StoreID() string {
+	b.mu.RLock()
+	storeID := b.storeID
+	b.mu.RUnlock()
+	return storeID
+}
+
 func (b *WhatsmeowBridge) Health() HealthStatus {
 	b.mu.RLock()
 	connected := b.connected
@@ -952,7 +1097,41 @@ func (b *WhatsmeowBridge) Health() HealthStatus {
 	}
 }
 
+func (b *WhatsmeowBridge) markDisconnectedLocked(clearLogin bool) {
+	b.connGen++
+	b.connected = false
+	if clearLogin {
+		b.loggedIn = false
+		b.syncNeedsFull = false
+	}
+	b.readyEmitted = false
+	b.contactsSynced = false
+	b.syncAttemptActive = false
+	b.syncNeedsRetry = false
+}
+
+func (b *WhatsmeowBridge) publishPermanentDisconnect(reason string, extra map[string]any) {
+	b.mu.Lock()
+	b.markDisconnectedLocked(true)
+	b.mu.Unlock()
+	data := map[string]any{"reason": reason}
+	for k, v := range extra {
+		data[k] = v
+	}
+	b.hub.Publish(BridgeEvent{
+		Type: "disconnected",
+		Data: data,
+	})
+}
+
 func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
+	defer func() {
+		if r := recover(); r != nil {
+			if b.log != nil {
+				b.log.Errorf("recovered panic handling event %T: %v\n%s", rawEvt, r, debug.Stack())
+			}
+		}
+	}()
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		b.ensureContactWritesWrapped()
@@ -977,7 +1156,7 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 		b.mu.Unlock()
 
 		if isLoggedIn {
-			go b.syncContacts(b.ctx, gen)
+			b.startSyncContacts(b.ctx, gen)
 		}
 
 		if shouldEmitReady {
@@ -1051,18 +1230,13 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 			}
 			b.mu.Unlock()
 			if retryGen != 0 {
-				go b.syncContacts(b.ctx, retryGen)
+				b.startSyncContacts(b.ctx, retryGen)
 			}
 		}
 
 	case *events.Disconnected:
 		b.mu.Lock()
-		b.connGen++
-		b.connected = false
-		b.readyEmitted = false
-		b.contactsSynced = false
-		b.syncAttemptActive = false
-		b.syncNeedsRetry = false
+		b.markDisconnectedLocked(false)
 		b.mu.Unlock()
 		b.hub.Publish(BridgeEvent{
 			Type: "disconnected",
@@ -1071,20 +1245,70 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 
 	case *events.LoggedOut:
 		b.mu.Lock()
-		b.connGen++
-		b.connected = false
-		b.loggedIn = false
-		b.readyEmitted = false
-		b.contactsSynced = false
-		b.syncAttemptActive = false
-		b.syncNeedsRetry = false
-		b.syncNeedsFull = false
+		b.markDisconnectedLocked(true)
 		b.mu.Unlock()
 		b.hub.Publish(BridgeEvent{
 			Type: "disconnected",
 			Data: map[string]any{"reason": evt.Reason.String()},
 		})
 		b.restartPairingAfterLogout()
+
+	case *events.StreamReplaced:
+		b.publishPermanentDisconnect("stream_replaced", nil)
+
+	case *events.ClientOutdated:
+		b.publishPermanentDisconnect("client_outdated", nil)
+
+	case *events.TemporaryBan:
+		extra := map[string]any{}
+		if evt != nil {
+			extra["code"] = int(evt.Code)
+			extra["expireSeconds"] = int64(evt.Expire / time.Second)
+		}
+		b.publishPermanentDisconnect("temporary_ban", extra)
+
+	case *events.CATRefreshError:
+		b.publishPermanentDisconnect("cat_refresh_error", nil)
+
+	case *events.ConnectFailure:
+		extra := map[string]any{}
+		if evt != nil {
+			extra["code"] = int(evt.Reason)
+		}
+		b.publishPermanentDisconnect("connect_failure", extra)
+
+	case *events.StreamError:
+		extra := map[string]any{}
+		if evt != nil {
+			if b.log != nil {
+				b.log.Warnf("whatsmeow stream error code=%s", evt.Code)
+			}
+			if evt.Code != "" {
+				extra["code"] = evt.Code
+			}
+		}
+		b.mu.Lock()
+		b.markDisconnectedLocked(false)
+		b.mu.Unlock()
+		data := map[string]any{"reason": "stream_error"}
+		for k, v := range extra {
+			data[k] = v
+		}
+		b.hub.Publish(BridgeEvent{
+			Type: "disconnected",
+			Data: data,
+		})
+
+	case *events.KeepAliveTimeout:
+		if b.log != nil {
+			errorCount := 0
+			var lastSuccess time.Time
+			if evt != nil {
+				errorCount = evt.ErrorCount
+				lastSuccess = evt.LastSuccess
+			}
+			b.log.Warnf("whatsmeow keepalive timeout errorCount=%d lastSuccess=%s", errorCount, lastSuccess.UTC().Format(time.RFC3339))
+		}
 
 	case *events.Message:
 		b.handleIncomingMessage(evt)
@@ -1174,7 +1398,7 @@ func (b *WhatsmeowBridge) invalidateContactSync() {
 	}
 	b.mu.Unlock()
 	if retryGen != 0 {
-		go b.syncContacts(b.ctx, retryGen)
+		b.startSyncContacts(b.ctx, retryGen)
 	}
 }
 
@@ -1197,11 +1421,16 @@ func (b *WhatsmeowBridge) reconcileBulkContactSync(ctx context.Context, contacts
 	if b.store == nil || len(contacts) == 0 {
 		return
 	}
+	jids := make([]string, 0, len(contacts))
 	for _, entry := range contacts {
 		if targetID := entry.JID.ToNonAD().String(); targetID != "" {
-			_ = b.store.ClearUnreconciledContact(ctx, targetID)
+			jids = append(jids, targetID)
 		}
 	}
+	if len(jids) == 0 {
+		return
+	}
+	_ = b.store.ClearUnreconciledContacts(ctx, jids)
 }
 
 func (b *WhatsmeowBridge) ensureContactWritesWrapped() {
@@ -1405,6 +1634,9 @@ type extractedMessage struct {
 	isEdit         bool
 	editedTargetID string
 	isPollVote     bool
+	// attachedText is shown beside the typed text: a link-preview card or a document's
+	// name. The sender's app supplies it, so it can name a different site than the text.
+	attachedText []string
 	// content is the unwrapped message as received (for an edit, the edited
 	// content; view-once content stays wrapped), kept so the message can be forwarded.
 	content *waE2E.Message
@@ -1485,6 +1717,9 @@ func mediaContent(msg *waE2E.Message) (extractedMessage, bool) {
 		media := v.Message().Interface().(captionedMedia)
 		quotedID, isForwarded := extractContextMeta(media.GetContextInfo())
 		out = extractedMessage{msgType: msgType, body: media.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+		if doc, isDocument := media.(*waE2E.DocumentMessage); isDocument {
+			out.attachedText = []string{doc.GetTitle(), doc.GetFileName()}
+		}
 		found = true
 		return false
 	})
@@ -1555,6 +1790,7 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 				body:           inner.body,
 				quotedID:       inner.quotedID,
 				isForwarded:    inner.isForwarded,
+				attachedText:   inner.attachedText,
 				isEdit:         true,
 				editedTargetID: pm.GetKey().GetID(),
 				content:        inner.content,
@@ -1568,10 +1804,11 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
 		quotedID, isForwarded := extractContextMeta(ext.GetContextInfo())
 		return extractedMessage{
-			msgType:     "chat",
-			body:        ext.GetText(),
-			quotedID:    quotedID,
-			isForwarded: isForwarded,
+			msgType:      "chat",
+			body:         ext.GetText(),
+			quotedID:     quotedID,
+			isForwarded:  isForwarded,
+			attachedText: []string{ext.GetTitle(), ext.GetDescription(), ext.GetMatchedText()},
 		}
 	}
 	if media, ok := mediaContent(msg); ok {
@@ -1594,6 +1831,10 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	return extractedMessage{msgType: "unknown"}
 }
 
+func isIgnoredChat(info types.MessageInfo) bool {
+	return info.IsGroup || info.Chat.Server == types.NewsletterServer || info.Chat.Server == types.BroadcastServer
+}
+
 func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
@@ -1606,6 +1847,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	// The owner's own text is matched as a command, so only received messages get the extra text.
+	if !evt.Info.IsFromMe {
+		extracted.body = appendReviewText(extracted.body, extracted.attachedText...)
+	}
 	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
 		b.images.invalidate(string(evt.Info.ID))
 	}
@@ -1614,8 +1859,32 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		return
 	}
 	if extracted.msgType == "protocol" {
-		if pm := evt.Message.GetProtocolMessage(); b.images != nil && pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
-			b.images.invalidate(pm.GetKey().GetID())
+		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
+			targetID := pm.GetKey().GetID()
+			if b.images != nil {
+				b.images.invalidate(targetID)
+			}
+			if targetID != "" {
+				chatID := canonicalJID(evt.Info.Chat)
+				senderID := canonicalJID(evt.Info.Sender)
+				isGroup := evt.Info.IsGroup
+				isChannel := evt.Info.Chat.Server == types.NewsletterServer
+				if !isIgnoredChat(evt.Info) && chatID != "" {
+					b.hub.Publish(BridgeEvent{
+						Type: "message_revoke",
+						Data: map[string]any{
+							"id":         targetID,
+							"chatId":     chatID,
+							"from":       chatID,
+							"author":     senderID,
+							"fromMe":     evt.Info.IsFromMe,
+							"isGroup":    isGroup,
+							"isChannel":  isChannel,
+							"notifyName": evt.Info.PushName,
+						},
+					})
+				}
+			}
 		}
 		return
 	}
@@ -1624,10 +1893,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	senderID := canonicalJID(evt.Info.Sender)
 	isGroup := evt.Info.IsGroup
 	isChannel := evt.Info.Chat.Server == types.NewsletterServer
-	// The bot only acts on DMs. Storing or publishing group and channel traffic would only
-	// crowd DMs out of the message cache (archive ranges, forwards, edit lookups), the SSE
-	// replay ring and the journal.
-	if isGroup || isChannel {
+	// The bot only acts on DMs. Storing or publishing group, channel and broadcast/status
+	// traffic would only crowd DMs out of the message cache (archive ranges, forwards, edit
+	// lookups), the SSE replay ring and the journal.
+	if isIgnoredChat(evt.Info) {
 		return
 	}
 
@@ -1660,6 +1929,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Type: "message_edit",
 			Data: map[string]any{
 				"id":           targetID,
+				"editId":       string(evt.Info.ID),
 				"chatId":       chatID,
 				"from":         chatID,
 				"author":       senderID,
@@ -1758,7 +2028,11 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 }
 
 func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Message) {
-	pollUpdate := unwrapE2EMessage(evt.Message).GetPollUpdateMessage()
+	if evt == nil || evt.Message == nil || isIgnoredChat(evt.Info) {
+		return
+	}
+	content, _, envForwarded := unwrapE2EEnvelopes(evt.Message)
+	pollUpdate := content.GetPollUpdateMessage()
 	if pollUpdate == nil {
 		return
 	}
@@ -1770,7 +2044,9 @@ func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Messag
 	if cli == nil {
 		return
 	}
-	voteMsg, err := cli.DecryptPollVote(ctx, evt)
+	voteEvt := *evt
+	voteEvt.Message = content
+	voteMsg, err := cli.DecryptPollVote(ctx, &voteEvt)
 	if err != nil {
 		b.log.Warnf("failed to decrypt poll vote for %s: %v", parentID, err)
 		return
@@ -1780,12 +2056,20 @@ func (b *WhatsmeowBridge) handlePollVote(ctx context.Context, evt *events.Messag
 		return
 	}
 	selected := ResolvePollVoteOptions(options, voteMsg.GetSelectedOptions())
+	payload := map[string]any{
+		"parentMessageId": parentID,
+		"selectedOptions": selected,
+		"isForwarded":     envForwarded || extractMessageContent(evt.Message).isForwarded,
+	}
+	if chatID := canonicalJID(evt.Info.Chat); chatID != "" {
+		payload["chatId"] = chatID
+	}
+	if voterID := canonicalJID(evt.Info.Sender); voterID != "" {
+		payload["voter"] = voterID
+	}
 	b.hub.Publish(BridgeEvent{
 		Type: "vote_update",
-		Data: map[string]any{
-			"parentMessageId": parentID,
-			"selectedOptions": selected,
-		},
+		Data: payload,
 	})
 }
 

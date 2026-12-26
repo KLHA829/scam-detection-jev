@@ -12,8 +12,9 @@ operator-configured OpenAI-compatible LLM API, and one-time setup downloads
 (the HF encoder `hfl/chinese-roberta-wwm-ext` and the PII head checkpoint).
 At runtime nothing else is sent off-machine — all state and the mask worker
 stay local. The only auxiliary maintenance traffic is the manual/cron
-PhishTank snapshot refresh (`scripts/update-threat-feeds.js`,
-`.github/workflows/update-threat-feeds.yml`), which runs outside the live
+threat-feed snapshot refresh (`scripts/update-threat-feeds.js`,
+`.github/workflows/update-threat-feeds.yml`), which merges PhishTank, HKMA
+Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database outside the live
 message path.
 
 1. **Bot** — `node whatsapp-bot.js` (Node.js 20+). Transport-agnostic
@@ -52,8 +53,8 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    plus brand `lookalike_domain`. There are no natural-language
    warning/intent regexes. Allowlisted `officialHosts` stay readable in the
    prompt; curated hits attach a device-checked note without the raw
-   hostname. `data/threat-feed-hosts.json` (offline PhishTank snapshot) only
-   adds a prompt note — it never archives or blocks.
+   hostname. `data/threat-feed-hosts.json` (offline merged threat-feed
+   snapshot) only adds a prompt note — it never archives or blocks.
 4. **Mask** — `lib/jevlike-client.js` → `POST /v1/mask`; returned spans
    become typed placeholders (`<PHONE_1>`, `<NAME_1>`, `<PII_1>` …; type
    classified from span shape, identical values share one token per batch).
@@ -71,9 +72,10 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
    self-chat without opening a poll or starting a cooldown. The fallback
    schema has no `strong` field and archives on a `scam` label meeting confidence. A
    non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）`
-   (tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count
-   as saved contacts; a confident context `no_action` with `pitch: false`
-   removes that bot-written label, never a user-saved name).
+   when `PITCH_LABEL_ENABLED=true` (opt-in, default `false`; tracked in
+   `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count as saved
+   contacts; a confident context `no_action` with `pitch: false` removes
+   that bot-written label, never a user-saved name).
 6. **Block policy** (`lib/block-policy.js`): an archive recommendation
    upgrades to block (`封鎖·惡意域名` + mute + `blocks.jsonl` entry via
    `BLOCK_LOG_PATH`) only for an unsaved sender with a current-message
@@ -121,7 +123,7 @@ Per `lib/handle-incoming.js` and the DESIGN_DECISIONS.md action matrix:
 | `lib/link-rules.js` | Structural heuristics | Host, lookalike, and email-domain evidence for the prompt; never an action by itself. |
 | `lib/url-extract.js`, `lib/lookalike.js` | Link-rule internals | URL/host/email extraction and brand-lookalike detection used by `lib/link-rules.js`. |
 | `data/malicious-hosts.json` | Curated blocklist | The only automatic-block signal (exact/suffix URL match + unsaved sender + AI-confirmed scam). |
-| `data/threat-feed-hosts.json` | Offline PhishTank snapshot | Prompt evidence note only; manual/cron refresh via `scripts/update-threat-feeds.js`. |
+| `data/threat-feed-hosts.json` | Offline merged threat-feed snapshot (PhishTank, HKMA, Phishing.Database) | Prompt evidence note only; manual/cron refresh via `scripts/update-threat-feeds.js`. |
 
 ## Local state (all gitignored)
 
