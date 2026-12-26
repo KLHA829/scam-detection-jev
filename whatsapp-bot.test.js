@@ -6,13 +6,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { extractDigits } = require('./lib/lid');
-const { isLidId, phoneLookupId, phoneFromLidMapping, resolveRealNumber } = require('./lib/lid');
-const { shouldIgnoreMessage, isOfficialWhatsAppId } = require('./lib/filters');
-const { matchObviousScam } = require('./lib/link-rules');
-const { applyBlockPolicy } = require('./lib/block-policy');
-const { JevlikeClient, resolveMaskUrl } = require('./lib/jevlike-client');
-const { processIncomingMessage } = require('./lib/handle-incoming');
+const { extractDigits } = require('./lib/core/lid');
+const { isLidId, phoneLookupId, phoneFromLidMapping, resolveRealNumber } = require('./lib/core/lid');
+const { shouldIgnoreMessage, isOfficialWhatsAppId } = require('./lib/core/filters');
+const { matchObviousScam } = require('./lib/pipeline/link-rules');
+const { applyBlockPolicy } = require('./lib/core/block-policy');
+const { JevlikeClient, resolveMaskUrl } = require('./lib/clients/jevlike-client');
+const { processIncomingMessage } = require('./lib/pipeline/handle-incoming');
 const {
   handleWaMessage,
   main,
@@ -23,10 +23,10 @@ const {
   createConcurrencyLimiter,
   DEFAULT_INBOUND_MAX_CONCURRENCY,
 } = require('./whatsapp-bot');
-const { createActionPacer } = require('./lib/action-pacer');
-const { createRecentContext } = require('./lib/context-llm');
-const { createOperatorState } = require('./lib/operator-mode');
-const { createReviewQueue } = require('./lib/review-queue');
+const { createActionPacer } = require('./lib/core/action-pacer');
+const { createRecentContext } = require('./lib/pipeline/context-llm');
+const { createOperatorState } = require('./lib/store/operator-mode');
+const { createReviewQueue } = require('./lib/store/review-queue');
 const { llmChatResponse } = require('./test/support/test-llm');
 const { withDb } = require('./lib/store/db');
 const { createStubJevlikeClient } = require('./stub-jevlike');
@@ -1537,7 +1537,7 @@ describe('graceful shutdown and QR cleanup', () => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const outPath = path.join(dir, 'qr.html');
     fs.writeFileSync(outPath, 'qr');
-    const water = require('./lib/malicious-hosts');
+    const water = require('./lib/store/malicious-hosts');
     t.after(() => water.stopMaliciousHostsWatcher());
 
     const signalTarget = makeSignalTarget();
@@ -1577,7 +1577,7 @@ describe('graceful shutdown and QR cleanup', () => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const outPath = path.join(dir, 'qr.html');
     fs.writeFileSync(outPath, 'qr');
-    const water = require('./lib/malicious-hosts');
+    const water = require('./lib/store/malicious-hosts');
     t.after(() => water.stopMaliciousHostsWatcher());
 
     const signalTarget = makeSignalTarget();
@@ -1634,7 +1634,7 @@ describe('graceful shutdown and QR cleanup', () => {
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const outPath = path.join(dir, 'qr.html');
     fs.writeFileSync(outPath, 'qr');
-    const water = require('./lib/malicious-hosts');
+    const water = require('./lib/store/malicious-hosts');
     t.after(() => water.stopMaliciousHostsWatcher());
 
     const signalTarget = makeSignalTarget();

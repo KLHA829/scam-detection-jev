@@ -65,12 +65,13 @@ jobs:
             lean:
               - 'formal/lean/**'
               - '.cursor/skills/verify-formal-invariants/**'
-              - 'lib/handle-incoming.js'
-              - 'lib/block-policy.js'
-              - 'lib/context-llm.js'
-              - 'lib/llm-review.js'
-              - 'lib/link-rules.js'
-              - 'lib/pii-xxx.js'
+              - 'lib/pipeline/handle-incoming.js'
+              - 'lib/core/block-policy.js'
+              - 'lib/pipeline/context-llm.js'
+              - 'lib/pipeline/llm-review.js'
+              - 'lib/clients/chat-client.js'
+              - 'lib/pipeline/link-rules.js'
+              - 'lib/core/pii-xxx.js'
               - 'mask_spans.py'
               - '.github/workflows/test.yml'
 
@@ -262,7 +263,7 @@ jobs:
           cache-to: type=gha,mode=max
       - name: smoke check container
         run: |
-          docker run --rm --entrypoint sh scam-detection-jev:ci -c "test -x /app/wa-bridge/wa-bridge && node -e \"require('./lib/handle-incoming'); console.log('node', process.version, 'ok')\""
+          docker run --rm --entrypoint sh scam-detection-jev:ci -c "test -x /app/wa-bridge/wa-bridge && node -e \"require('./lib/pipeline/handle-incoming'); console.log('node', process.version, 'ok')\""
       - name: build mask worker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

@@ -10,6 +10,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+  LAYERS,
+  SQLITE_OWNER,
+  CHAT_API_OWNER,
+  EGRESS_MODULE_FILES,
+  EGRESS_FETCH_FILES,
+  NETWORK_MODULE_NAMES,
+} = require('./boundaries');
 
 const ROOT = path.join(__dirname, '..');
 let failures = 0;
@@ -28,11 +36,11 @@ function readRepo(rel) {
 }
 
 function gateContextLlmDefault() {
-  const ctx = readRepo('lib/context-llm.js');
+  const ctx = readRepo('lib/pipeline/context-llm.js');
   if (!/envFlag\(env,\s*'CONTEXT_LLM_ENABLED',\s*true\)/.test(ctx)) {
-    fail('lib/context-llm.js must default CONTEXT_LLM_ENABLED to true via envFlag(..., true)');
+    fail('lib/pipeline/context-llm.js must default CONTEXT_LLM_ENABLED to true via envFlag(..., true)');
   } else {
-    pass('lib/context-llm.js defaults CONTEXT_LLM_ENABLED on');
+    pass('lib/pipeline/context-llm.js defaults CONTEXT_LLM_ENABLED on');
   }
 }
 
@@ -106,7 +114,7 @@ function resolveRequireTarget(fromFile, specifier) {
 }
 
 function gateChatApiChokepoint() {
-  const owner = path.normalize(path.join(ROOT, 'lib/llm-review.js'));
+  const owner = path.normalize(path.join(ROOT, CHAT_API_OWNER));
   const files = [
     path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
     ...walkProductionJs(path.join(ROOT, 'lib')),
@@ -116,25 +124,40 @@ function gateChatApiChokepoint() {
   for (const file of files) {
     if (file === owner) continue;
     if (banned.test(fs.readFileSync(file, 'utf8'))) {
-      fail(`${path.relative(ROOT, file)} must reach the chat API only through requestMaskedChat (lib/llm-review.js)`);
+      fail(`${path.relative(ROOT, file)} must reach the chat API only through requestMaskedChat (${CHAT_API_OWNER})`);
       bad += 1;
     }
   }
   if (!bad) pass('chat API is reached only through requestMaskedChat');
 }
 
-const NETWORK_MODULES = /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns|undici|axios|node-fetch|ws)['"]\s*\)/;
+const NETWORK_MODULES = new RegExp(
+  `require\\(\\s*['"](?:node:)?(?:${NETWORK_MODULE_NAMES.join('|')})['"]\\s*\\)`,
+);
 const NETWORK_CALLS = /\bfetch(?:Impl)?\s*\(|\bnew\s+(?:EventSource|WebSocket|XMLHttpRequest)\b/;
 const EGRESS = {
-  modules: ['lib/wa-transport/whatsmeow.js'],
-  calls: [
-    'lib/jevlike-client.js',
-    'lib/llm-review.js',
-    'lib/wa-transport/whatsmeow.js',
-    'lib/caregiver-alert.js',
-  ],
+  modules: [...EGRESS_MODULE_FILES],
+  calls: [...EGRESS_FETCH_FILES],
 };
 const PY_NETWORK = /^\s*(?:import|from)\s+(?:requests|httpx|aiohttp|socket|urllib\.request|http\.client)\b/m;
+
+function gateSqliteOwner() {
+  const owner = path.normalize(path.join(ROOT, SQLITE_OWNER));
+  const files = [
+    path.normalize(path.join(ROOT, 'whatsapp-bot.js')),
+    ...walkProductionJs(path.join(ROOT, 'lib')),
+  ];
+  const banned = /require\(\s*['"](?:node:)?sqlite['"]\s*\)/;
+  let bad = 0;
+  for (const file of files) {
+    if (file === owner) continue;
+    if (banned.test(fs.readFileSync(file, 'utf8'))) {
+      fail(`${path.relative(ROOT, file)} must not require SQLite (owner: ${SQLITE_OWNER})`);
+      bad += 1;
+    }
+  }
+  if (!bad) pass('SQLite is required only by lib/store/db.js');
+}
 
 function gateEgress() {
   let bad = 0;
@@ -214,11 +237,34 @@ function gateNoCircularRequires() {
   }
 }
 
+function gateLibRootProductionFiles() {
+  const libDir = path.join(ROOT, 'lib');
+  const offenders = fs.readdirSync(libDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.js') && !entry.name.endsWith('.test.js'))
+    .map((entry) => `lib/${entry.name}`)
+    .sort();
+  if (offenders.length > 0) {
+    fail(`production JS must live inside lib/{${Object.keys(LAYERS).join(',')}}/ (found: ${offenders.join(', ')})`);
+    return;
+  }
+  const layerDirs = new Set(Object.values(LAYERS).map((layer) => layer.dir));
+  const stray = walkProductionJs(libDir)
+    .map((file) => path.relative(ROOT, file).split(path.sep).join('/'))
+    .filter((rel) => ![...layerDirs].some((dir) => rel.startsWith(`${dir}/`)));
+  if (stray.length > 0) {
+    fail(`production JS outside the five lib layers: ${stray.join(', ')}`);
+    return;
+  }
+  pass('lib/ root contains no production JS and every lib file is inside a layer');
+}
+
 gateContextLlmDefault();
 gateAgentsMdPaths();
 gateNoCircularRequires();
 gateChatApiChokepoint();
 gateEgress();
+gateSqliteOwner();
+gateLibRootProductionFiles();
 
 if (failures > 0) {
   console.error(`ci-static-gates: ${failures} gate(s) failed`);

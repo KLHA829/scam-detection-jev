@@ -77,7 +77,7 @@ When a suspicious message arrives in a 1:1 WhatsApp chat, the bot posts its warn
   - Which option do they choose when asked which number to call to check a family money request?
 
 ### Scenario 7 — Quiet Personal Notes
-> **Build routing note:** On this build (`lib/operator-commands.js`), unquoted self-chat personal notes stay quiet regardless of length. Only recognised commands (such as 「選單」 or 「設定」) open the menu or settings poll.
+> **Build routing note:** On this build (`lib/operator/commands.js`), unquoted self-chat personal notes stay quiet regardless of length. Only recognised commands (such as 「選單」 or 「設定」) open the menu or settings poll.
 - **Setup:** Participant types a normal personal note in self-chat (e.g., 「聽日朝早去街市買菜同記得攞包裹」).
 - **Observe:**
   - Does the bot stay quiet on the personal note (no confusing error message or menu spam)?

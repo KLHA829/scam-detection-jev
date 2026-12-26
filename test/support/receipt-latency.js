@@ -2,8 +2,8 @@
 
 const { performance } = require('node:perf_hooks');
 const { handleWaMessage } = require('../../whatsapp-bot');
-const { stripBotPrefix } = require('../../lib/bot-message');
-const { createActionPacer } = require('../../lib/action-pacer');
+const { stripBotPrefix } = require('../../lib/core/bot-message');
+const { createActionPacer } = require('../../lib/core/action-pacer');
 
 async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails = false } = {}) {
   const events = [];

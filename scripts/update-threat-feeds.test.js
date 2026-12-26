@@ -22,8 +22,8 @@ const {
   HKMA_FRAUD_SCAMS_URL,
   PHISHING_DATABASE_URL,
 } = require('./update-threat-feeds');
-const { matchLinkScam } = require('../lib/link-rules');
-const { resetMaliciousHostsCache } = require('../lib/malicious-hosts');
+const { matchLinkScam } = require('../lib/pipeline/link-rules');
+const { resetMaliciousHostsCache } = require('../lib/store/malicious-hosts');
 const { loadLegitMessages } = require('../test/support/legit-fpr');
 
 const PHISHTANK_HEADER =

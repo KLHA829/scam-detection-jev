@@ -46,15 +46,15 @@ const {
   heuristicEnabled,
   matchObviousScam,
   shortLinkHitInText,
-} = require('../lib/link-rules');
-const { applyBlockPolicy } = require('../lib/block-policy');
+} = require('../lib/pipeline/link-rules');
+const { applyBlockPolicy } = require('../lib/core/block-policy');
 const {
   applyContextLlmDecision,
   buildChatTranscript,
   maskMessagesForLlm,
   reviewOpeningMessages,
-} = require('../lib/context-llm');
-const { createMaskClient } = require('../lib/jevlike-client');
+} = require('../lib/pipeline/context-llm');
+const { createMaskClient } = require('../lib/clients/jevlike-client');
 const { createStubJevlikeClient } = require('../stub-jevlike');
 const {
   createLlmReviewConfig,
@@ -62,7 +62,7 @@ const {
   reviewRedactedMessage,
   mergeLlmDecision,
   resolveChatCompletionsUrl,
-} = require('../lib/llm-review');
+} = require('../lib/pipeline/llm-review');
 
 const ROOT = path.join(__dirname, '..');
 const DEFAULT_FIXTURE = path.join(ROOT, 'fixtures', 'review-eval-smoke.json');
@@ -489,7 +489,7 @@ async function evaluateRows(rows, options = {}) {
       }
     }
 
-    /** @type {import('../lib/types').LlmReviewResult | import('../lib/types').ContextLlmResult | null} */
+    /** @type {import('../lib/core/types').LlmReviewResult | import('../lib/core/types').ContextLlmResult | null} */
     let llmReview = null;
     /** @type {number | null} */
     let latencyMs = null;

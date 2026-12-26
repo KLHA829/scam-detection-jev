@@ -21,7 +21,7 @@
 const fs = require('fs');
 const path = require('path');
 const psl = require('psl');
-const { isAllowlistedHost } = require('../lib/lookalike');
+const { isAllowlistedHost } = require('../lib/pipeline/lookalike');
 
 const PHISHTANK_CSV_URL = 'https://data.phishtank.com/data/online-valid.csv';
 const HKMA_FRAUD_SCAMS_URL =

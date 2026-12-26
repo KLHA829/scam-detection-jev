@@ -4,7 +4,7 @@
 const crypto = require('node:crypto');
 const http = require('node:http');
 
-const { SETUP_POLL_NAME, parseSetupChoice } = require('../../lib/review-prompt');
+const { SETUP_POLL_NAME, parseSetupChoice } = require('../../lib/core/review-prompt');
 const { createBridgeRequestHandler } = require('./bridge');
 const {
   MAX_REPLAY_EVENTS,
