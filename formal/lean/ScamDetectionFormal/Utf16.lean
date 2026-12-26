@@ -3,8 +3,8 @@ import ScamDetectionFormal.Spans
 /-!
 # Unbounded Inductive Proofs for UTF-16 Span Conversion
 
-Models `_sanitize_surrogates` (`mask_spans.py:865`) and `_to_utf16_spans`
-(`mask_spans.py:872-891`) for arbitrary-length Unicode code-point sequences.
+Models `_sanitize_surrogates` (`mask_spans.py`) and `_to_utf16_spans`
+(`mask_spans.py`) for arbitrary-length Unicode code-point sequences.
 Current `_to_utf16_spans` counts non-BMP code points before each offset with
 `bisect_left` over `_NON_BMP`; `utf16Prefix` is the equivalent prefix sum of
 UTF-16 widths (non-BMP width 2, BMP and lone surrogates width 1).

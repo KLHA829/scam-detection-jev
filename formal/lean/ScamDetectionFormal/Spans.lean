@@ -1,7 +1,7 @@
 /-!
 # Unbounded Inductive Proofs for PII Span Merging
 
-Models `mergeSpans` (`lib/pii-xxx.js`) and `merge_mask_spans` (`mask_spans.py`)
+Models `mergeSpans` (`lib/core/pii-xxx.js`) and `merge_mask_spans` (`mask_spans.py`)
 in Lean 4 and proves for arbitrary-length span lists and arbitrary natural-number
 coordinates:
   1. `mergeSpans_disjointSorted`: output is sorted, strictly non-overlapping,
@@ -31,7 +31,7 @@ end Span
 def ListCovers (xs : List Span) (x : Nat) : Prop :=
   ∃ s ∈ xs, s.covers x
 
-/-- Order key matching `lib/pii-xxx.js:89` and `mask_spans.py:268`:
+/-- Order key matching `lib/core/pii-xxx.js` and `mask_spans.py`:
     ascending `start`, tie-broken by descending `stop`. -/
 def spanLe (a b : Span) : Bool :=
   decide (a.start < b.start ∨ (a.start = b.start ∧ b.stop ≤ a.stop))
@@ -48,7 +48,7 @@ def filterNonEmpty (xs : List Span) : List Span :=
   xs.filter (fun s => decide (s.start < s.stop))
 
 /-- Single forward pass over a `start`-sorted list merging any overlapping spans
-    (`next.start < cur.stop`), matching `lib/pii-xxx.js:91-104` and `mask_spans.py:281-296`. -/
+    (`next.start < cur.stop`), matching `lib/core/pii-xxx.js` and `mask_spans.py`. -/
 def mergeStep (cur : Span) : List Span → List Span
   | [] => [cur]
   | next :: rest =>

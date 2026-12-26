@@ -3,7 +3,7 @@
 'use strict';
 
 /**
- * Fast CI checks: CONTEXT_LLM default consistency, AGENTS.md paths, require cycles,
+ * Fast CI checks: CONTEXT_LLM default consistency, AGENTS.md and formal-proof doc paths, require cycles,
  * chat API chokepoint, and egress boundaries.
  * Complements lib/agent-trust.test.js (npm test) with a cheap gate that needs no npm ci.
  */
@@ -88,6 +88,26 @@ function gateAgentsMdPaths() {
   } else {
     pass('AGENTS.md file map and links resolve on disk');
   }
+}
+
+function gateFormalDocPaths() {
+  const leanDir = 'formal/lean/ScamDetectionFormal';
+  const docs = [
+    '.cursor/skills/verify-formal-invariants/SKILL.md',
+    'formal/lean/README.md',
+    ...fs.readdirSync(path.join(ROOT, leanDir)).map((name) => `${leanDir}/${name}`),
+  ];
+  let bad = 0;
+  for (const doc of docs) {
+    const refs = readRepo(doc).match(/(?<![\w./-])(?:lib\/[\w./-]+\.js|\w+\.py)\b/g) || [];
+    for (const ref of new Set(refs)) {
+      if (!fs.existsSync(path.join(ROOT, ref))) {
+        fail(`${doc} names missing production file ${ref}; re-check the proof's coverage and update the path`);
+        bad += 1;
+      }
+    }
+  }
+  if (!bad) pass('formal proof docs name production files that exist');
 }
 
 function walkProductionJs(dir) {
@@ -260,6 +280,7 @@ function gateLibRootProductionFiles() {
 
 gateContextLlmDefault();
 gateAgentsMdPaths();
+gateFormalDocPaths();
 gateNoCircularRequires();
 gateChatApiChokepoint();
 gateEgress();

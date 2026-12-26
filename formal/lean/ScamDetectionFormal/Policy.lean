@@ -2,8 +2,8 @@
 # Machine-Checked Proofs for the Inbound Scam-Detection Decision Policy
 
 Pure Lean 4 specification of the current `main` inbound decision policy
-(`lib/handle-incoming.js`, `lib/block-policy.js`, `lib/context-llm.js`,
-`lib/llm-review.js`) over arbitrary-precision integer-scaled confidence values
+(`lib/pipeline/handle-incoming.js`, `lib/core/block-policy.js`, `lib/pipeline/context-llm.js`,
+`lib/pipeline/llm-review.js`) over arbitrary-precision integer-scaled confidence values
 `(confidence, minConfidence, scale : Int)` with `scale > 0`, `0 ≤ minConfidence ≤ scale`,
 and arbitrary `confidence : Int` (including out-of-range values `< 0` or `> scale`).
 
@@ -115,19 +115,19 @@ structure PolicyOutcome where
   warnFirstContact : Bool
   deriving DecidableEq, Repr
 
-/-! ### Mirrors of `lib/handle-incoming.js`, `lib/block-policy.js`,
-    `lib/context-llm.js`, `lib/llm-review.js` -/
+/-! ### Mirrors of `lib/pipeline/handle-incoming.js`, `lib/core/block-policy.js`,
+    `lib/pipeline/context-llm.js`, `lib/pipeline/llm-review.js` -/
 
 def isUnsaved (inp : PolicyInput) : Bool :=
   decide (inp.savedContact = .unsaved)
 
-/-- Matches `isCuratedMaliciousHit` (`lib/link-rules.js:116`):
+/-- Matches `isCuratedMaliciousHit` (`lib/pipeline/link-rules.js`):
     curated malicious URL host or email-domain host. -/
 def isCuratedReviewHit (inp : PolicyInput) : Bool :=
   inp.heuristicHit &&
   decide (inp.heuristicId = .maliciousHost ∨ inp.heuristicId = .maliciousEmailHost)
 
-/-- Matches `blockEligibility` (`lib/block-policy.js:78`):
+/-- Matches `blockEligibility` (`lib/core/block-policy.js`):
     only a curated malicious URL host can auto-block, never an email domain. -/
 def isBlockHost (inp : PolicyInput) : Bool :=
   inp.heuristicHit && decide (inp.heuristicId = .maliciousHost)
@@ -152,7 +152,7 @@ def reviewConfirmsArchive (inp : PolicyInput) : Bool :=
       let heldForMore := effFirst && !inp.strong && !isCuratedReviewHit inp
       wantsArchive && !heldForMore && meetsMinConfidence inp
 
-/-- `modelSavedContact` (`lib/handle-incoming.js:491`): a restored chat or a
+/-- `modelSavedContact` (`lib/pipeline/handle-incoming.js`): a restored chat or a
     corrupt/unreadable restored-chat registry protects non-curated verdicts. -/
 def modelSavedContact (inp : PolicyInput) : SavedContact :=
   if inp.userRestoredDegraded || (inp.userRestored && !isCuratedReviewHit inp) then
@@ -160,7 +160,7 @@ def modelSavedContact (inp : PolicyInput) : SavedContact :=
   else
     inp.savedContact
 
-/-- Context pitch-label decision (`lib/context-llm.js:939`): opt-in, confident
+/-- Context pitch-label decision (`lib/pipeline/context-llm.js`): opt-in, confident
     `pitch: true`, unsaved `modelSavedContact`, and review does not archive. -/
 def contextLabelsPitch (inp : PolicyInput) : Bool :=
   decide (inp.mode = .context) &&
@@ -192,13 +192,13 @@ def prePolicyAction (inp : PolicyInput) : DecisionAction :=
   else if contextLabelsPitch inp then .label
   else .ignore
 
-/-- `blockEligibility` (`lib/block-policy.js:70`): unsaved + block enabled +
+/-- `blockEligibility` (`lib/core/block-policy.js`): unsaved + block enabled +
     curated malicious URL host only. -/
 def blockEligible (inp : PolicyInput) : Bool :=
   inp.blockEnabled && isUnsaved inp && isBlockHost inp
 
 /-- `applyBlockPolicy` followed by the `pitchLabelEnabled` label filter
-    (`lib/handle-incoming.js:706-717`). -/
+    (`lib/pipeline/handle-incoming.js`). -/
 def postPolicyAction (inp : PolicyInput) : DecisionAction :=
   let a :=
     if prePolicyAction inp = .archive && blockEligible inp then .block
@@ -212,7 +212,7 @@ def heldBlockDecision (inp : PolicyInput) : Bool :=
 def finalDecisionAction (inp : PolicyInput) : DecisionAction :=
   if heldBlockDecision inp then .archive else postPolicyAction inp
 
-/-- `mayChangeContact` (`lib/handle-incoming.js:693`): archiving, blocking, and
+/-- `mayChangeContact` (`lib/pipeline/handle-incoming.js`): archiving, blocking, and
     label writes are permitted only for an unsaved sender in automatic, unpaused
     mode with no hold/degradation and with page permission. -/
 def mayChangeContact (inp : PolicyInput) : Bool :=
@@ -223,14 +223,14 @@ def mayChangeContact (inp : PolicyInput) : Bool :=
   decide (inp.operatorMode = .automatic) &&
   !inp.paused
 
-/-- `mustDefer` (`lib/handle-incoming.js:700`): non-curated writes in restored
+/-- `mustDefer` (`lib/pipeline/handle-incoming.js`): non-curated writes in restored
     chats also defer; curated hits clear only the restored-chat deferral. -/
 def mustDefer (inp : PolicyInput) : Bool :=
   !mayChangeContact inp ||
   inp.userRestoredDegraded ||
   (inp.userRestored && !isCuratedReviewHit inp)
 
-/-- `clearsPitchLabel` (`lib/context-llm.js:922`) under the context branch. -/
+/-- `clearsPitchLabel` (`lib/pipeline/context-llm.js`) under the context branch. -/
 def clearRequested (inp : PolicyInput) : Bool :=
   decide (inp.mode = .context) &&
   inp.trigger &&
