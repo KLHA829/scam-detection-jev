@@ -7,7 +7,7 @@ const log = require('../../lib/log');
 const { processIncomingMessage } = require('../../lib/handle-incoming');
 const { createRecentContext } = require('../../lib/context-llm');
 const { createStubJevlikeClient } = require('../../stub-jevlike');
-const { notScamLlmFetch } = require('../../lib/test-llm');
+const { notScamLlmFetch } = require('../support/test-llm');
 
 const ROOT = path.join(__dirname, '..', '..');
 const CORPUS_PATH = path.join(ROOT, 'fixtures', 'legit-messages.json');

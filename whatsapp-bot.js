@@ -6,7 +6,7 @@ const qrcode = require('qrcode-terminal');
 
 const log = require('./lib/log');
 const { writeQrFile, removeQrFile } = require('./lib/qr-pairing');
-const { createWhatsAppTransport } = require('./lib/wa-transport');
+const { createWhatsAppTransport } = require('./lib/wa-transport/whatsmeow');
 const { createMaskClient } = require('./lib/jevlike-client');
 const {
   processIncomingMessage,

@@ -1,6 +1,6 @@
 'use strict';
 
-const { WA_TRANSPORT } = require('../../lib/wa-transport');
+const { WA_TRANSPORT } = require('../../lib/wa-transport/whatsmeow');
 
 function createMockTransport(overrides = {}) {
   const listeners = new Map();

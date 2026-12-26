@@ -20,7 +20,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `lib/block-policy.js`, `lib/wa-actions.js`, `lib/operator-mode.js`, `lib/review-queue.js` | graded block, paced writes, automatic vs guided self-chat review |
 | `lib/types.js` | shared JSDoc `@typedef` contracts for pipeline, LLM, transport, and review queue (`checkJs: true`) |
 | `lib/operator-commands.js`, `lib/bot-contact-names.js`, `lib/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
-| `lib/mini-whatsapp.js` (+ `-bridge.js` routes, `-util.js` helpers), `lib/mini-whatsapp-ui.js`, `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
+| `tools/mini-whatsapp/` (index/bridge/ui/util + test), `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
 | `formal/lean/`, `.cursor/skills/verify-formal-invariants/SKILL.md` | Lean 4.16.0 machine-checked proofs for inbound policy, PII span merging, and UTF-16 conversion (`formal/lean/verify.sh`) |
 

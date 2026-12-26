@@ -10,8 +10,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { createMiniWhatsApp } = require('../lib/mini-whatsapp');
-const { renderMiniWhatsAppHtml } = require('../lib/mini-whatsapp-ui');
+const { createMiniWhatsApp } = require('../tools/mini-whatsapp');
+const { renderMiniWhatsAppHtml } = require('../tools/mini-whatsapp/ui');
 
 function parseArgs(argv) {
   const args = {

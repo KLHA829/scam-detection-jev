@@ -1,6 +1,6 @@
 'use strict';
 
-const { createStubJevlikeClient } = require('../stub-jevlike');
+const { createStubJevlikeClient } = require('../../stub-jevlike');
 
 /** Chat API reply; a context verdict is `strong` unless the test says otherwise. */
 function llmChatResponse(obj, status = 200) {

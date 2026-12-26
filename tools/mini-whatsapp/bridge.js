@@ -10,7 +10,7 @@ const {
   isLidJid,
   readJsonBody,
   writeJson,
-} = require('./mini-whatsapp-util');
+} = require('./util');
 
 /**
  * @param {Object} ctx simulator state and mutators owned by `createMiniWhatsApp`;

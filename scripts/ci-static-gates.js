@@ -126,12 +126,11 @@ function gateChatApiChokepoint() {
 const NETWORK_MODULES = /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns|undici|axios|node-fetch|ws)['"]\s*\)/;
 const NETWORK_CALLS = /\bfetch(?:Impl)?\s*\(|\bnew\s+(?:EventSource|WebSocket|XMLHttpRequest)\b/;
 const EGRESS = {
-  modules: ['lib/mini-whatsapp.js', 'lib/mini-whatsapp-util.js', 'lib/wa-transport/whatsmeow.js'],
+  modules: ['lib/wa-transport/whatsmeow.js'],
   calls: [
     'lib/jevlike-client.js',
     'lib/llm-review.js',
     'lib/wa-transport/whatsmeow.js',
-    'lib/mini-whatsapp-ui.js',
     'lib/caregiver-alert.js',
   ],
 };
