@@ -1929,6 +1929,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Type: "message_edit",
 			Data: map[string]any{
 				"id":           targetID,
+				"editId":       string(evt.Info.ID),
 				"chatId":       chatID,
 				"from":         chatID,
 				"author":       senderID,

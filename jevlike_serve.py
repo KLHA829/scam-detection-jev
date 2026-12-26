@@ -975,21 +975,13 @@ def _load_torch_runtime(path: Path, device_name: str, threads: int) -> dict:
         device_name = "cpu"
     device = torch.device(device_name)
 
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoTokenizer
+
+    from encoder_loader import load_encoder_model
 
     print(ENCODER_DOWNLOAD_NOTE, file=sys.stderr, flush=True)
     tokenizer = AutoTokenizer.from_pretrained(encoder, use_fast=True)
-    try:
-        encoder_model = AutoModel.from_pretrained(
-            encoder,
-            add_pooling_layer=False,
-            low_cpu_mem_usage=True,
-        )
-    except TypeError:
-        try:
-            encoder_model = AutoModel.from_pretrained(encoder, low_cpu_mem_usage=True)
-        except TypeError:
-            encoder_model = AutoModel.from_pretrained(encoder)
+    encoder_model = load_encoder_model(encoder)
     if lora_state:
         apply_lora_state_to_encoder(encoder_model, lora_state, config)
     if hasattr(encoder_model, "requires_grad_"):
