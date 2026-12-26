@@ -1,0 +1,57 @@
+name: formal-lean
+
+on:
+  pull_request:
+    paths:
+      - 'formal/lean/**'
+      - '.cursor/skills/verify-formal-invariants/**'
+      - '.github/workflows/formal-lean.yml'
+      - 'lib/handle-incoming.js'
+      - 'lib/block-policy.js'
+      - 'lib/context-llm.js'
+      - 'lib/llm-review.js'
+      - 'lib/link-rules.js'
+      - 'lib/pii-xxx.js'
+      - 'mask_spans.py'
+  push:
+    branches: [main]
+    paths:
+      - 'formal/lean/**'
+      - '.cursor/skills/verify-formal-invariants/**'
+      - '.github/workflows/formal-lean.yml'
+      - 'lib/handle-incoming.js'
+      - 'lib/block-policy.js'
+      - 'lib/context-llm.js'
+      - 'lib/llm-review.js'
+      - 'lib/link-rules.js'
+      - 'lib/pii-xxx.js'
+      - 'mask_spans.py'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: elan-cache
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('formal/lean/lean-toolchain') }}
+      - name: install elan and toolchain
+        if: steps.elan-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- --no-modify-path -y --default-toolchain "$(cat formal/lean/lean-toolchain)"
+      - name: build Lean 4 proofs and audit kernel axioms
+        shell: bash
+        run: bash formal/lean/verify.sh
