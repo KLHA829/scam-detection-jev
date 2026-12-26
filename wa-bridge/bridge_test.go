@@ -2952,6 +2952,9 @@ func TestWrappedCaptionEditPublishesNewCaption(t *testing.T) {
 		}},
 	})
 	edit := read("message_edit")
+	if edit["editId"] != "edit-doc-1" {
+		t.Fatalf("published edit ID = %v, want the edit's own envelope ID", edit["editId"])
+	}
 	if edit["id"] != "doc-1" || edit["type"] != "document" || edit["body"] != "Invoice attached, pay now https://evil.example/x" || edit["prevBody"] != "Invoice attached" {
 		t.Fatalf("published edit = id %v type %v body %q prevBody %v", edit["id"], edit["type"], edit["body"], edit["prevBody"])
 	}
