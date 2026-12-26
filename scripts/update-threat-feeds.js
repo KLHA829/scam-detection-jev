@@ -427,6 +427,7 @@ async function fetchHkmaHosts(options = {}) {
   const hosts = [];
   const seen = new Set();
   let offset = 0;
+  /** @type {number | null} */
   let total = null;
   for (let page = 0; page < maxPages && hosts.length < maxHosts; page += 1) {
     const pageUrl = new URL(url);
@@ -501,6 +502,7 @@ function mergeThreatFeeds(sourceResults, options = {}) {
 function atomicWriteJson(outPath, payload, fsImpl = fs) {
   const tmp = `${outPath}.${process.pid}.tmp`;
   fsImpl.mkdirSync(path.dirname(outPath), { recursive: true });
+  /** @type {number | null} */
   let fd = null;
   try {
     fd = fsImpl.openSync(tmp, 'w');
@@ -513,11 +515,11 @@ function atomicWriteJson(outPath, payload, fsImpl = fs) {
     if (fd !== null) {
       try {
         fsImpl.closeSync(fd);
-      } catch {}
+      } catch { /* best-effort close */ }
     }
     try {
       fsImpl.unlinkSync(tmp);
-    } catch {}
+    } catch { /* best-effort temp cleanup */ }
     throw err;
   }
 }

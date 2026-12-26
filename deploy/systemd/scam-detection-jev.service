@@ -52,7 +52,7 @@ Environment=RECENT_CONTEXT_PATH=/var/lib/scam-detection-jev/recent-context.json
 Environment=BLOCK_LOG_PATH=/var/lib/scam-detection-jev/blocks.jsonl
 Environment=WA_QR_OUT_PATH=/var/lib/scam-detection-jev/qr.html
 
-# Adjust if Node.js 20+ is installed elsewhere (e.g. /usr/local/bin/node).
+# Adjust if Node.js 22+ (>=22.13) is installed elsewhere (e.g. /usr/local/bin/node).
 ExecStart=/usr/bin/node /opt/scam-detection-jev/whatsapp-bot.js
 
 Restart=on-failure

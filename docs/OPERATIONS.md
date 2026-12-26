@@ -40,7 +40,7 @@ The templates in [`deploy/systemd/`](../deploy/systemd/) assume this layout:
 
 ### Prerequisites
 
-- **Node.js 20+**, **Python 3.11+** (3.10 also works), **Go 1.26+** (to build
+- **Node.js 22+ (>=22.13)**, **Python 3.11+** (3.10 also works), **Go 1.26+** (to build
   `wa-bridge`), 64-bit Raspberry Pi OS / Linux (`aarch64` or `amd64`). A 4 GB+
   Raspberry Pi 4 or newer is recommended. `JEVLIKE_DEVICE=cpu` is the default.
 - System packages used by the examples below: `git`, `python3`, `python3-venv`,
@@ -724,7 +724,7 @@ account/pairing steps with the parent's phone only after all checks pass.
 - [ ] Target hardware is a 4 GB+ 64-bit Raspberry Pi 4/5 or Linux mini-PC with
       reliable power supply, cooling, quality SD/USB storage, and backups of
       the OS configuration. Timezone is Hong Kong (`timedatectl`), NTP enabled.
-- [ ] Node 20+, Python 3.11+, Go 1.26+ build completed; `wa-bridge/wa-bridge`
+- [ ] Node 22+ (>=22.13), Python 3.11+, Go 1.26+ build completed; `wa-bridge/wa-bridge`
       exists and is executable; `npm ci --omit=dev` dependencies installed.
 - [ ] Checkpoint `models/jevlike_hf_pii_mask.pt` downloaded and verified;
       pre-exported ONNX cache present in

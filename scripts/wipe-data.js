@@ -205,6 +205,7 @@ function wipeData({ dir = process.cwd(), confirm = false, env = process.env } = 
  * @returns {{ dir: string, confirm: boolean, help: boolean }}
  */
 function parseArgs(argv) {
+  /** @type {string | null} */
   let dir = null;
   let confirm = false;
   let help = false;
