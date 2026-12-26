@@ -783,6 +783,134 @@ class HighPrecisionVerifierTests(unittest.TestCase):
                 self.assertEqual(serve._finalize_mask_spans(text, []), [])
 
 
+class LiveOtpAndHkLureRegressionTests(unittest.TestCase):
+    def test_finalize_masks_live_cue_gated_otps_without_model_spans(self):
+        for text, code in (
+            ("你嘅驗證碼係 839201，千祈唔好話畀人知", "839201"),
+            ("一次性密碼：482910", "482910"),
+            ("短訊密碼 739104", "739104"),
+            ("Your OTP is 654321", "654321"),
+            ("Your one-time password is 739104.", "739104"),
+            ("2FA: 482910", "482910"),
+            ("OTP 123 456", "123 456"),
+            ("驗證碼 1234-5678", "1234-5678"),
+            ("verification code: 918273", "918273"),
+            ("one-time passcode 551203", "551203"),
+        ):
+            with self.subTest(text=text):
+                spans = serve._finalize_mask_spans(text, [])
+                covered = [
+                    (text[span["start"] : span["end"]], span["label"])
+                    for span in spans
+                ]
+                self.assertIn((code, "otp"), covered)
+                self.assertNotIn("驗證碼", _covered(text, spans))
+                self.assertNotIn("密碼", _covered(text, spans))
+
+    def test_finalize_does_not_false_mask_non_otp_numbers(self):
+        for text in (
+            "promo code 2026",
+            "error code 4040",
+            "訂單編號：123456",
+            "驗證碼唔好畀人。金額 5000 元",
+            "驗證碼有效期至 2026-04-01",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(serve._finalize_mask_spans(text, []), [])
+
+    def test_hk_institution_lures_clear_in_prose_but_stay_masked_in_urls(self):
+        import pii_mask_head as mh
+
+        terms = (
+            "滙豐",
+            "匯豐",
+            "恒生",
+            "恆生",
+            "中銀",
+            "中银",
+            "渣打",
+            "星展",
+            "花旗",
+            "東亞",
+            "东亚",
+            "八達通",
+            "八达通",
+            "支付寶",
+            "支付宝",
+            "順豐",
+            "顺丰",
+            "易通行",
+            "香港郵政",
+            "香港邮政",
+            "警察",
+            "警務處",
+            "警务处",
+            "反詐騙協調中心",
+            "反诈骗协调中心",
+            "海關",
+            "海关",
+            "入境處",
+            "入境处",
+            "稅務局",
+            "税务局",
+            "衛生署",
+            "衞生署",
+            "卫生署",
+            "醫管局",
+            "医管局",
+            "金管局",
+            "廉政公署",
+            "HSBC",
+            "BOCHK",
+            "DBS",
+            "HKMA",
+            "AlipayHK",
+            "Octopus",
+            "Carousell",
+        )
+        for term in terms:
+            text = (
+                f"呢度係 {term} 通知你"
+                if term.isascii()
+                else f"呢度係{term}銀行通知你"
+            )
+            start = text.index(term)
+            flags = [False] * len(text)
+            for index in range(start, start + len(term)):
+                flags[index] = True
+            out = mh.clear_lure_chars(text, list(flags))
+            spans = serve._finalize_mask_spans(
+                text,
+                [{"start": start, "end": start + len(term), "label": "model"}],
+            )
+            with self.subTest(term=term):
+                self.assertFalse(any(out[start : start + len(term)]), term)
+                self.assertNotIn(term, _covered(text, spans))
+
+        for text, term in (
+            ("睇 hsbc-secure.com 更新資料", "hsbc"),
+            ("HSBC.verify.biz", "HSBC"),
+            ("user@hsbc-fake.com", "hsbc"),
+            ("登入 https://hsbc-fake.com/login", "hsbc"),
+            ("myhsbc123", "hsbc"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertTrue(all(out[pos : pos + len(term)]), text)
+
+        for text, term in (
+            ("Your OTP.", "OTP"),
+            ("I'm the buyer from Carousell.", "Carousell"),
+        ):
+            with self.subTest(text=text):
+                flags = [True] * len(text)
+                out = mh.clear_lure_chars(text, list(flags))
+                pos = text.index(term)
+                self.assertFalse(any(out[pos : pos + len(term)]), text)
+
+
 class MaskSpanTests(unittest.TestCase):
     def test_span_helpers_stay_importable_from_jevlike_serve(self):
         import mask_spans
@@ -3043,6 +3171,76 @@ class MaskHeadLoadTests(unittest.TestCase):
         serve._MASK_PATH = saved["path"]
         serve._MASK_THRESHOLD = saved["threshold"]
         serve._MASK_OPTION_CACHE = saved["cache"]
+
+
+class LegacyEncoderLoadTests(unittest.TestCase):
+    """The default encoder ships only a legacy pickle that current PyTorch refuses."""
+
+    def _load(self, tmp, trusted):
+        import hashlib
+        import pickle
+        import types
+
+        import encoder_loader
+
+        weights = Path(tmp) / encoder_loader.LEGACY_WEIGHTS_NAME
+        weights.write_bytes(b"legacy weights")
+        calls = {"unpickled": [], "state": None}
+
+        class AutoModel:
+            @staticmethod
+            def from_pretrained(_name, **_kwargs):
+                raise pickle.UnpicklingError("not in the zipfile format")
+
+        class BertModel:
+            @staticmethod
+            def from_pretrained(name, *, config, state_dict, add_pooling_layer):
+                self.assertIsNone(name)
+                self.assertEqual(config, "config")
+                self.assertFalse(add_pooling_layer)
+                calls["state"] = state_dict
+                return "encoder"
+
+        def torch_load(handle, *, map_location, weights_only):
+            self.assertEqual((map_location, weights_only), ("cpu", False))
+            calls["unpickled"].append(handle.read())
+            return {"weight": 1}
+
+        torch_stub = types.ModuleType("torch")
+        torch_stub.load = torch_load
+        transformers_stub = types.ModuleType("transformers")
+        transformers_stub.AutoModel = AutoModel
+        transformers_stub.BertModel = BertModel
+        transformers_stub.AutoConfig = SimpleNamespace(from_pretrained=lambda _name: "config")
+        utils_stub = types.ModuleType("transformers.utils")
+        utils_stub.cached_file = lambda *_args: self.fail("a local directory needs no download")
+        digest = hashlib.sha256(b"legacy weights").hexdigest()
+        modules = {
+            "torch": torch_stub,
+            "transformers": transformers_stub,
+            "transformers.utils": utils_stub,
+        }
+        with patch.dict(sys.modules, modules), patch.object(
+            encoder_loader, "TRUSTED_LEGACY_SHA256", frozenset({digest} if trusted else ())
+        ):
+            try:
+                return encoder_loader.load_encoder_model(str(tmp)), calls
+            except RuntimeError as exc:
+                return exc, calls
+
+    def test_trusted_legacy_weights_load_when_pytorch_refuses_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, calls = self._load(tmp, trusted=True)
+        self.assertEqual(model, "encoder")
+        self.assertEqual(calls["unpickled"], [b"legacy weights"])
+        self.assertEqual(calls["state"], {"weight": 1})
+
+    def test_unknown_legacy_weights_are_never_unpickled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error, calls = self._load(tmp, trusted=False)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("not trusted", str(error))
+        self.assertEqual(calls["unpickled"], [])
 
 
 class RegressionFixTests(unittest.TestCase):
