@@ -864,40 +864,6 @@ def _viterbi_decode_emissions(em, trans_eff, start_eff, end) -> list[int]:
     return path
 
 
-def crf_marginals(
-    emissions,
-    transitions,
-    start_transitions,
-    end_transitions,
-    allowed_transitions=None,
-    allowed_start=None,
-    illegal_score: float = DEFAULT_CRF_ILLEGAL_SCORE,
-    labels=None,
-    o_index=None,
-):
-    import numpy as np
-
-    em = np.asarray(emissions, dtype=np.float64)
-    if em.ndim != 2:
-        raise ValueError("emissions must be 2-D [tokens, classes]")
-    length, count = em.shape
-    trans_eff, start_eff, end, _allowed, _allowed_start, default_o = _effective_crf_matrices(
-        count,
-        transitions,
-        start_transitions,
-        end_transitions,
-        allowed_transitions,
-        allowed_start,
-        illegal_score,
-        labels,
-    )
-    if o_index is None:
-        o_index = default_o
-    if length == 0:
-        return np.zeros((0, count), dtype=np.float64)
-    return _crf_marginals_from_matrices(em, trans_eff, start_eff, end)
-
-
 def crf_marginal_pii_probs(
     emissions,
     transitions,

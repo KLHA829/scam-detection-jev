@@ -124,7 +124,6 @@ module.exports = {
   BASELINE_PATH,
   loadLegitMessages,
   loadBaseline,
-  runLegitMessage,
   runLegitBenchmark,
   falsePositives,
   summarize,

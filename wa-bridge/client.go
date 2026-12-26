@@ -1642,13 +1642,6 @@ type extractedMessage struct {
 	content *waE2E.Message
 }
 
-// unwrapE2EMessage strips message envelopes with whatsmeow's own UnwrapRaw, so a top-level
-// message and an edit's inner message are unwrapped by the same rules whatsmeow uses for events.
-func unwrapE2EMessage(msg *waE2E.Message) *waE2E.Message {
-	content, _, _ := unwrapE2EEnvelopes(msg)
-	return content
-}
-
 // unwrapE2EEnvelopes preserves view-once and forwarded markers across layers.
 // UnwrapRaw makes one pass in a fixed order over the
 // envelopes it knows, so it repeats until no envelope is left. Only once UnwrapRaw
