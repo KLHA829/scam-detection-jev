@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements-onnx-runtime.txt ./
 RUN pip install --no-cache-dir -r requirements-onnx-runtime.txt
 
-COPY jevlike_serve.py mask_spans.py pii_mask_head.py pii_mask_norm.py ./
+COPY jevlike_serve.py encoder_loader.py mask_spans.py pii_mask_head.py pii_mask_norm.py ./
 RUN useradd --create-home --uid 10001 --user-group mask \
   && mkdir -p /models /cache \
   && chown -R mask:mask /app /models /cache
