@@ -193,10 +193,6 @@ func appendReviewText(body string, parts ...string) string {
 	return body
 }
 
-func linkPreviewText(ext *waE2E.ExtendedTextMessage) string {
-	return joinReviewText([]string{ext.GetTitle(), ext.GetDescription(), ext.GetMatchedText()})
-}
-
 func pollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {
 	for _, poll := range []*waE2E.PollCreationMessage{
 		msg.GetPollCreationMessage(),

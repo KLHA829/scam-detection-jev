@@ -34,6 +34,8 @@ func TestReviewTextIncludesFileNameAndLinkPreview(t *testing.T) {
 		{name: "caption and one name", msg: document("see file", "bill.pdf", "bill.pdf"), want: "see file\nbill.pdf"},
 		{name: "preview card", msg: preview("look", "HSBC alert", "log in now", "https://evil.example/x"), want: "look\nHSBC alert\nlog in now\nhttps://evil.example/x"},
 		{name: "text already shows the link", msg: preview(" see https://a.example/x ", "", "", "https://a.example/x"), want: " see https://a.example/x "},
+		{name: "only the missing preview parts", msg: preview("see https://a.example/x", "Shop", "Sale", "https://a.example/x"), want: "see https://a.example/x\nShop\nSale"},
+		{name: "owner's captioned document", msg: document("help", "form", "form.pdf"), fromMe: true, want: "help"},
 		{name: "owner's own text", msg: preview("help", "Card", "", "https://a.example/x"), fromMe: true, want: "help"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
