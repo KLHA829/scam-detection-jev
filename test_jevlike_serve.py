@@ -14,10 +14,46 @@ import jevlike_serve as serve
 from test_url_parity_invariants import UrlParityInvariantsTests  # noqa: F401
 
 
+def _char_token(ch: str) -> int:
+    if "0" <= ch <= "9":
+        return 49 + int(ch)
+    return (ord(ch) % 40) + 1
+
+
+def _digit_bio_head(input_dim: int):
+    import numpy as np
+
+    from pii_mask_head import TypedBioLinearHead
+
+    class DigitBioHead(TypedBioLinearHead):
+        def logits(self, raw, mask=None):
+            values = np.asarray(raw, dtype=np.float32)
+            out = np.zeros((*values.shape[:-1], self.num_classes), dtype=np.float32)
+            ids = values[..., 0]
+            digit = (ids >= 49.0) & (ids <= 58.0)
+            out[..., 0] = np.where(digit, -10.0, 10.0)
+            out[..., 1] = np.where(digit, 10.0, -10.0)
+            out[..., 2] = np.where(digit, 5.0, -10.0)
+            return out
+
+    return DigitBioHead(
+        np.zeros((3, input_dim), dtype=np.float32),
+        np.zeros((3,), dtype=np.float32),
+        ["O", "B-X", "I-X"],
+        feature_mode="last",
+        feature_layers=1,
+        hidden_dim=input_dim,
+        normalization="none",
+        threshold=0.5,
+        temperature=1.0,
+    )
+
+
 def tiny_mask_runtime(torch):
+
     class Tokenizer:
-        option_calls = 0
         pad_token_id = 0
+        padding_side = "right"
 
         def __call__(
             self,
@@ -29,29 +65,22 @@ def tiny_mask_runtime(torch):
             **kwargs,
         ):
             """One token per character, windowed like a Hugging Face fast tokenizer."""
-            is_options = isinstance(text, list)
-            self.option_calls += int(is_options)
-            if is_options:
-                rows = [[(ord(ch) % 97 + 1, [i, i + 1]) for i, ch in enumerate(row)] for row in text]
-            else:
-                chars = [(ord(ch) % 97 + 1, [i, i + 1]) for i, ch in enumerate(text) if not ch.isspace()]
-                size = max_length - 2
-                step = size - stride if return_overflowing_tokens else len(chars) + 1
-                rows = [chars[start : start + size] for start in range(0, max(1, len(chars) - stride), step)]
+            chars = [(_char_token(ch), [i, i + 1]) for i, ch in enumerate(text) if not ch.isspace()]
+            size = max_length - 2
+            step = size - stride if return_overflowing_tokens else len(chars) + 1
+            rows = [chars[start : start + size] for start in range(0, max(1, len(chars) - stride), step)]
             if add_special_tokens:
                 rows = [[(3, [0, 0]), *row[: max_length - 2], (3, [0, 0])] for row in rows]
             width = max(map(len, rows))
             rows = [row + [(0, [0, 0])] * (width - len(row)) for row in rows]
             tokens = torch.tensor([[token for token, _ in row] for row in rows])
             result = {"input_ids": tokens, "attention_mask": (tokens != 0).long()}
-            if not is_options:
-                result["offset_mapping"] = torch.tensor([[span for _, span in row] for row in rows])
-                result["overflow_to_sample_mapping"] = torch.zeros(len(rows), dtype=torch.long)
+            result["offset_mapping"] = torch.tensor([[span for _, span in row] for row in rows])
+            result["overflow_to_sample_mapping"] = torch.zeros(len(rows), dtype=torch.long)
             return result
 
     class Encoder:
         calls = 0
-        option_calls = 0
 
         def __init__(self):
             self.shapes = []
@@ -59,82 +88,21 @@ def tiny_mask_runtime(torch):
 
         def __call__(self, input_ids, attention_mask):
             self.calls += 1
-            self.option_calls += int(input_ids.shape[0] == 2)
             self.shapes.append(tuple(input_ids.shape))
             self.seen_inputs.append((input_ids.detach().clone(), attention_mask.detach().clone()))
-            hidden = torch.sin(input_ids.float().unsqueeze(-1) + torch.arange(64))
+            hidden = torch.zeros(input_ids.shape[0], input_ids.shape[1], 64)
+            hidden[..., 0] = input_ids.float()
             return SimpleNamespace(last_hidden_state=hidden)
 
-    class Head:
-        rank = 64
-        context_norm = staticmethod(lambda value: value)
-        option_norm = staticmethod(lambda value: value)
-        query = staticmethod(lambda value: value)
-        key = staticmethod(lambda value: value)
-
+    head = _digit_bio_head(64)
     return {
         "_ENCODER": Encoder(),
         "_TOKENIZER": Tokenizer(),
         "_DEVICE": torch.device("cpu"),
-        "_MASK_HEAD": Head(),
+        "_MASK_HEAD": head,
         "_MASK_CFG": {"context_tokens": 96},
         "_MASK_THRESHOLD": 0.5,
-        "_MASK_OPTION_CACHE": None,
     }
-
-
-class MaskOptionCacheTests(unittest.TestCase):
-    def test_cached_and_uncached_rows_are_bit_identical(self):
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("torch is not installed")
-        import pii_mask_head
-
-        runtime = tiny_mask_runtime(torch)
-        rows = ["電話91234567", "普通訊息", "😀 驗證碼123456", "", "abc@example.com"] * 2
-        logits = []
-        original = pii_mask_head.mask_option_logits
-
-        def record(*args):
-            result = original(*args)
-            logits.append(result.clone())
-            return result
-
-        with patch.multiple(serve, **runtime), patch.object(
-            pii_mask_head, "mask_option_logits", side_effect=record
-        ):
-            uncached_batch = serve.mask_payload(rows)
-            chunks_per_batch = len(logits)
-            self.assertEqual(runtime["_ENCODER"].calls, 1 + chunks_per_batch)
-            self.assertEqual(runtime["_ENCODER"].option_calls, 1)
-            self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
-            self.assertTrue(any(row["spans"] for row in uncached_batch["messages"]))
-            cached_batch = serve.mask_payload(rows)
-            self.assertEqual(runtime["_ENCODER"].calls, 1 + 2 * chunks_per_batch)
-            self.assertEqual(runtime["_ENCODER"].option_calls, 1)
-            self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
-            self.assertEqual(cached_batch, uncached_batch)
-            self.assertEqual(len(logits), 2 * chunks_per_batch)
-            for before, after in zip(logits[:chunks_per_batch], logits[chunks_per_batch:], strict=True):
-                self.assertTrue(torch.equal(before, after))
-            uncached = []
-            for row in rows:
-                serve._MASK_OPTION_CACHE = None
-                uncached.append({"spans": serve.model_mask_spans(row)})
-            self.assertEqual(cached_batch["messages"], uncached)
-            self.assertEqual(serve.mask_payload([])["messages"], [])
-            serve._ENCODER = tiny_mask_runtime(torch)["_ENCODER"]
-            serve.model_mask_spans("new model")
-            self.assertEqual(serve._ENCODER.option_calls, 1)
-            serve.model_mask_spans("next request")
-            self.assertEqual(serve._ENCODER.option_calls, 1)
-            serve._MASK_CFG = {"mask_option": "custom mask"}
-            serve.model_mask_spans("custom options")
-            self.assertEqual(serve._ENCODER.option_calls, 2)
-            with patch.object(serve, "_MASK_HEAD", None):
-                with self.assertRaises(RuntimeError):
-                    serve.mask_payload(["private"])
 
 
 class LongMessageMaskTests(unittest.TestCase):
@@ -155,7 +123,7 @@ class LongMessageMaskTests(unittest.TestCase):
         offset = len(phone) + len(filler)
         shifted = [{**span, "start": span["start"] + offset, "end": span["end"] + offset} for span in expected]
         self.assertEqual(spans, expected + shifted)
-        self.assertEqual(self.runtime["_ENCODER"].calls, 3)
+        self.assertEqual(self.runtime["_ENCODER"].calls, 2)
 
     def test_trailing_characters_without_tokens_are_not_truncation(self):
         tokenizer = self.runtime["_TOKENIZER"]
@@ -227,8 +195,8 @@ class BatchedMaskTests(unittest.TestCase):
             shapes = list(self.runtime["_ENCODER"].shapes)
             individual = [{"spans": serve.model_mask_spans(row)} for row in rows]
         self.assertEqual(batched, individual)
-        self.assertEqual(batch_calls, 3)
-        context_shapes = shapes[1:]
+        self.assertEqual(batch_calls, 2)
+        context_shapes = shapes
         self.assertEqual(sum(shape[0] for shape in context_shapes), 21)
         self.assertTrue(all(1 <= shape[0] <= serve._MASK_WINDOW_BATCH for shape in context_shapes))
 
@@ -259,8 +227,8 @@ class BatchedMaskTests(unittest.TestCase):
         rows = ["電話91234567"] * 9 + ["你" * 94]
         with patch.multiple(serve, **self.runtime):
             batched = serve.mask_payload(rows)["messages"]
-            context_shapes = list(encoder.shapes[1:])
-            context_inputs = list(encoder.seen_inputs[1:])
+            context_shapes = list(encoder.shapes)
+            context_inputs = list(encoder.seen_inputs)
             individual = [{"spans": serve.model_mask_spans(row)} for row in rows]
 
         self.assertEqual(batched, individual)
@@ -276,7 +244,7 @@ class BatchedMaskTests(unittest.TestCase):
         rows = ["ab", "電話91234567", "abc@example.com"]
         with patch.multiple(serve, **self.runtime):
             batched = serve.mask_payload(rows)["messages"]
-            context_inputs = list(self.runtime["_ENCODER"].seen_inputs[1:])
+            context_inputs = list(self.runtime["_ENCODER"].seen_inputs)
             individual = [{"spans": serve.model_mask_spans(row)} for row in rows]
         self.assertEqual(batched, individual)
         for batch_ids, batch_mask in context_inputs:
@@ -308,7 +276,6 @@ class BatchedMaskTests(unittest.TestCase):
         with patch.multiple(serve, **self.runtime):
             self.assertEqual(serve.mask_payload([])["messages"], [])
             self.assertEqual(self.runtime["_ENCODER"].calls, 0)
-            self.assertEqual(self.runtime["_TOKENIZER"].option_calls, 0)
             with patch.object(serve, "_MASK_HEAD", None):
                 with self.assertRaises(RuntimeError):
                     serve.mask_payload([])
@@ -1376,8 +1343,6 @@ class MaskRuntimeFailClosedTests(unittest.TestCase):
                     lambda: serve.model_mask_spans("private"),
                     lambda: serve._run_model_mask_spans_batch_bio_onnx(["private"]),
                     lambda: serve._run_model_mask_spans_batch_bio_torch(["private"]),
-                    lambda: serve._run_model_mask_spans_batch_onnx(["private"]),
-                    lambda: serve._run_model_mask_spans_batch_attention(["private"]),
                 )
                 for check in checks:
                     with self.assertRaisesRegex(
@@ -1649,20 +1614,27 @@ class OnnxOnlyServingTests(unittest.TestCase):
                 head_npz.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(
                     head_npz,
-                    context_norm_weight=np.ones(8, dtype=np.float32),
-                    context_norm_bias=np.zeros(8, dtype=np.float32),
-                    option_norm_weight=np.ones(8, dtype=np.float32),
-                    option_norm_bias=np.zeros(8, dtype=np.float32),
-                    query_weight=np.ones((4, 8), dtype=np.float32),
-                    key_weight=np.ones((4, 8), dtype=np.float32),
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
                 )
                 head_json.write_text(
                     json.dumps(
                         {
                             "format_version": 1,
-                            "rank": 4,
+                            "head_type": "typed_bio_linear_viterbi",
                             "hidden_size": 8,
-                            "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5},
+                            "input_dim": 8,
+                            "feature_mode": "last",
+                            "feature_layers": 1,
+                            "config": {
+                                "task": "pii_mask",
+                                "head_type": "typed_bio_linear_viterbi",
+                                "feature_mode": "last",
+                                "feature_layers": 1,
+                                "input_dim": 8,
+                                "labels": ["O", "B-X", "I-X"],
+                                "mask_threshold": 0.5,
+                            },
                         }
                     ),
                     encoding="utf-8",
@@ -1691,9 +1663,11 @@ class OnnxOnlyServingTests(unittest.TestCase):
                     patch.object(builtins, "__import__", side_effect=no_torch_import),
                 ):
                     serve.load_runtime()
+            from pii_mask_head import TypedBioLinearHead
+
             self.assertEqual(serve._BACKEND, "onnx")
             self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
-            self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+            self.assertIsInstance(serve._MASK_HEAD, TypedBioLinearHead)
         finally:
             if saved_ort is None:
                 sys.modules.pop("onnxruntime", None)
@@ -1791,70 +1765,14 @@ class OnnxOnlyServingTests(unittest.TestCase):
             _restore_serve_globals(saved)
 
 
-class OnnxMaskHeadParityTests(unittest.TestCase):
-    def setUp(self):
-        try:
-            import numpy  # noqa: F401
-            import torch  # noqa: F401
-        except ImportError:
-            self.skipTest("numpy or torch is not installed")
-
-    def test_numpy_logits_match_torch_mask_option_logits(self):
-        import numpy as np
-        import torch
-        from pii_mask_head import mask_option_logits
-
-        rng = np.random.default_rng(17)
-        hidden = 8
-        rank = 4
-        torch.manual_seed(17)
-
-        class Head(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.context_norm = torch.nn.LayerNorm(hidden)
-                self.option_norm = torch.nn.LayerNorm(hidden)
-                self.query = torch.nn.Linear(hidden, rank, bias=False)
-                self.key = torch.nn.Linear(hidden, rank, bias=False)
-                self.rank = rank
-
-        head = Head()
-        with torch.no_grad():
-            for parameter in head.parameters():
-                parameter.copy_(torch.randn_like(parameter) * 0.2)
-        arrays = {
-            "context_norm_weight": head.context_norm.weight.detach().numpy(),
-            "context_norm_bias": head.context_norm.bias.detach().numpy(),
-            "option_norm_weight": head.option_norm.weight.detach().numpy(),
-            "option_norm_bias": head.option_norm.bias.detach().numpy(),
-            "query_weight": head.query.weight.detach().numpy(),
-            "key_weight": head.key.weight.detach().numpy(),
-        }
-        adapter = serve._OnnxMaskHeadAdapter(arrays, rank)
-        context_np = rng.normal(size=(2, 5, hidden)).astype("float32")
-        options_np = rng.normal(size=(2, hidden)).astype("float32")
-        expected = mask_option_logits(
-            head,
-            torch.from_numpy(context_np),
-            torch.from_numpy(options_np),
-        ).detach().numpy()
-        actual = adapter.mask_option_logits_np(context_np, options_np)
-        self.assertEqual(actual.shape, expected.shape)
-        self.assertLess(float(np.max(np.abs(actual - expected))), 1e-5)
-        sigmoid = adapter.sigmoid(np.array([-100.0, -1.0, 0.0, 1.0, 100.0], dtype=np.float32))
-        self.assertTrue(np.all(np.isfinite(sigmoid)))
-        self.assertAlmostEqual(float(sigmoid[2]), 0.5, places=6)
-
-
 class _MockFastTokenizer(serve._FastTokenizerAdapter):
     def __init__(self):
         self.pad_token_id = 0
         self.padding_side = "right"
-        self.option_calls = 0
         self.window_shapes = []
 
     def _rows_for_text(self, text, limit, stride):
-        chars = [(ord(ch) % 97 + 1, (i, i + 1)) for i, ch in enumerate(text) if not ch.isspace()]
+        chars = [(_char_token(ch), (i, i + 1)) for i, ch in enumerate(text) if not ch.isspace()]
         size = limit - 2
         if len(chars) <= size:
             starts = [0]
@@ -1880,19 +1798,6 @@ class _MockFastTokenizer(serve._FastTokenizerAdapter):
     def encode_windows(self, text, limit, stride):
         self.window_shapes.append((len(text), limit, stride))
         return self._rows_for_text(text, limit, stride)
-
-    def encode_options(self, options, max_length=16):
-        import numpy as np
-
-        self.option_calls += 1
-        rows = [[3] + [(ord(ch) % 97 + 1) for ch in text[: max_length - 2]] + [3] for text in options]
-        width = max(map(len, rows))
-        ids = np.full((len(rows), width), self.pad_token_id, dtype=np.int64)
-        mask = np.zeros((len(rows), width), dtype=np.int64)
-        for row, values in enumerate(rows):
-            ids[row, : len(values)] = values
-            mask[row, : len(values)] = 1
-        return ids, mask
 
     def has_tokens(self, text):
         return any(not ch.isspace() for ch in text)
@@ -1921,38 +1826,33 @@ class OnnxBatchPathTests(unittest.TestCase):
                 hidden = ids.astype(np.float32)[..., None] + np.arange(8, dtype=np.float32)
                 return [hidden]
 
-        rng = np.random.default_rng(23)
-        arrays = {
-            "context_norm_weight": np.ones(8, dtype=np.float32),
-            "context_norm_bias": np.zeros(8, dtype=np.float32),
-            "option_norm_weight": np.ones(8, dtype=np.float32),
-            "option_norm_bias": np.zeros(8, dtype=np.float32),
-            "query_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
-            "key_weight": np.full((4, 8), 0.05, dtype=np.float32) + rng.normal(scale=0.001, size=(4, 8)).astype(np.float32),
-        }
+        head = _digit_bio_head(8)
         session = FakeSession()
         tokenizer = _MockFastTokenizer()
         return {
             "_ENCODER": serve._OnnxEncoderAdapter(session),
             "_TOKENIZER": tokenizer,
             "_DEVICE": "cpu",
-            "_MASK_HEAD": serve._OnnxMaskHeadAdapter(arrays, 4),
+            "_MASK_HEAD": head,
             "_MASK_CFG": {"context_tokens": 96},
             "_MASK_THRESHOLD": 0.5,
-            "_MASK_OPTION_CACHE": None,
             "session": session,
         }
 
     def test_onnx_explicit_fields_extend_partial_model_spans_without_dropping_other_pii(self):
         runtime = self._runtime()
         text = "我叫梁美欣，出生日期：1964-03-12，電話61234567"
-        flags = [False] * len(text)
-        for part in ("美欣", "03-12", "61234567"):
-            start = text.index(part)
-            flags[start : start + len(part)] = [True] * len(part)
+
+        def partial_model_spans(row_text, *_args, **_kwargs):
+            spans = []
+            for part in ("美欣", "61234567"):
+                start = row_text.index(part)
+                spans.append({"start": start, "end": start + len(part), "label": "model"})
+            return spans
+
         with (
             patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}),
-            patch("pii_mask_head.flags_from_window_offsets", return_value=flags),
+            patch("pii_mask_head.decode_bio_row_per_window", side_effect=partial_model_spans),
         ):
             spans = serve.mask_payload([text])["messages"][0]["spans"]
         self.assertEqual([text[s["start"] : s["end"]] for s in spans], ["梁美欣", "1964-03-12", "61234567"])
@@ -1987,8 +1887,7 @@ class OnnxBatchPathTests(unittest.TestCase):
         self.assertEqual(batched[1]["spans"], [])
         self.assertEqual(batched[4]["spans"], surrogate_free)
         self.assertTrue(any(row["spans"] for row in batched))
-        self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
-        for ids, mask in runtime["session"].seen_inputs[1:]:
+        for ids, mask in runtime["session"].seen_inputs:
             self.assertTrue((ids[mask == 0] == 0).all())
             self.assertTrue((mask[ids != 0] == 1).all())
 
@@ -2012,16 +1911,6 @@ class OnnxBatchPathTests(unittest.TestCase):
                 ids, mask = runtime["session"].seen_inputs[-1]
                 self.assertEqual(ids.tolist(), [expected])
                 self.assertTrue((mask == 1).all())
-
-    def test_onnx_option_cache_invalidates_on_option_change(self):
-        runtime = self._runtime()
-        with patch.multiple(serve, **{key: value for key, value in runtime.items() if key.startswith("_")}):
-            serve.model_mask_spans("電話91234567")
-            serve.model_mask_spans("普通訊息")
-            self.assertEqual(runtime["_TOKENIZER"].option_calls, 1)
-            serve._MASK_CFG = {"context_tokens": 96, "mask_option": "custom mask"}
-            serve.model_mask_spans("普通訊息")
-            self.assertEqual(runtime["_TOKENIZER"].option_calls, 2)
 
     def test_onnx_truncation_fails_before_encoder_call(self):
         runtime = self._runtime()
@@ -2047,11 +1936,9 @@ class ExportPiiMaskOnnxTests(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy or torch is not installed")
 
-    def test_head_extraction_and_cache_key_determinism(self):
-        import hashlib
+    def test_validate_checkpoint_rejects_legacy_attention_checkpoint(self):
         import importlib.util
 
-        import numpy as np
         import torch
 
         spec = importlib.util.spec_from_file_location(
@@ -2063,22 +1950,72 @@ class ExportPiiMaskOnnxTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            checkpoint = root / "tiny.pt"
+            checkpoint = root / "legacy.pt"
             state = {
                 "head.context_norm.weight": torch.ones(8),
                 "head.context_norm.bias": torch.zeros(8),
                 "head.option_norm.weight": torch.ones(8),
                 "head.option_norm.bias": torch.zeros(8),
-                "head.query.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 100,
-                "head.key.weight": torch.arange(32, dtype=torch.float32).reshape(4, 8) / 200,
-                "head.value.weight": torch.ones(4, 8),
-                "encoder.weight": torch.ones(1),
+                "head.query.weight": torch.ones(4, 8),
+                "head.key.weight": torch.ones(4, 8),
             }
             config = {"task": "pii_mask", "rank": 4, "hf_model": "tiny/encoder", "mask_threshold": 0.6}
             torch.save({"config": config, "state_dict": state}, checkpoint)
+            with self.assertRaisesRegex(ValueError, "legacy non-BIO"):
+                exporter.validate_checkpoint(checkpoint)
+            with self.assertRaisesRegex(ValueError, "legacy non-BIO"):
+                exporter.export_head(root / "cache", checkpoint, config, state)
+            with self.assertRaisesRegex(ValueError, "legacy non-BIO"):
+                exporter.export_all(checkpoint, root / "cache")
+
+    def test_bio_export_head_cache_key_determinism(self):
+        import hashlib
+        import importlib.util
+
+        import numpy as np
+        import torch
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_bio_cache_key_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "tiny.pt"
+            weight = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 100
+            bias = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float32)
+            config = {
+                "task": "pii_mask",
+                "head_type": "typed_bio_linear_viterbi",
+                "feature_mode": "last",
+                "feature_layers": 1,
+                "input_dim": 8,
+                "labels": ["O", "B-X", "I-X"],
+                "normalization": "none",
+                "threshold_semantics": "force_o_below",
+                "temperature": 1.0,
+                "mask_threshold": 0.05,
+                "context_tokens": 12,
+                "per_window_decode": True,
+                "hf_model": "tiny/encoder",
+            }
+            torch.save(
+                {
+                    "task": "pii_mask",
+                    "head_type": "typed_bio_linear_viterbi",
+                    "config": config,
+                    "state_dict": {"linear.weight": weight, "linear.bias": bias},
+                },
+                checkpoint,
+            )
             _payload, loaded_config, head_state = exporter.validate_checkpoint(checkpoint)
             cache = root / "cache"
-            npz_path, json_path, exported = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            npz_path, json_path, exported = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state
+            )
             self.assertTrue(exported)
             digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()[:16]
             self.assertEqual(npz_path, cache / "heads" / f"{digest}.npz")
@@ -2086,23 +2023,30 @@ class ExportPiiMaskOnnxTests(unittest.TestCase):
             self.assertTrue(npz_path.is_file())
             self.assertTrue(json_path.is_file())
             with np.load(npz_path) as arrays:
-                self.assertNotIn("value_weight", arrays.files)
-                self.assertTrue(np.array_equal(arrays["query_weight"], state["head.query.weight"].numpy()))
-                self.assertEqual(arrays["query_weight"].dtype, np.dtype("float32"))
+                self.assertEqual(set(arrays.files), {"weight", "bias"})
+                self.assertTrue(np.array_equal(arrays["weight"], weight.numpy()))
+                self.assertEqual(arrays["weight"].dtype, np.dtype("float32"))
             meta = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(meta["format_version"], 1)
-            self.assertEqual(meta["rank"], 4)
+            self.assertEqual(meta["head_type"], "typed_bio_linear_viterbi")
             self.assertEqual(meta["hidden_size"], 8)
-            self.assertEqual(meta["config"], config)
+            self.assertEqual(meta["config"], loaded_config)
 
-            _npz2, _json2, exported2 = exporter.export_head(cache, checkpoint, loaded_config, head_state)
+            _npz2, _json2, exported2 = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state
+            )
             self.assertFalse(exported2)
-            _npz3, _json3, exported3 = exporter.export_head(cache, checkpoint, loaded_config, head_state, force=True)
+            _npz3, _json3, exported3 = exporter.export_head(
+                cache, checkpoint, loaded_config, head_state, force=True
+            )
             self.assertTrue(exported3)
 
             same_bytes = root / "same-bytes.pt"
             same_bytes.write_bytes(checkpoint.read_bytes())
-            self.assertEqual(exporter.head_paths(cache, same_bytes)[:2], exporter.head_paths(cache, checkpoint)[:2])
+            self.assertEqual(
+                exporter.head_paths(cache, same_bytes)[:2],
+                exporter.head_paths(cache, checkpoint)[:2],
+            )
             changed = root / "changed.pt"
             changed.write_bytes(checkpoint.read_bytes() + b"x")
             self.assertNotEqual(exporter.head_paths(cache, changed)[0], npz_path)
@@ -2119,7 +2063,6 @@ def _save_tiny_bert_and_checkpoint(
     extra_tokens: list[str] | None = None,
 ):
     import torch
-    from jevlike.model import AttentionHead
     from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
     from transformers import BertConfig, BertModel, PreTrainedTokenizerFast
 
@@ -2162,25 +2105,35 @@ def _save_tiny_bert_and_checkpoint(
     model = BertModel(cfg).eval()
     model.save_pretrained(str(enc_dir))
 
-    head = AttentionHead(hidden_size, rank)
-    with torch.no_grad():
-        for name, param in head.named_parameters():
-            if "bias" in name:
-                param.fill_(0.0)
-            else:
-                param.copy_(torch.randn_like(param) * 0.4)
-    state = {f"head.{k}": v.detach().cpu() for k, v in head.state_dict().items()}
+    labels = ["O", "B-X", "I-X"]
+    generator = torch.Generator().manual_seed(seed)
+    weight = torch.randn(len(labels), hidden_size, generator=generator) * 0.2
+    bias = torch.tensor([-2.0, 2.0, 2.0], dtype=torch.float32)
+    config = {
+        "task": "pii_mask",
+        "head_type": "typed_bio_linear_viterbi",
+        "feature_mode": "last",
+        "feature_layers": 1,
+        "input_dim": hidden_size,
+        "labels": labels,
+        "normalization": "none",
+        "threshold_semantics": "force_o_below",
+        "temperature": 1.0,
+        "mask_threshold": mask_threshold,
+        "context_tokens": context_tokens,
+        "per_window_decode": True,
+        "hf_model": str(enc_dir),
+    }
     ckpt = root / f"head-{hidden_size}.pt"
     torch.save(
         {
-            "config": {
-                "task": "pii_mask",
-                "rank": rank,
-                "hf_model": str(enc_dir),
-                "context_tokens": context_tokens,
-                "mask_threshold": mask_threshold,
+            "task": "pii_mask",
+            "head_type": "typed_bio_linear_viterbi",
+            "config": config,
+            "state_dict": {
+                "linear.weight": weight,
+                "linear.bias": bias,
             },
-            "state_dict": state,
         },
         ckpt,
     )
@@ -2198,7 +2151,6 @@ def _save_serve_globals():
         "temperature": serve._MASK_TEMPERATURE,
         "cfg": serve._MASK_CFG,
         "path": serve._MASK_PATH,
-        "cache": serve._MASK_OPTION_CACHE,
         "backend": serve._BACKEND,
     }
 
@@ -2213,36 +2165,10 @@ def _restore_serve_globals(saved):
     serve._MASK_TEMPERATURE = saved["temperature"]
     serve._MASK_CFG = saved["cfg"]
     serve._MASK_PATH = saved["path"]
-    serve._MASK_OPTION_CACHE = saved["cache"]
     serve._BACKEND = saved["backend"]
 
 
 class OnnxValidationAndCacheTests(unittest.TestCase):
-    def test_head_adapter_rejects_missing_or_mismatched_shapes(self):
-        try:
-            import numpy as np
-        except ImportError:
-            self.skipTest("numpy is not installed")
-
-        valid = {
-            "context_norm_weight": np.ones(8, dtype=np.float32),
-            "context_norm_bias": np.zeros(8, dtype=np.float32),
-            "option_norm_weight": np.ones(8, dtype=np.float32),
-            "option_norm_bias": np.zeros(8, dtype=np.float32),
-            "query_weight": np.ones((4, 8), dtype=np.float32),
-            "key_weight": np.ones((4, 8), dtype=np.float32),
-        }
-        with self.assertRaises(ValueError):
-            serve._OnnxMaskHeadAdapter({k: v for k, v in valid.items() if k != "key_weight"}, 4, hidden_size=8)
-        with self.assertRaises(ValueError):
-            serve._OnnxMaskHeadAdapter(valid, 4, hidden_size=16)
-        bad_norm = dict(valid, option_norm_bias=np.zeros(4, dtype=np.float32))
-        with self.assertRaises(ValueError):
-            serve._OnnxMaskHeadAdapter(bad_norm, 4, hidden_size=8)
-        bad_key = dict(valid, key_weight=np.ones((3, 8), dtype=np.float32))
-        with self.assertRaises(ValueError):
-            serve._OnnxMaskHeadAdapter(bad_key, 4, hidden_size=8)
-
     def test_mismatched_encoder_width_fails_on_onnx_and_auto_without_becoming_ready(self):
         try:
             import numpy  # noqa: F401
@@ -2251,7 +2177,6 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
             import tokenizers  # noqa: F401
             import torch  # noqa: F401
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -2277,7 +2202,7 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
                             "JEVLIKE_DEVICE": "cpu",
                         },
                     ):
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises((ValueError, RuntimeError)):
                             serve.load_runtime()
                     self.assertIsNone(serve._ENCODER)
                     self.assertIsNone(serve._MASK_HEAD)
@@ -2292,7 +2217,6 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
             import tokenizers  # noqa: F401
             import torch  # noqa: F401
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -2315,7 +2239,7 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
 
                 head_npz, _head_json = serve._head_cache_paths(cache, ckpt)
                 with np.load(head_npz, allow_pickle=False) as loaded:
-                    incomplete = {name: loaded[name] for name in loaded.files if name != "key_weight"}
+                    incomplete = {name: loaded[name] for name in loaded.files if name != "weight"}
 
                 # Case 1: readable archive missing a required head array (raises ValueError).
                 np.savez(head_npz, **incomplete)
@@ -2350,7 +2274,6 @@ class OnnxValidationAndCacheTests(unittest.TestCase):
             import tokenizers  # noqa: F401
             import torch  # noqa: F401
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -2686,22 +2609,25 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
                 head_npz.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(
                     head_npz,
-                    context_norm_weight=np.ones(8, dtype=np.float32),
-                    context_norm_bias=np.zeros(8, dtype=np.float32),
-                    option_norm_weight=np.ones(8, dtype=np.float32),
-                    option_norm_bias=np.zeros(8, dtype=np.float32),
-                    query_weight=np.ones((4, 8), dtype=np.float32),
-                    key_weight=np.ones((4, 8), dtype=np.float32),
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
                 )
                 head_json.write_text(
                     json.dumps(
                         {
                             "format_version": 1,
-                            "rank": 4,
+                            "head_type": "typed_bio_linear_viterbi",
                             "hidden_size": 8,
+                            "input_dim": 8,
+                            "feature_mode": "last",
+                            "feature_layers": 1,
                             "config": {
                                 "task": "pii_mask",
-                                "rank": 4,
+                                "head_type": "typed_bio_linear_viterbi",
+                                "feature_mode": "last",
+                                "feature_layers": 1,
+                                "input_dim": 8,
+                                "labels": ["O", "B-X", "I-X"],
                                 "mask_threshold": 0.5,
                             },
                         }
@@ -2721,7 +2647,9 @@ class OnnxEncoderCachePathIndependenceTests(unittest.TestCase):
                 ):
                     self.assertTrue(serve._onnx_encoder_cache_valid(enc_dir, missing_encoder))
                     runtime = serve._load_onnx_runtime(ckpt, 1)
-                self.assertIsInstance(runtime["head"], serve._OnnxMaskHeadAdapter)
+                from pii_mask_head import TypedBioLinearHead
+
+                self.assertIsInstance(runtime["head"], TypedBioLinearHead)
                 self.assertEqual(runtime["encoder_id"], missing_encoder)
 
                 external_meta = dict(meta, external_data=True)
@@ -2775,7 +2703,6 @@ class OnnxEndToEndParityTests(unittest.TestCase):
             import tokenizers  # noqa: F401
             import torch
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -2833,7 +2760,9 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     self.assertEqual(serve._BACKEND, "onnx")
                     self.assertIsInstance(serve._ENCODER, serve._OnnxEncoderAdapter)
                     self.assertIsInstance(serve._TOKENIZER, serve._FastTokenizerAdapter)
-                    self.assertIsInstance(serve._MASK_HEAD, serve._OnnxMaskHeadAdapter)
+                    from pii_mask_head import TypedBioLinearHead
+
+                    self.assertIsInstance(serve._MASK_HEAD, TypedBioLinearHead)
                     onnx_spans = serve.model_mask_spans_batch(rows)
                     onnx_single = [serve.model_mask_spans(row) for row in rows]
                     np.testing.assert_allclose(
@@ -2855,30 +2784,6 @@ class OnnxEndToEndParityTests(unittest.TestCase):
             _restore_serve_globals(saved)
 
 
-def _install_jevlike_stub():
-    import sys
-    import types
-
-    if "jevlike" in sys.modules and hasattr(sys.modules["jevlike"], "model"):
-        return
-    try:
-        import jevlike.model
-        return
-    except ImportError:
-        pass
-    jevlike = types.ModuleType("jevlike")
-    model = types.ModuleType("jevlike.model")
-
-    class AttentionHead:
-        def __init__(self, *args, **kwargs):
-            pass
-
-    model.AttentionHead = AttentionHead
-    jevlike.model = model
-    sys.modules["jevlike"] = jevlike
-    sys.modules["jevlike.model"] = model
-
-
 class TorchHelperTests(unittest.TestCase):
     def setUp(self):
         try:
@@ -2886,37 +2791,12 @@ class TorchHelperTests(unittest.TestCase):
         except ImportError:
             self.skipTest("torch is not installed")
         self.torch = torch
-        _install_jevlike_stub()
-
-    def test_pool_and_mask_logits(self):
-        from pii_mask_head import mask_option_logits, pool_token_hidden
-
-        torch = self.torch
-        hidden = torch.ones(2, 3, 4)
-        mask = torch.tensor([[True, True, False], [True, False, False]])
-        pooled = pool_token_hidden(hidden, mask)
-        self.assertEqual(tuple(pooled.shape), (2, 4))
-        self.assertTrue(torch.allclose(pooled[0], torch.ones(4)))
-
-        class Head:
-            rank = 4
-
-            def context_norm(self, value):
-                return value
-
-            def option_norm(self, value):
-                return value
-
-            def query(self, value):
-                return value[..., : self.rank]
-
-            def key(self, value):
-                return value[..., : self.rank]
-
-        logits = mask_option_logits(Head(), hidden, torch.ones(2, 4))
-        self.assertEqual(tuple(logits.shape), (2, 3))
 
     def test_truncated_mask_with_fakes(self):
+        import numpy as np
+
+        from pii_mask_head import TypedBioLinearHead
+
         torch = self.torch
         saved = {
             "encoder": serve._ENCODER,
@@ -2925,10 +2805,12 @@ class TorchHelperTests(unittest.TestCase):
             "encoder_id": serve._ENCODER_ID,
             "head": serve._MASK_HEAD,
             "cfg": serve._MASK_CFG,
-            "mask_option_cache": serve._MASK_OPTION_CACHE,
         }
 
         class Tok:
+            pad_token_id = 0
+            padding_side = "right"
+
             def __call__(self, text, **kwargs):
                 count = len(text) if isinstance(text, list) else 1
                 length = 0 if isinstance(text, list) else len(text)
@@ -2949,28 +2831,24 @@ class TorchHelperTests(unittest.TestCase):
                     {"last_hidden_state": torch.ones(batch, length, 4)},
                 )()
 
-        class Head:
-            rank = 4
-
-            def context_norm(self, value):
-                return value
-
-            def option_norm(self, value):
-                return value
-
-            def query(self, value):
-                return value[..., : self.rank]
-
-            def key(self, value):
-                return value[..., : self.rank]
+        head = TypedBioLinearHead(
+            np.zeros((3, 4), dtype=np.float32),
+            np.array([10.0, -10.0, -10.0], dtype=np.float32),
+            ["O", "B-X", "I-X"],
+            feature_mode="last",
+            feature_layers=1,
+            hidden_dim=4,
+            normalization="none",
+            threshold=0.5,
+            temperature=1.0,
+        )
 
         try:
-            serve._MASK_HEAD = Head()
+            serve._MASK_HEAD = head
             serve._ENCODER = Enc()
             serve._TOKENIZER = Tok()
             serve._DEVICE = torch.device("cpu")
             serve._MASK_CFG = {"context_tokens": 8, "mask_threshold": 0.5}
-            serve._MASK_OPTION_CACHE = None
             spans = serve.model_mask_spans("ab")
             self.assertIsInstance(spans, list)
 
@@ -2991,7 +2869,6 @@ class TorchHelperTests(unittest.TestCase):
             serve._ENCODER_ID = saved["encoder_id"]
             serve._MASK_HEAD = saved["head"]
             serve._MASK_CFG = saved["cfg"]
-            serve._MASK_OPTION_CACHE = saved["mask_option_cache"]
 
     def test_load_runtime_rejects_a_checkpoint_that_is_not_a_head(self):
         torch = self.torch
@@ -3004,7 +2881,6 @@ class TorchHelperTests(unittest.TestCase):
             "cfg": serve._MASK_CFG,
             "path": serve._MASK_PATH,
             "threshold": serve._MASK_THRESHOLD,
-            "cache": serve._MASK_OPTION_CACHE,
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "not-a-head.pt"
@@ -3020,7 +2896,6 @@ class TorchHelperTests(unittest.TestCase):
         serve._MASK_CFG = saved["cfg"]
         serve._MASK_PATH = saved["path"]
         serve._MASK_THRESHOLD = saved["threshold"]
-        serve._MASK_OPTION_CACHE = saved["cache"]
 
 
 class MaskHeadLoadTests(unittest.TestCase):
@@ -3030,10 +2905,11 @@ class MaskHeadLoadTests(unittest.TestCase):
         except ImportError:
             self.skipTest("torch is not installed")
         self.torch = torch
-        _install_jevlike_stub()
 
     def test_rejects_the_wrong_task_before_encoder_and_loads_a_pii_head(self):
         import types
+
+        from pii_mask_head import TypedBioLinearHead
 
         torch = self.torch
         saved = {
@@ -3045,26 +2921,9 @@ class MaskHeadLoadTests(unittest.TestCase):
             "cfg": serve._MASK_CFG,
             "path": serve._MASK_PATH,
             "threshold": serve._MASK_THRESHOLD,
-            "cache": serve._MASK_OPTION_CACHE,
             "backend": serve._BACKEND,
             "transformers": sys.modules.get("transformers"),
         }
-
-        class Head:
-            def __init__(self, hidden, rank):
-                self.hidden = hidden
-                self.rank = rank
-
-            def load_state_dict(self, state, strict=True):
-                if strict and "query.weight" not in state:
-                    raise RuntimeError("missing query")
-                self.state = state
-
-            def to(self, _device):
-                return self
-
-            def eval(self):
-                return self
 
         calls = []
 
@@ -3079,7 +2938,7 @@ class MaskHeadLoadTests(unittest.TestCase):
 
         class StubAutoModel:
             @staticmethod
-            def from_pretrained(name):
+            def from_pretrained(name, **_kwargs):
                 calls.append(("model", name))
                 return StubEncoder()
 
@@ -3092,9 +2951,6 @@ class MaskHeadLoadTests(unittest.TestCase):
         transformers_stub = types.ModuleType("transformers")
         transformers_stub.AutoModel = StubAutoModel
         transformers_stub.AutoTokenizer = StubAutoTokenizer
-
-        saved_attention_head = sys.modules["jevlike.model"].AttentionHead
-        sys.modules["jevlike.model"].AttentionHead = Head
         sys.modules["transformers"] = transformers_stub
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -3108,26 +2964,40 @@ class MaskHeadLoadTests(unittest.TestCase):
                 good = Path(tmp) / "pii.pt"
                 torch.save(
                     {
+                        "task": "pii_mask",
+                        "head_type": "typed_bio_linear_viterbi",
                         "config": {
                             "task": "pii_mask",
-                            "rank": 4,
+                            "head_type": "typed_bio_linear_viterbi",
+                            "feature_mode": "last",
+                            "feature_layers": 1,
+                            "input_dim": 8,
+                            "labels": ["O", "B-X", "I-X"],
+                            "normalization": "none",
+                            "threshold_semantics": "force_o_below",
+                            "temperature": 1.0,
                             "mask_threshold": 0.42,
                             "context_tokens": 12,
+                            "per_window_decode": True,
                         },
-                        "state_dict": {"head.query.weight": 1},
+                        "state_dict": {
+                            "linear.weight": torch.zeros((3, 8), dtype=torch.float32),
+                            "linear.bias": torch.tensor([1.0, -1.0, -1.0], dtype=torch.float32),
+                        },
                     },
                     good,
                 )
                 with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(good), "JEVLIKE_BACKEND": "torch"}):
                     serve.load_runtime()
+                self.assertIsInstance(serve._MASK_HEAD, TypedBioLinearHead)
+                self.assertEqual(serve._MASK_HEAD.labels, ["O", "B-X", "I-X"])
+                self.assertEqual(serve._MASK_HEAD.feature_mode, "last")
                 self.assertEqual(serve._MASK_THRESHOLD, 0.42)
-                self.assertEqual(serve._MASK_HEAD.state, {"query.weight": 1})
                 self.assertEqual(serve._MASK_CFG["context_tokens"], 12)
                 self.assertEqual(len(calls), 2)
                 with self.assertRaises(ValueError):
                     serve.mask_payload(["ok", 1])
         finally:
-            sys.modules["jevlike.model"].AttentionHead = saved_attention_head
             if saved["transformers"] is None:
                 sys.modules.pop("transformers", None)
             else:
@@ -3140,7 +3010,6 @@ class MaskHeadLoadTests(unittest.TestCase):
             serve._MASK_CFG = saved["cfg"]
             serve._MASK_PATH = saved["path"]
             serve._MASK_THRESHOLD = saved["threshold"]
-            serve._MASK_OPTION_CACHE = saved["cache"]
             serve._BACKEND = saved["backend"]
 
     def test_main_stops_before_listen_when_the_checkpoint_is_not_a_head(self):
@@ -3154,7 +3023,6 @@ class MaskHeadLoadTests(unittest.TestCase):
             "cfg": serve._MASK_CFG,
             "path": serve._MASK_PATH,
             "threshold": serve._MASK_THRESHOLD,
-            "cache": serve._MASK_OPTION_CACHE,
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "not-a-head.pt"
@@ -3170,7 +3038,98 @@ class MaskHeadLoadTests(unittest.TestCase):
         serve._MASK_CFG = saved["cfg"]
         serve._MASK_PATH = saved["path"]
         serve._MASK_THRESHOLD = saved["threshold"]
-        serve._MASK_OPTION_CACHE = saved["cache"]
+
+
+class LegacyNonBioHeadRejectionTests(unittest.TestCase):
+    def test_load_torch_runtime_rejects_legacy_non_bio_checkpoint(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.pt"
+            torch.save(
+                {
+                    "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5},
+                    "state_dict": {"head.query.weight": torch.zeros((4, 8))},
+                },
+                path,
+            )
+            with self.assertRaisesRegex(ValueError, "legacy non-BIO"):
+                serve._load_torch_runtime(path, "cpu", 1)
+
+    def test_load_onnx_runtime_rejects_legacy_non_bio_cache(self):
+        import types
+
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed")
+
+        saved_ort = sys.modules.get("onnxruntime")
+        sys.modules["onnxruntime"] = types.ModuleType("onnxruntime")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ckpt = root / "legacy.pt"
+                ckpt.write_bytes(b"legacy-checkpoint")
+                cache = root / "onnx-cache"
+                encoder_id = "stub/encoder"
+                enc_dir = serve._encoder_cache_dir(cache, encoder_id)
+                enc_dir.mkdir(parents=True, exist_ok=True)
+                (enc_dir / "encoder.onnx").write_bytes(b"onnx")
+                (enc_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (enc_dir / "tokenizer_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "encoder_id": encoder_id,
+                            "hidden_size": 8,
+                            "pad_token_id": 0,
+                            "padding_side": "right",
+                            "external_data": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                head_npz, head_json = serve._head_cache_paths(cache, ckpt)
+                head_npz.parent.mkdir(parents=True, exist_ok=True)
+                head_npz.write_bytes(b"legacy-head-cache")
+                head_json.write_text(
+                    json.dumps(
+                        {
+                            "format_version": 1,
+                            "rank": 4,
+                            "hidden_size": 8,
+                            "config": {
+                                "task": "pii_mask",
+                                "rank": 4,
+                                "mask_threshold": 0.5,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_ENCODER": encoder_id,
+                        },
+                    ),
+                    patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
+                ):
+                    with self.assertRaisesRegex(
+                        serve.IncompatibleMaskRuntimeError, "legacy non-BIO"
+                    ):
+                        serve._load_onnx_runtime(ckpt, 1)
+        finally:
+            if saved_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = saved_ort
 
 
 class LegacyEncoderLoadTests(unittest.TestCase):
@@ -3381,119 +3340,6 @@ class MaskTemperatureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     serve.resolve_mask_temperature({"temperature": bad})
 
-    def test_temperature_scales_logits_consistently_on_torch_and_onnx_paths(self):
-        import math
-
-        try:
-            import numpy as np
-            import torch
-        except ImportError as exc:
-            self.skipTest(f"numpy or torch unavailable: {exc}")
-        import pii_mask_head
-
-        saved = _save_serve_globals()
-        try:
-            text = "電話91234567"
-            raw_logit = 1.0
-            threshold = 0.7
-            # sigmoid(1.0) ~= 0.731 >= 0.7 (masked), sigmoid(1.0 / 2.0) ~= 0.622 < 0.7 (unmasked).
-            expected_t1 = 1.0 / (1.0 + math.exp(-raw_logit))
-            expected_t2 = 1.0 / (1.0 + math.exp(-(raw_logit / 2.0)))
-            self.assertGreaterEqual(expected_t1, threshold)
-            self.assertLess(expected_t2, threshold)
-
-            # PyTorch path
-            torch_runtime = tiny_mask_runtime(torch)
-            torch_runtime["_MASK_THRESHOLD"] = threshold
-            torch_seen_probs = []
-            orig_torch_sigmoid = torch.sigmoid
-
-            def capture_torch_sigmoid(values):
-                out = orig_torch_sigmoid(values)
-                torch_seen_probs.append(out.detach().cpu().numpy().copy())
-                return out
-
-            def const_torch_logits(_head, context_hidden, _option_hidden):
-                return torch.full(
-                    (context_hidden.shape[0], context_hidden.shape[1]),
-                    raw_logit,
-                    dtype=torch.float32,
-                )
-
-            with (
-                patch.multiple(serve, **torch_runtime),
-                patch.object(pii_mask_head, "mask_option_logits", side_effect=const_torch_logits),
-                patch.object(torch, "sigmoid", side_effect=capture_torch_sigmoid),
-            ):
-                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask"})
-                torch_spans_t1 = serve.model_mask_spans_batch([text])
-                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask", "temperature": 2.0})
-                torch_spans_t2 = serve.model_mask_spans_batch([text])
-
-            # ONNX path
-            class FakeSession:
-                def run(self, _outputs, inputs):
-                    ids = inputs["input_ids"]
-                    hidden = np.zeros((*ids.shape, 8), dtype=np.float32)
-                    return [hidden]
-
-            arrays = {
-                "context_norm_weight": np.ones(8, dtype=np.float32),
-                "context_norm_bias": np.zeros(8, dtype=np.float32),
-                "option_norm_weight": np.ones(8, dtype=np.float32),
-                "option_norm_bias": np.zeros(8, dtype=np.float32),
-                "query_weight": np.ones((4, 8), dtype=np.float32) * 0.1,
-                "key_weight": np.ones((4, 8), dtype=np.float32) * 0.1,
-            }
-            onnx_head = serve._OnnxMaskHeadAdapter(arrays, 4)
-            onnx_seen_probs = []
-            orig_onnx_sigmoid = onnx_head.sigmoid
-
-            def capture_onnx_sigmoid(values):
-                out = orig_onnx_sigmoid(values)
-                onnx_seen_probs.append(np.asarray(out, dtype=np.float32).copy())
-                return out
-
-            def const_onnx_logits(context_hidden, _option_hidden):
-                return np.full(
-                    (context_hidden.shape[0], context_hidden.shape[1]),
-                    raw_logit,
-                    dtype=np.float32,
-                )
-
-            onnx_runtime = {
-                "_ENCODER": serve._OnnxEncoderAdapter(FakeSession()),
-                "_TOKENIZER": _MockFastTokenizer(),
-                "_DEVICE": "cpu",
-                "_MASK_HEAD": onnx_head,
-                "_MASK_CFG": {"context_tokens": 96},
-                "_MASK_THRESHOLD": threshold,
-                "_MASK_OPTION_CACHE": None,
-            }
-            with (
-                patch.multiple(serve, **onnx_runtime),
-                patch.object(onnx_head, "mask_option_logits_np", side_effect=const_onnx_logits),
-                patch.object(onnx_head, "sigmoid", side_effect=capture_onnx_sigmoid),
-            ):
-                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask"})
-                onnx_spans_t1 = serve.model_mask_spans_batch([text])
-                serve._MASK_TEMPERATURE = serve.resolve_mask_temperature({"task": "pii_mask", "temperature": 2.0})
-                onnx_spans_t2 = serve.model_mask_spans_batch([text])
-
-            self.assertTrue(torch_spans_t1[0])
-            self.assertEqual(torch_spans_t2, [[]])
-            self.assertEqual(onnx_spans_t1, torch_spans_t1)
-            self.assertEqual(onnx_spans_t2, torch_spans_t2)
-
-            np.testing.assert_allclose(torch_seen_probs[0], expected_t1, rtol=1e-6, atol=1e-6)
-            np.testing.assert_allclose(onnx_seen_probs[0], expected_t1, rtol=1e-6, atol=1e-6)
-            np.testing.assert_allclose(torch_seen_probs[1], expected_t2, rtol=1e-6, atol=1e-6)
-            np.testing.assert_allclose(onnx_seen_probs[1], expected_t2, rtol=1e-6, atol=1e-6)
-            np.testing.assert_array_equal(torch_seen_probs[0], onnx_seen_probs[0])
-            np.testing.assert_array_equal(torch_seen_probs[1], onnx_seen_probs[1])
-        finally:
-            _restore_serve_globals(saved)
-
     def test_load_runtime_validates_temperature_logs_and_exposes_health(self):
         import io
         import threading
@@ -3501,29 +3347,13 @@ class MaskTemperatureTests(unittest.TestCase):
         from urllib.request import urlopen
 
         try:
+            import numpy  # noqa: F401
             import torch
         except ImportError:
-            self.skipTest("torch is not installed")
-        _install_jevlike_stub()
+            self.skipTest("numpy or torch is not installed")
 
         saved = _save_serve_globals()
         saved_transformers = sys.modules.get("transformers")
-        saved_attention_head = sys.modules["jevlike.model"].AttentionHead
-
-        class Head:
-            def __init__(self, hidden, rank):
-                self.hidden = hidden
-                self.rank = rank
-
-            def load_state_dict(self, state, strict=True):
-                self.state = state
-
-            def to(self, _device):
-                return self
-
-            def eval(self):
-                return self
-
         calls = []
 
         class StubEncoder:
@@ -3537,7 +3367,7 @@ class MaskTemperatureTests(unittest.TestCase):
 
         class StubAutoModel:
             @staticmethod
-            def from_pretrained(name):
+            def from_pretrained(name, **_kwargs):
                 calls.append(("model", name))
                 return StubEncoder()
 
@@ -3550,37 +3380,52 @@ class MaskTemperatureTests(unittest.TestCase):
         transformers_stub = types.ModuleType("transformers")
         transformers_stub.AutoModel = StubAutoModel
         transformers_stub.AutoTokenizer = StubAutoTokenizer
-        sys.modules["jevlike.model"].AttentionHead = Head
         sys.modules["transformers"] = transformers_stub
+
+        def save_bio_ckpt(path, *, temperature=None, mask_threshold=0.5):
+            config = {
+                "task": "pii_mask",
+                "head_type": "typed_bio_linear_viterbi",
+                "feature_mode": "last",
+                "feature_layers": 1,
+                "input_dim": 8,
+                "labels": ["O", "B-X", "I-X"],
+                "normalization": "none",
+                "threshold_semantics": "force_o_below",
+                "mask_threshold": mask_threshold,
+                "context_tokens": 12,
+                "per_window_decode": True,
+            }
+            if temperature is not None:
+                config["temperature"] = temperature
+            torch.save(
+                {
+                    "task": "pii_mask",
+                    "head_type": "typed_bio_linear_viterbi",
+                    "config": config,
+                    "state_dict": {
+                        "linear.weight": torch.zeros((3, 8), dtype=torch.float32),
+                        "linear.bias": torch.tensor([1.0, -1.0, -1.0], dtype=torch.float32),
+                    },
+                },
+                path,
+            )
 
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                # 1. Invalid temperature fails fast before touching the encoder.
+                # 1. Invalid temperature fails closed.
                 bad = Path(tmp) / "bad-temp.pt"
-                torch.save(
-                    {
-                        "config": {"task": "pii_mask", "rank": 4, "temperature": -2.0},
-                        "state_dict": {"head.query.weight": 1},
-                    },
-                    bad,
-                )
+                save_bio_ckpt(bad, temperature=-2.0)
                 with patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(bad), "JEVLIKE_BACKEND": "torch"}):
                     with self.assertRaises(ValueError):
                         serve.load_runtime()
-                self.assertEqual(calls, [])
 
-                # 2. Legacy hn1/hn2-style config without temperature defaults to 1.0.
-                legacy = Path(tmp) / "legacy.pt"
-                torch.save(
-                    {
-                        "config": {"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "context_tokens": 12},
-                        "state_dict": {"head.query.weight": 1},
-                    },
-                    legacy,
-                )
+                # 2. Config without temperature defaults to 1.0.
+                default = Path(tmp) / "default-temp.pt"
+                save_bio_ckpt(default)
                 buf = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(legacy), "JEVLIKE_BACKEND": "torch"}),
+                    patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(default), "JEVLIKE_BACKEND": "torch"}),
                     patch.object(sys, "stdout", buf),
                 ):
                     serve.load_runtime()
@@ -3589,19 +3434,7 @@ class MaskTemperatureTests(unittest.TestCase):
 
                 # 3. Valid custom temperature is loaded, logged, and exposed on /health.
                 cal = Path(tmp) / "cal.pt"
-                torch.save(
-                    {
-                        "config": {
-                            "task": "pii_mask",
-                            "rank": 4,
-                            "mask_threshold": 0.45,
-                            "temperature": 1.75,
-                            "context_tokens": 12,
-                        },
-                        "state_dict": {"head.query.weight": 1},
-                    },
-                    cal,
-                )
+                save_bio_ckpt(cal, temperature=1.75, mask_threshold=0.45)
                 buf2 = io.StringIO()
                 with (
                     patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(cal), "JEVLIKE_BACKEND": "torch"}),
@@ -3626,7 +3459,6 @@ class MaskTemperatureTests(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
         finally:
-            sys.modules["jevlike.model"].AttentionHead = saved_attention_head
             if saved_transformers is None:
                 sys.modules.pop("transformers", None)
             else:
@@ -3643,7 +3475,6 @@ class MaskTemperatureTests(unittest.TestCase):
             import tokenizers  # noqa: F401
             import torch
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -3651,10 +3482,12 @@ class MaskTemperatureTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                enc_dir, ckpt = _save_tiny_bert_and_checkpoint(
+                enc_dir, ckpt = _save_tiny_bio_checkpoint(
                     root / "model",
                     hidden_size=16,
-                    rank=4,
+                    feature_layers=2,
+                    feature_mode="concat",
+                    temperature=1.0,
                     context_tokens=12,
                     mask_threshold=0.5,
                     seed=41,
@@ -3755,12 +3588,8 @@ class MaskTemperatureTests(unittest.TestCase):
                 head_npz.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(
                     head_npz,
-                    context_norm_weight=np.ones(8, dtype=np.float32),
-                    context_norm_bias=np.zeros(8, dtype=np.float32),
-                    option_norm_weight=np.ones(8, dtype=np.float32),
-                    option_norm_bias=np.zeros(8, dtype=np.float32),
-                    query_weight=np.ones((4, 8), dtype=np.float32),
-                    key_weight=np.ones((4, 8), dtype=np.float32),
+                    weight=np.zeros((3, 8), dtype=np.float32),
+                    bias=np.array([-2.0, 2.0, 2.0], dtype=np.float32),
                 )
 
                 def write_meta(cfg):
@@ -3768,26 +3597,38 @@ class MaskTemperatureTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "format_version": 1,
-                                "rank": 4,
+                                "head_type": "typed_bio_linear_viterbi",
                                 "hidden_size": 8,
+                                "input_dim": 8,
+                                "feature_mode": "last",
+                                "feature_layers": 1,
                                 "config": cfg,
                             }
                         ),
                         encoding="utf-8",
                     )
 
+                base_cfg = {
+                    "task": "pii_mask",
+                    "head_type": "typed_bio_linear_viterbi",
+                    "feature_mode": "last",
+                    "feature_layers": 1,
+                    "input_dim": 8,
+                    "labels": ["O", "B-X", "I-X"],
+                    "mask_threshold": 0.5,
+                }
                 with (
                     patch.dict(os.environ, {"JEVLIKE_ONNX_CACHE_DIR": str(cache), "JEVLIKE_ENCODER": encoder_id}),
                     patch.object(serve, "_onnx_encoder_cache_valid", return_value=True),
                     patch.object(serve, "_FastTokenizerAdapter", return_value=object()),
                 ):
-                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5})
+                    write_meta(dict(base_cfg))
                     self.assertEqual(serve._load_onnx_runtime(ckpt, 1)["temperature"], 1.0)
 
-                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "temperature": 2.25})
+                    write_meta(dict(base_cfg, temperature=2.25))
                     self.assertEqual(serve._load_onnx_runtime(ckpt, 1)["temperature"], 2.25)
 
-                    write_meta({"task": "pii_mask", "rank": 4, "mask_threshold": 0.5, "temperature": -1.0})
+                    write_meta(dict(base_cfg, temperature=-1.0))
                     with self.assertRaises(ValueError):
                         serve._load_onnx_runtime(ckpt, 1)
         finally:
@@ -4824,7 +4665,6 @@ class TypedBioOnnxExportAndServeTests(unittest.TestCase):
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 
@@ -4934,7 +4774,7 @@ class TypedBioOnnxExportAndServeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_bio_feature_mode({"feature_mode": "bogus"}, input_dim=width, hidden_dim=hidden)
 
-        # 2. temperature: null defaults to 1.0 (matching AttentionHead).
+        # 2. temperature: null defaults to 1.0 (typed BIO default).
         head_null_temp = TypedBioLinearHead.from_state_dict(
             state, {"layers": layers, "input_dim": width, "temperature": None}, hidden_dim=hidden
         )
@@ -6080,7 +5920,6 @@ class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
             "_MASK_HEAD": head,
             "_MASK_CFG": {"context_tokens": 96},
             "_MASK_THRESHOLD": 0.0,
-            "_MASK_OPTION_CACHE": None,
         }
         real_import = builtins.__import__
 
@@ -6104,7 +5943,6 @@ class TypedBioCrfOnnxExportAndServeTests(unittest.TestCase):
             import onnxruntime  # noqa: F401
             import tokenizers  # noqa: F401
             import transformers  # noqa: F401
-            import jevlike.model  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"ONNX/PyTorch dependencies unavailable: {exc}")
 

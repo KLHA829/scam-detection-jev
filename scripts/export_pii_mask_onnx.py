@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the frozen PII encoder and AttentionHead into the ONNX cache."""
+"""Export the frozen PII encoder and BIO/BioCRF heads into the ONNX cache."""
 from __future__ import annotations
 
 import argparse
@@ -20,14 +20,6 @@ if str(ROOT) not in sys.path:
 
 DEFAULT_ENCODER = "hfl/chinese-roberta-wwm-ext"
 FORMAT_VERSION = 1
-HEAD_ARRAYS = {
-    "context_norm.weight": "context_norm_weight",
-    "context_norm.bias": "context_norm_bias",
-    "option_norm.weight": "option_norm_weight",
-    "option_norm.bias": "option_norm_bias",
-    "query.weight": "query_weight",
-    "key.weight": "key_weight",
-}
 
 
 def env_str(name: str, default: str) -> str:
@@ -93,10 +85,9 @@ def validate_checkpoint(checkpoint: Path):
         head_state = typed_bio_state_from_checkpoint(payload["state_dict"])
         TypedBioLinearHead.from_state_dict(head_state, config)
         return payload, config, head_state
-    from pii_mask_head import head_state_from_checkpoint
-
-    head_state = head_state_from_checkpoint(payload["state_dict"])
-    return payload, config, head_state
+    raise ValueError(
+        "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
+    )
 
 
 def encoder_dir(cache_dir: Path, encoder_id: str) -> Path:
@@ -383,39 +374,9 @@ def export_head(
         return _export_bio_head(
             cache_dir, checkpoint, config, head_state, force, hidden_dim=hidden_dim
         )
-    npz_path, json_path, digest = head_paths(cache_dir, checkpoint)
-    if not force and head_cache_valid(cache_dir, checkpoint):
-        return npz_path, json_path, False
-
-    import numpy as np
-
-    arrays = {}
-    for source, dest in HEAD_ARRAYS.items():
-        if source not in head_state:
-            raise ValueError(f"checkpoint is missing {source}")
-        arrays[dest] = head_state[source].detach().cpu().numpy().astype("float32", copy=False)
-    rank = int(config.get("rank") or arrays["query_weight"].shape[0])
-    hidden_size = int(arrays["query_weight"].shape[1])
-    meta = {
-        "format_version": FORMAT_VERSION,
-        "config": config,
-        "rank": rank,
-        "hidden_size": hidden_size,
-        "eps": 1e-5,
-    }
-
-    head_dir = cache_dir / "heads"
-    head_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_npz = tempfile.mkstemp(prefix=f"{digest}.", suffix=".npz.tmp", dir=head_dir)
-    os.close(fd)
-    try:
-        with open(tmp_npz, "wb") as handle:
-            np.savez(handle, **arrays)
-        os.replace(tmp_npz, npz_path)
-    finally:
-        Path(tmp_npz).unlink(missing_ok=True)
-    _replace_file(json_path, (json.dumps(meta, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-    return npz_path, json_path, True
+    raise ValueError(
+        "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
+    )
 
 
 def _write_bert_weights(path: Path, state: dict) -> None:
@@ -710,33 +671,9 @@ def export_all(checkpoint: Path, cache_dir: Path, encoder_override: str | None =
             "head_exported": head_exported,
             "encoder_exported": encoder_exported,
         }
-    npz_path, head_json, head_exported = export_head(cache_dir, checkpoint, config, head_state, force)
-    feature_layers = 4
-    feature_mode = "last"
-    input_dim = None
-    enc_dir, encoder_exported = export_encoder(
-        cache_dir,
-        encoder_id,
-        force,
-        feature_mode=feature_mode,
-        feature_layers=feature_layers,
-        input_dim=input_dim,
+    raise ValueError(
+        "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
     )
-    meta = json.loads((enc_dir / "tokenizer_meta.json").read_text(encoding="utf-8"))
-    return {
-        "ok": True,
-        "checkpoint": str(checkpoint),
-        "encoder_id": encoder_id,
-        "cache_dir": str(cache_dir),
-        "encoder_dir": str(enc_dir),
-        "encoder_onnx": str(enc_dir / "encoder.onnx"),
-        "tokenizer_json": str(enc_dir / "tokenizer.json"),
-        "tokenizer_meta": meta,
-        "head_npz": str(npz_path),
-        "head_json": str(head_json),
-        "head_exported": head_exported,
-        "encoder_exported": encoder_exported,
-    }
 
 
 def main(argv: list[str] | None = None) -> int:

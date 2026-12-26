@@ -13,7 +13,7 @@ This folder holds the **PII mask checkpoint** only (~3.06 MB). The frozen encode
 | 資產 | `jevlike_hf_pii_mask_v5_conv_crf.pt`（3208452 bytes，約 3.06 MB） |
 | SHA-256 | `82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba` |
 
-上一個 fallback Release 仍然可用：`jevlike-pii-mask-v4-bio`（`jevlike_hf_pii_mask_v4_concat_perclass.pt`）同更早嘅 `jevlike-pii-mask-hn2`（`jevlike_hf_pii_mask_hn2.pt`）。
+上一個 fallback Release 仍然可用：`jevlike-pii-mask-v4-bio`（`jevlike_hf_pii_mask_v4_concat_perclass.pt`）。舊 pre-BIO attention head 已唔再支援。
 
 ```bash
 scripts/download_pii_mask_ckpt.sh
@@ -21,7 +21,7 @@ scripts/download_pii_mask_ckpt.sh
 
 預設寫入 `models/jevlike_hf_pii_mask.pt`；設咗 `JEVLIKE_MASK_CKPT` 就寫去嗰個路徑（相對路徑由 repo root 計）。腳本會核對 SHA-256。`JEVLIKE_CKPT_FORCE=1` 可以強制重下載。
 
-`v5-conv-crf` 係 23-class Conv-MLP + Linear-Chain BioCRF（`head_type="bio_lora_crf"`，last-4-layer LN concat 3072-d -> 256-d residual Conv1d k=3 加 learned BioCRF transitions、`nfkc_zw_ws_emoji`、`window_fusion="center_logit"`、`context_tokens=128`、`temperature=3.9319`、`mask_threshold=0.35`），沿用凍結嘅 `hfl/chinese-roberta-wwm-ext`，需要 PR #376–#378 嘅 runtime 支援。公開 Release 嘅評估結果（synthetic evals only，唔係真實香港對話）：zero-exposure `blind_hk_v3_audit.jsonl`（120 rows，164 secrets）F1 0.9810、全遮 164/164（100%）、hard-neg clean 29/30（96.7%）；`blind_hk_holdout_v2` F1 0.9862；`ood_test` F1 0.9827、NLL 0.0366、ECE 0.0046、neg clean 193/193（100%）、cf_neg 45/45（100%）；`independent_hk_stress` F1 0.9888；grouped 5-fold CV（unseen families）0.9739 ± 0.0077（worst fold 0.9648）；metamorphic robustness：`emoji_noise` 0.9755、`whitespace_noise` 0.9351、`chunk_shift_48` 0.9659、`chunk_shift_95` 0.9391、`zero_width` 0.9940；`legit-messages.json`（322 rows）masked 119/322、ordinary non-name overmask 17/322（5.3%）。已知限制：訓練只係 synthetic 香港數據，真實廣東話 WhatsApp domain gap 仍然存在；公開場所街道地址、含姓氏嘅機構名、非出生日期嘅歷史日期仍可能被保守過度遮蓋；`jevlike-pii-mask-v4-bio` 同 `jevlike-pii-mask-hn2` 保留作之前嘅 fallback releases。
+`v5-conv-crf` 係 23-class Conv-MLP + Linear-Chain BioCRF（`head_type="bio_lora_crf"`，last-4-layer LN concat 3072-d -> 256-d residual Conv1d k=3 加 learned BioCRF transitions、`nfkc_zw_ws_emoji`、`window_fusion="center_logit"`、`context_tokens=128`、`temperature=3.9319`、`mask_threshold=0.35`），沿用凍結嘅 `hfl/chinese-roberta-wwm-ext`，需要 PR #376–#378 嘅 runtime 支援。公開 Release 嘅評估結果（synthetic evals only，唔係真實香港對話）：zero-exposure `blind_hk_v3_audit.jsonl`（120 rows，164 secrets）F1 0.9810、全遮 164/164（100%）、hard-neg clean 29/30（96.7%）；`blind_hk_holdout_v2` F1 0.9862；`ood_test` F1 0.9827、NLL 0.0366、ECE 0.0046、neg clean 193/193（100%）、cf_neg 45/45（100%）；`independent_hk_stress` F1 0.9888；grouped 5-fold CV（unseen families）0.9739 ± 0.0077（worst fold 0.9648）；metamorphic robustness：`emoji_noise` 0.9755、`whitespace_noise` 0.9351、`chunk_shift_48` 0.9659、`chunk_shift_95` 0.9391、`zero_width` 0.9940；`legit-messages.json`（322 rows）masked 119/322、ordinary non-name overmask 17/322（5.3%）。已知限制：訓練只係 synthetic 香港數據，真實廣東話 WhatsApp domain gap 仍然存在；公開場所街道地址、含姓氏嘅機構名、非出生日期嘅歷史日期仍可能被保守過度遮蓋；`jevlike-pii-mask-v4-bio` 保留作之前嘅 fallback Release；舊 pre-BIO attention head 已唔再支援。
 
 **不要** 把 `hfl/chinese-roberta-wwm-ext` 編碼器（約 400 MB）commit 進 repo。第一次跑 `python jevlike_serve.py` 會寫入 Hugging Face cache（通常 `~/.cache/huggingface/`），Raspberry Pi 上可能要數分鐘。
 
@@ -38,7 +38,7 @@ scripts/download_pii_mask_ckpt.sh
 
 | 檔案 | 用途 |
 |------|------|
-| `requirements.txt` | PyTorch 路徑（macOS 13 / 開發 / 訓練）：`transformers`、`jevlike`。CPU `torch` **唔喺呢個檔入面**，係前置條件：要先用 `pip install torch --index-url https://download.pytorch.org/whl/cpu` 另外安裝。 |
+| `requirements.txt` | PyTorch 路徑（macOS 13 / 開發 / 訓練）：`transformers`、`huggingface_hub`。CPU `torch` **唔喺呢個檔入面**，係前置條件：要先用 `pip install torch --index-url https://download.pytorch.org/whl/cpu` 另外安裝。 |
 | `requirements-onnx.txt` | 匯出/開發路徑：`-r requirements.txt` 加 `onnxruntime`、`onnx`（同樣要先另外安裝 CPU `torch`，因為兩個檔都唔包含 `torch`）；第一次用嚟執行 `scripts/export_pii_mask_onnx.py` 產生 ONNX cache。 |
 | `requirements-onnx-runtime.txt` | PyTorch-free 執行路徑：只裝 `onnxruntime`、`tokenizers`、`numpy`，用嚟 serve 已預先匯出嘅 ONNX cache（例如 `Dockerfile.mask` / Raspberry Pi runtime）；**唔會裝 `torch`**。 |
 
@@ -54,7 +54,7 @@ python scripts/export_pii_mask_onnx.py \
 
 ## 脫敏頭 / PII mask head
 
-`POST /v1/mask` 只用 `models/jevlike_hf_pii_mask.pt`（或 `JEVLIKE_MASK_CKPT`）呢個 PII mask head。頭未載入或缺失時 worker 會拒絕啟動，bot 亦不會把原文送出去。識別字規則只係訓練標註同離線 stub，不會喺線上同頭的結果合併。`jevlike-pii-mask-v5-conv-crf` 係 Conv-MLP + BioCRF checkpoint；舊 `v4-bio` 同 `hn2` 係之前嘅 fallback releases。
+`POST /v1/mask` 只用 `models/jevlike_hf_pii_mask.pt`（或 `JEVLIKE_MASK_CKPT`）呢個 PII mask head。頭未載入或缺失時 worker 會拒絕啟動，bot 亦不會把原文送出去。識別字規則只係訓練標註同離線 stub，不會喺線上同頭的結果合併。`jevlike-pii-mask-v5-conv-crf` 係 Conv-MLP + BioCRF checkpoint；舊 `v4-bio` 係之前嘅 fallback Release；舊 pre-BIO attention head 已唔再支援。
 
 下載已發佈 checkpoint（建議）：
 

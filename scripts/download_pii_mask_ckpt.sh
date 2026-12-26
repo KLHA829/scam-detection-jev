@@ -8,11 +8,9 @@
 #   Asset:  jevlike_hf_pii_mask_v5_conv_crf.pt
 #   SHA256: 82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba
 #
-# Previous fallback releases:
+# Previous fallback release:
 #   jevlike-pii-mask-v4-bio (jevlike_hf_pii_mask_v4_concat_perclass.pt,
 #     SHA256 0b4a63642b81ee3421d9d67f029c84554c43fb8467c31fbc80612e85041efb38)
-#   jevlike-pii-mask-hn2 (jevlike_hf_pii_mask_hn2.pt,
-#     SHA256 55a52625d328f58e5aa227039b31f83308f8a5e2b233ca61ad7de614a8a9a5fa)
 #
 # Usage:
 #   scripts/download_pii_mask_ckpt.sh
