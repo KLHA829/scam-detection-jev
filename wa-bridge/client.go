@@ -1634,6 +1634,9 @@ type extractedMessage struct {
 	isEdit         bool
 	editedTargetID string
 	isPollVote     bool
+	// attachedText is shown beside the typed text: a link-preview card or a document's
+	// name. The sender's app supplies it, so it can name a different site than the text.
+	attachedText []string
 	// content is the unwrapped message as received (for an edit, the edited
 	// content; view-once content stays wrapped), kept so the message can be forwarded.
 	content *waE2E.Message
@@ -1714,6 +1717,9 @@ func mediaContent(msg *waE2E.Message) (extractedMessage, bool) {
 		media := v.Message().Interface().(captionedMedia)
 		quotedID, isForwarded := extractContextMeta(media.GetContextInfo())
 		out = extractedMessage{msgType: msgType, body: media.GetCaption(), quotedID: quotedID, isForwarded: isForwarded}
+		if doc, isDocument := media.(*waE2E.DocumentMessage); isDocument {
+			out.attachedText = []string{doc.GetTitle(), doc.GetFileName()}
+		}
 		found = true
 		return false
 	})
@@ -1784,6 +1790,7 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 				body:           inner.body,
 				quotedID:       inner.quotedID,
 				isForwarded:    inner.isForwarded,
+				attachedText:   inner.attachedText,
 				isEdit:         true,
 				editedTargetID: pm.GetKey().GetID(),
 				content:        inner.content,
@@ -1797,10 +1804,11 @@ func extractContent(msg *waE2E.Message) extractedMessage {
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
 		quotedID, isForwarded := extractContextMeta(ext.GetContextInfo())
 		return extractedMessage{
-			msgType:     "chat",
-			body:        ext.GetText(),
-			quotedID:    quotedID,
-			isForwarded: isForwarded,
+			msgType:      "chat",
+			body:         ext.GetText(),
+			quotedID:     quotedID,
+			isForwarded:  isForwarded,
+			attachedText: []string{ext.GetTitle(), ext.GetDescription(), ext.GetMatchedText()},
 		}
 	}
 	if media, ok := mediaContent(msg); ok {
@@ -1839,6 +1847,10 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	defer cancel()
 
 	extracted := extractMessageContent(evt.Message)
+	// The owner's own text is matched as a command, so only received messages get the extra text.
+	if !evt.Info.IsFromMe {
+		extracted.body = appendReviewText(extracted.body, extracted.attachedText...)
+	}
 	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
 		b.images.invalidate(string(evt.Info.ID))
 	}
@@ -1917,6 +1929,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 			Type: "message_edit",
 			Data: map[string]any{
 				"id":           targetID,
+				"editId":       string(evt.Info.ID),
 				"chatId":       chatID,
 				"from":         chatID,
 				"author":       senderID,

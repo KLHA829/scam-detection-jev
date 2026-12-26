@@ -295,7 +295,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `JEVLIKE_WINDOW_FUSION` | Checkpoint `window_fusion` (or `union`) | Overrides overlapping sliding-window fusion (`union` or `center_logit` in the typed BIO decoder). |
 | `JEVLIKE_CONTEXT_TOKENS` | Checkpoint `context_tokens` (or `96`) | Overrides tokenizer window size (minimum 8) for the mask worker. |
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
-| `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
+| `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. Set it to `0`, `false`, `off`, `no` or `disabled` to turn it off. The same values turn off `HEURISTIC_ENABLED`, `PITCH_LABEL_ENABLED`, `CONTEXT_LLM_ENABLED` and `LLM_REVIEW_ENABLED`. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
 | `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
 | `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
