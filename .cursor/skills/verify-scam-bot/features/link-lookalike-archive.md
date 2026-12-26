@@ -8,6 +8,8 @@ An unsaved contact who sends a lookalike host goes to masked AI review and is ar
 - `lookalike-shapes` hits `whatsapp-secure.com`, a one-character misspelling, a homoglyph, and a `userinfo@evil` URL.
 - `allowlist` leaves `sf-express.com`, `hsbc.com.hk`, `wa.me`, `chat.whatsapp.com`, and `whatsapp.com` unflagged.
 - `hsbc-regional` sends official UK, China, Australia, and Singapore HSBC domains and their subdomains to mask → LLM without a lookalike rule hit. Lookalikes on unrelated hosts still hit. Covered by `bin/drive-mask-before-llm`.
+- `overseas-bank-allowlist` leaves the expanded HSBC country-site allowlist (`hsbc.uk`, `hsbc.fr`, `hsbc.co.jp`, `hsbc.bank.in`, `hsbc.om`, and other `hsbc.*` country sites in `lib/lookalike.js`) and Taiwan bank sites (`dbs.com.tw`, `citibank.com.tw`) unflagged by the lookalike rule (`accepts official overseas bank sites` in `lib/lookalike.test.js`).
+- `namesake-not-official` does not flag unrelated namesake hosts (`NAMESAKE_SUFFIXES`: `octopus.energy`, `octopus.com`, `sc.edu`, `sc.mufg.jp`) as lookalikes and does not present them as official brand hosts (`does not flag a namesake, or present it as an official brand host` in `lib/lookalike.test.js`); lookalikes of the added sites still flag (`still flags lookalikes of the added sites`).
 - `short-links-to-ai` routes short links (with or without OTP, money, impersonation, or advice text) directly to masked AI review without a link-rule hit (`routes short links (including OTP, money, and impersonation text) directly to masked AI review` and `sends short-link advice and authority mentions to masked AI review` in `lib/link-rules.test.js`, included in `bin/drive-mask-before-llm`).
 - `curated-host-review` in `lib/link-rules.test.js` covers routing both warnings and lures containing a curated malicious host through mask → LLM with a device-checked system note (never leaking raw hostnames), across both contact states and both review paths, plus mask failure fail-closed. Included in `bin/drive-mask-before-llm`.
 - `saved-alert-only` sends a saved contact's lookalike hit or short-link lure to masked AI review and opens an operator review card only if AI confirms the scam.
@@ -84,7 +86,8 @@ Exit code `0`. Saved-contact recommendations are deferred and make no automatic 
 
 - The hardcoded hit is the link on the current message. 驗證碼, 轉數快, 封號, USDT, and 順豐清關 wording do not archive without AI confirmation.
 - `https://www.sf-express.com/hk` is allowlisted. `https://sf-express-hk.com/pay` is a lookalike.
-- `HEURISTIC_ENABLED=0` or `false` turns the link rule off.
+- Official bank allowlist and namesake handling come from `ALLOWED_SUFFIXES` and `NAMESAKE_SUFFIXES` in `lib/lookalike.js`; namesakes are left unflagged but are not official hosts.
+- `HEURISTIC_ENABLED` accepts off values `0`, `false`, `off`, `no`, and `disabled` (`lib/env-flag.js`).
 - While the first-run setup poll is unanswered, the bot stays ask-first (`guided`): automatic archives and blocks are both suppressed.
-- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **收埋先，唔封鎖** or **封鎖佢**.
+- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **收埋對話（唔封鎖）** or **封鎖同收埋對話** (legacy aliases **收埋先，唔封鎖** / **封鎖佢** still parse).
 - Auto-block is only for URLs on `data/malicious-hosts.json`, not for lookalike heuristics.

@@ -21,6 +21,7 @@ const TEST_NAMES = [
   'ignores non-string entries in explicitly supplied host lists',
   'matches exact host and subdomains from the data file',
   'keeps the previous list when reload hits a non-string host entry',
+  'drops entries that cover a public suffix and warns about ones that can never match',
   'startMaliciousHostsWatcher reloads after the file changes',
   'startMaliciousHostsWatcher reloads repeated atomic saves and a subsequent in-place write',
   'startMaliciousHostsWatcher reloads atomic saves through a symlink in another directory',
