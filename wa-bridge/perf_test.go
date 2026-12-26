@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -162,40 +161,6 @@ func TestSQLiteBridgeDSNPreservesFragment(t *testing.T) {
 	}
 	if strings.IndexByte(dsn, '#') < strings.Index(dsn, "_pragma=") {
 		t.Fatalf("DSN %q swallowed pragmas into fragment", dsn)
-	}
-}
-
-func TestImageExpiredTicketsDeletedOnRead(t *testing.T) {
-	now := time.Now()
-	s := &imageService{recent: make(map[imageRequest]imageTicket)}
-	req := imageRequest{"m1", "1@c.us", "shadow"}
-	expired := imageTicket{until: now.Add(-time.Second), chat: "1@c.us"}
-	s.recent[req] = expired
-	if _, ok := s.take(req, now); ok {
-		t.Fatal("expired ticket was taken")
-	}
-	if _, ok := s.recent[req]; ok {
-		t.Fatal("take left expired ticket in recent")
-	}
-
-	req2 := imageRequest{"m2", "1@c.us", "shadow"}
-	ticket2 := imageTicket{until: now.Add(-time.Second), chat: "1@c.us"}
-	s.recent[req2] = ticket2
-	if s.current(req2, ticket2, now) {
-		t.Fatal("expired ticket was current")
-	}
-	if _, ok := s.recent[req2]; ok {
-		t.Fatal("current left expired ticket in recent")
-	}
-
-	req3 := imageRequest{"m3", "1@c.us", "shadow"}
-	valid := imageTicket{until: now.Add(time.Minute), chat: "1@c.us"}
-	s.recent[req3] = valid
-	if !s.current(req3, valid, now) {
-		t.Fatal("valid ticket rejected")
-	}
-	if _, ok := s.recent[req3]; !ok {
-		t.Fatal("current deleted valid ticket")
 	}
 }
 

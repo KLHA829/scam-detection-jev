@@ -58,8 +58,7 @@ The local jevlike model serves **`POST /v1/mask`** only. Legacy `/v1/score` scam
 ## Deferred
 
 - Conversation-level scoring beyond the context LLM window.
-- Image-based actions, voice, or OCR. [Optional image fingerprints](IMAGE_HASHES.md)
-  are limited to private owner-selected candidates and offline shadow metrics.
+- Image-based actions, voice, or OCR.
 - Claiming jevlike probabilities are calibrated frequencies.
 - Live WhatsApp or live encoder weights in CI.
 - Using an LLM to redact PII (mask head handles desensitisation).

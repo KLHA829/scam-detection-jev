@@ -348,8 +348,7 @@ them in an unencrypted archive with chat state).
 | `blocks.jsonl` | Local block/unblock history with names, numbers, and reasons (default retention 90 days). |
 
 Also consider backing up any `*.corrupt.*` files if you are investigating one,
-the transient `qr.html` only if actively pairing (then delete it), and any
-optional image-hash directories if you enabled `IMAGE_HASH_*` settings.
+and the transient `qr.html` only if actively pairing (then delete it).
 
 ### Why a live copy of `wa-bridge.db` can corrupt the session
 

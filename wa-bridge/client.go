@@ -159,7 +159,6 @@ func (w *contactWriteObserver) takeErrForAttempt(attemptID uint64) error {
 }
 
 type WhatsmeowBridge struct {
-	images                *imageService
 	db                    *sql.DB
 	container             *sqlstore.Container
 	store                 *BridgeStore
@@ -344,7 +343,6 @@ func NewWhatsmeowBridge(ctx context.Context, dbPath, logLevel string) (*Whatsmeo
 		putArchiveQueue:    make(map[string][]putArchiveTransition),
 		archiveSyncPending: make(map[string]bool),
 	}
-	bridge.images = newImageService()
 	bridge.client = bridge.newWhatsmeowClient(deviceStore)
 	bridge.ensureContactWritesWrapped()
 	bridge.ensureChatSettingsWrapped()
@@ -1832,10 +1830,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if evt == nil || evt.Message == nil {
 		return
 	}
-	var imageGen uint64
-	if b.images != nil {
-		_, imageGen, _ = b.sampleSyncState()
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1844,9 +1838,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if !evt.Info.IsFromMe {
 		extracted.body = appendReviewText(extracted.body, extracted.attachedText...)
 	}
-	if b.images != nil && (evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty) {
-		b.images.invalidate(string(evt.Info.ID))
-	}
 	if extracted.isPollVote {
 		b.handlePollVote(ctx, evt)
 		return
@@ -1854,9 +1845,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 	if extracted.msgType == "protocol" {
 		if pm := evt.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE {
 			targetID := pm.GetKey().GetID()
-			if b.images != nil {
-				b.images.invalidate(targetID)
-			}
 			if targetID != "" {
 				chatID := canonicalJID(evt.Info.Chat)
 				senderID := canonicalJID(evt.Info.Sender)
@@ -1897,9 +1885,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		targetID := extracted.editedTargetID
 		if targetID == "" {
 			targetID = string(evt.Info.ID)
-		}
-		if b.images != nil {
-			b.images.invalidate(targetID)
 		}
 		var prevBody any
 		var prevContent []byte
@@ -1973,7 +1958,7 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		return
 	}
 	content := marshalContent(storableContent(extracted.content))
-	saveErr := b.store.SaveMessage(ctx, StoredMessage{
+	_ = b.store.SaveMessage(ctx, StoredMessage{
 		ID:        msgID,
 		ChatJID:   chatID,
 		SenderJID: senderID,
@@ -1998,20 +1983,6 @@ func (b *WhatsmeowBridge) handleIncomingMessage(evt *events.Message) {
 		"notifyName":   evt.Info.PushName,
 		"hasQuotedMsg": extracted.quotedID != "",
 		"quotedId":     extracted.quotedID,
-	}
-	if b.images != nil && lookupErr == nil && !found && saveErr == nil && b.isGenActive(imageGen) {
-		wid, lid := b.selfJIDs()
-		now := time.Now()
-		switch extracted.msgType {
-		case "chat":
-			if b.images.collect && directSelfText(evt, wid, lid, now) {
-				payload["canCollectImage"] = true
-			}
-		case "image", "document", "interactive", "buttons", "template":
-			if b.images.remember(evt, content, wid, lid, imageGen, now) {
-				payload["hasImage"] = true
-			}
-		}
 	}
 	if evt.Info.IsFromMe {
 		b.hub.Publish(BridgeEvent{Type: "message_create", Data: payload})

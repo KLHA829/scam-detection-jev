@@ -43,12 +43,6 @@ const UNSET_ENV = [
   'WA_BRIDGE_CRASH_BACKOFF_MAX_MS',
   'WA_BRIDGE_DB_PATH',
   'WA_BRIDGE_CURSOR_PATH',
-  'IMAGE_HASH_BIN',
-  'IMAGE_HASH_COLLECT',
-  'IMAGE_HASH_INBOX',
-  'IMAGE_HASH_MODE',
-  'IMAGE_HASH_PUBKEY',
-  'IMAGE_HASH_STORE',
   // Prevent a parent `node --test` context leaking into the child runner.
   'NODE_TEST_CONTEXT',
 ];
