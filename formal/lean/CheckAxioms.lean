@@ -2,7 +2,7 @@ import ScamDetectionFormal
 
 /-!
 Kernel axiom audit: prints the axioms depended upon by every top-level theorem.
-CI verifies that neither `sorryAx` nor any custom axiom appears.
+`./verify.sh` verifies that neither `sorryAx` nor any custom axiom appears.
 -/
 
 #print axioms ScamDetectionFormal.mem_filterNonEmpty

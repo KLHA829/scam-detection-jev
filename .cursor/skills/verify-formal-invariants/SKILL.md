@@ -12,7 +12,7 @@ functions: arbitrary-length span lists and Unicode code-point sequences, and
 every combination of the modeled policy fields (including arbitrary `Int`
 confidence values, in-range or not).
 
-- **Sync commit:** `98c061e` (current `main`; `fix: keep defanged links when a long message is shortened (#436)`).
+- **Sync commit:** `647b836` (`chore: remove unreferenced functions and exports (#437)`; zero logic changes in covered functions since `98c061e`).
 - **Toolchain:** `formal/lean/lean-toolchain` pins `leanprover/lean4:v4.16.0`, zero external package dependencies, zero `sorry`.
 - **Kernel axiom audit:** `formal/lean/CheckAxioms.lean` prints axioms for every one of the 62 top-level theorems (public safety theorems and helper lemmas). A clean run uses only Lean's standard kernel axioms (`propext`, `Quot.sound`, and `Classical.choice` where classical list lemmas use it); `sorryAx` or any custom axiom is a failure.
 
@@ -21,10 +21,10 @@ confidence values, in-range or not).
 One command from the repo root:
 
 ```bash
-cd formal/lean && lake build && lake env lean CheckAxioms.lean
+formal/lean/verify.sh
 ```
 
-Exit 0 means every proof compiled and the axiom audit printed. On this host Lean
+Exit 0 means every proof compiled, `CheckAxioms.lean` audited all 62+ theorems, and no `sorryAx` or custom axiom appeared (the script exits non-zero on `sorryAx` or unexpected axioms). On this host Lean
 4.16.0 lives under `/var/lib/openbot/.elan/bin`; if `lake` is not on `PATH`, run
 `export PATH="/var/lib/openbot/.elan/bin:$PATH"` first. The whole check is small
 and should stay part of review after any covered file changes.
@@ -35,7 +35,7 @@ from `mayChangeContact`), run `lake build`, confirm Lean rejects the relevant
 theorem, and revert immediately. Never weaken a theorem to make a changed product
 behavior pass.
 
-## Coverage record at `98c061e`
+## Coverage record at `647b836`
 
 | Module / synchronized code | Functions / branches modeled | What is proved (plain English) |
 |---|---|---|
@@ -75,17 +75,17 @@ Read the failing theorem name, then compare the changed production branch to the
 
 - **Real bug** — the production branch still intends the invariant, but a changed guard/condition lets a counterexample through. Example: removing `savedContact === false` from `mayChangeContact` or `savedContact !== false` from `blockEligibility` makes `saved_or_unknown_never_*` fail; removing `!paused` makes `paused_never_autoWrite_or_label_or_clear` fail; adding a new block path for LLM verdicts makes `autoBlock_iff` / `model_never_blocks_without_curated_host` fail. Report the counterexample in code terms (which field values select the bad branch) and fix product code unless the change was explicitly intended.
 - **Modeling error** — the production code gained an intentional new condition/state or renamed a branch, so the proof fails because `PolicyInput` / `evaluatePolicy` (or `Spans` / `Utf16` definitions) no longer match the code 1-for-1. Update the model definition and proof to the new behavior while keeping the safety theorem statement; do not weaken or delete a safety property to get green. Re-run the one command and inspect the axiom audit.
-- If the check passes, that only covers the code at the sync commit. Any diff after `98c061e` in the covered files means re-run and re-audit correspondence.
+- If the check passes, that only covers the code at the sync commit. Any diff after `647b836` in the covered files means re-run and re-audit correspondence.
 
 ## Updating the sync commit
 
 Only move the sync commit forward after confirming every changed branch in the
 covered files is represented in `formal/lean/ScamDetectionFormal/*.lean`:
 
-1. Run `git diff 98c061e..HEAD -- lib/handle-incoming.js lib/block-policy.js lib/context-llm.js lib/llm-review.js lib/link-rules.js lib/pii-xxx.js mask_spans.py` and read every changed line in the functions from the coverage table.
+1. Run `git diff 647b836..HEAD -- lib/handle-incoming.js lib/block-policy.js lib/context-llm.js lib/llm-review.js lib/link-rules.js lib/pii-xxx.js mask_spans.py` and read every changed line in the functions from the coverage table.
 2. Update `Policy.lean`, `Spans.lean`, and/or `Utf16.lean` for any new guard/state/condition; add or strengthen a theorem if a new safety guarantee appears.
 3. Run `cd formal/lean && lake build && lake env lean CheckAxioms.lean`. Confirm exit 0, no `sorryAx`, no custom axioms, and every top-level theorem (including new ones) is printed by `CheckAxioms.lean`.
 4. Update the sync commit and coverage record in this skill and `formal/lean/README.md` to the confirmed commit. Never bump the commit merely because tests pass; bump only after step 1's correspondence check.
 
-Longer term drift maintenance uses the `/maintain-formal-verification-skill`
-workflow when the verification falls out of step with later changes.
+Longer term drift maintenance uses the global pstack `/maintain-formal-verification-skill`
+workflow (when installed in the agent host) when the verification falls out of step with later changes.
