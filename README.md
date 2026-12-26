@@ -78,8 +78,9 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 | Dimension | Verified Metric / Gate | Scope & Source |
 |---|---|---|
 | **Legitimate Message FPR** | **0 / 322 (0.0%)** false blocks & **0 / 322 (0.0%)** false archives (both unsaved & saved; 644 total runs) | [`scripts/legit-fpr.js`](scripts/legit-fpr.js), [`fixtures/legit-fpr-baseline.json`](fixtures/legit-fpr-baseline.json) |
-| **Offline Test Suite** | **807** JS tests across **106** suites (806 pass, 1 platform-specific skip) + **72** Python `unittest` cases | `npm test` (CI `python-torch` job enforces 0 skipped Python tests) |
-| **Static Invariant Gates** | **7 / 7** gates passing (policy validation, fail-closed doc/code locks, no circular JS deps) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Offline Test Suite** | **2,108** JS tests across **91** test files (lines 95.35%, branches 89.71%, functions 95.74%) + **180** Python `unittest` cases | `npm test` / `npm run test:coverage` (CI `python-torch` job enforces 0 skipped Python tests) |
+| **Static Invariant Gates** | **8 / 8** gates (9 checks) passing (policy validation, fail-closed doc/code locks, no circular JS deps, chat API chokepoint, offline egress) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Formal Invariant Proofs** | **62** Lean 4.16.0 kernel-checked theorems (zero `sorryAx`, standard axioms only: inbound policy, PII span merge, UTF-16 conversion) | [`formal/lean/verify.sh`](formal/lean/verify.sh), [`.cursor/skills/verify-formal-invariants/SKILL.md`](.cursor/skills/verify-formal-invariants/SKILL.md) |
 | **Normalized Corpus** | **6,044** train / **559** dev / **30** public holdout (`uci_sms`: 5,574; `vanila434_elder_safety`: 1,059 incl. 401 Cantonese) | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) (lab repo) |
 | **CI Pipeline** | Static gates, `eslint` + `ruff`, `tsc --noEmit`, HTTP & Mini-WA E2E, `go test -race` + 4-OS cross-build, Docker smoke, `npm audit` + `govulncheck` | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
 | **Container Memory Caps** | Node.js heap `--max-old-space-size=256`; Go `wa-bridge` `WA_BRIDGE_MEM_LIMIT=64MiB`; Python `JEVLIKE_THREADS=min(4, cpu_count)` | [`Dockerfile`](Dockerfile), [`wa-bridge/main.go`](wa-bridge/main.go), [`jevlike_serve.py`](jevlike_serve.py) |
@@ -88,7 +89,8 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 <summary>Run local verification & offline evaluation scripts</summary>
 
 ```bash
-node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
+node scripts/ci-static-gates.js   # Static invariant, chokepoint, egress & circular-dep checks
+formal/lean/verify.sh             # Lean 4.16.0 machine-checked proofs & fail-closed axiom audit
 npm test                          # Offline JS + Python unit/integration suite
 node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check

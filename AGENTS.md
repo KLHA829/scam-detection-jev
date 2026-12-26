@@ -22,6 +22,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 | `lib/operator-commands.js`, `lib/bot-contact-names.js`, `lib/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
 | `lib/mini-whatsapp.js` (+ `-bridge.js` routes, `-util.js` helpers), `lib/mini-whatsapp-ui.js`, `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
+| `formal/lean/`, `.cursor/skills/verify-formal-invariants/SKILL.md` | Lean 4.16.0 machine-checked proofs for inbound policy, PII span merging, and UTF-16 conversion (`formal/lean/verify.sh`) |
 
 ## Invariants — do not break
 
@@ -31,7 +32,7 @@ Local WhatsApp Web scam-filter bot: masks PII locally (`POST /v1/mask`), sends m
 - **LLM review & cooldown:** `LLM_REVIEW_ENABLED` and `CONTEXT_LLM_ENABLED` default **on** (set `CONTEXT_LLM_ENABLED=0/false` for single-message `llm-review`; `LLM_REVIEW_ENABLED=false` disables both and fails closed). Archive requires `confidence >= LLM_REVIEW_MIN_CONFIDENCE` (default `0.7`); errors, `unknown`, or low confidence fail closed. Per-chat cooldown (`LLM_REVIEW_COOLDOWN_MS`, default 10 min) skips ordinary messages after a deferred review recommendation or successful automatic archive; curated malicious-host hits bypass cooldown.
 - **First-message, pitch, & restored-chat guards:** On a first message from an unsaved sender with no prior turn, context-LLM archive requires `strong: true` or a current-message curated malicious-host match. Non-archive `pitch: true` only labels an unsaved sender `（可疑推銷）` when the operator opts in with `PITCH_LABEL_ENABLED=true` (default `false`; tracked in `BOT_CONTACT_NAMES_PATH` so bot-written labels do not count as saved contacts; removed via `DELETE /v1/contact/label` on confident `no_action` with `pitch: false`, never touching user-saved names or edited messages). User-restored chats (`USER_RESTORED_CHATS_PATH`) defer ordinary verdicts to the review card; for unsaved senders, a current-message curated malicious-host match clears that deferral after AI confirmation (guided mode still asks). Full decision matrix: [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md#action-matrix-implemented).
 - **Offline-only & config discipline:** No runtime network lookup of phone numbers or URLs (`scripts/update-threat-feeds.js` is manual/cron-only). Change thresholds and toggles via environment variables, never by editing code constants.
-- **Enforcement:** Core invariants are locked in `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`, and `scripts/ci-static-gates.js`.
+- **Enforcement:** Core invariants are locked in `lib/agent-trust.test.js`, `lib/agents-invariants.test.js`, `scripts/ci-static-gates.js`, and `formal/lean/verify.sh`.
 
 ## Commands
 
