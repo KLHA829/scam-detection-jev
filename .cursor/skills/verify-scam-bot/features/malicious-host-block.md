@@ -8,6 +8,7 @@ Unsaved contacts are **auto-blocked only** when the current message URL matches 
 - `idn-match` matches Unicode and punycode URL spellings against either list spelling, without widening path entries or changing IPv6 rules. Bare Unicode host extraction remains outside this proof.
 - `hot-reload` refreshes the cached list after in-place writes, repeated atomic saves, and atomic saves to a symlink target in another directory.
 - `reject-malformed` a reload with a non-string `hosts` entry (e.g. an object) fails and keeps the previous list; at startup it exits like invalid JSON.
+- `list-entry-validation` drops entries that cover a whole public suffix (for example `com`, `*.com.hk`, `github.io`) and warns about non-bare entries (scheme, port, or path) that can never match while still keeping them in the list (`drops entries that cover a public suffix and warns about ones that can never match` in `lib/malicious-hosts.test.js`, checked by `bin/drive-malicious-host-block`; `reloadMaliciousHosts` in `lib/malicious-hosts.js`). `MALICIOUS_HOSTS_ALLOW_EMPTY=1` or `true` permits reloading an empty `hosts` array over a previously non-empty list.
 - `unsaved-block` calls `blockContact` with `封鎖·惡意域名` when the heuristic id is `malicious_host`.
 - `score-free-records` new block records, guided queue entries, and action log lines omit the live placeholder score; old scored queue entries remain actionable. Separate proof: `node --test lib/placeholder-score.test.js` (not included in `bin/drive-malicious-host-block`).
 - `email-archive-only` archives a blocklisted email domain without calling `blockContact`; a separate blocklisted URL in the same message can still block.
@@ -54,6 +55,6 @@ Exit code `0`. TAP shows block with `blockReason` `malicious_host` and contact n
 ## Gotchas
 
 - Lookalike URLs such as `whatsapp-secure.com` are **not** on the default list; they require AI review (see [link-lookalike-archive](./link-lookalike-archive.md)).
-- `BLOCK_ENABLED=false` keeps archive-only even for listed hosts.
+- `BLOCK_ENABLED` accepts off values `0`, `false`, `off`, `no`, and `disabled` (`lib/env-flag.js`), keeping archive-only even for listed hosts.
 - Do not use the list for heuristic recall; it is operator-confirmed malicious domains only.
-- Extending the list: add strings to the `hosts` array in JSON; no code change required.
+- Extending the list: add bare hostname strings to the `hosts` array in JSON; no code change required. Entries covering a public suffix are rejected and non-bare entries warn and never match.

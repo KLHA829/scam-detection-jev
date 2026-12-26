@@ -67,6 +67,7 @@ Requires doctor. Exercises stub `POST /v1/mask` and a `node --test` subset for m
 .cursor/skills/verify-scam-bot/bin/drive-agents-invariants
 .cursor/skills/verify-scam-bot/bin/drive-malicious-host-block
 .cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown
+.cursor/skills/verify-scam-bot/bin/drive-guided-block-failure
 ```
 
 The cooldown drive also checks SSE cursor recovery, including stalled streams and the owner notice after reconnect. See `features/wa-transport.md` for the adapter tests. Other features use the `node --test` / `curl` commands in their feature files.
@@ -121,6 +122,7 @@ SIGTERM to `run/stub.pid` when cmdline contains `stub-jevlike.js`, then removes 
 | AGENTS.md invariants | `.cursor/skills/verify-scam-bot/bin/drive-agents-invariants` |
 | Malicious-host block | `.cursor/skills/verify-scam-bot/bin/drive-malicious-host-block` |
 | LLM per-chat cooldown | `.cursor/skills/verify-scam-bot/bin/drive-llm-review-cooldown` |
+| Guided block failure | `.cursor/skills/verify-scam-bot/bin/drive-guided-block-failure` |
 | Stop stub | `.cursor/skills/verify-scam-bot/bin/cleanup` |
 
 ## Maintenance
