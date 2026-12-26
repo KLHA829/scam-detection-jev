@@ -610,8 +610,12 @@ sudo sqlite3 /var/lib/scam-detection-jev/bot-state.db "PRAGMA quick_check;"
 1. Prefer restoring the last good backup from Section 2 (restores the whole
    state set consistently). Keep the current `.corrupt.*` copy for diagnosis.
 2. If no backup exists, move the corrupt file aside (do not destroy it), for
-   example move `bot-state.db*` aside with `sudo mv bot-state.db bot-state.db.bad-$(date +%s)`, and
-   restart. The bot creates fresh state; for operator mode it returns to
+   example move `bot-state.db*` aside with `sudo mv bot-state.db bot-state.db.bad-$(date +%s)`.
+   Also move aside any offending corrupt legacy `.json`/`.jsonl` file where a
+   `.corrupt.*` backup exists (for example `operator-mode.json`,
+   `user-restored-chats.json`, `wa-bridge-cursor.json.inbound.json`), so the
+   startup one-shot migration does not re-import that corrupt legacy file.
+   Then restart. The bot creates fresh state; for operator mode it returns to
    ask-first setup (choose `每次問我先`/`幫我自動處理` in self-chat), and for
    pending queues/cards the previous pending items may be lost — tell the owner
    to reread recent suspicious messages.

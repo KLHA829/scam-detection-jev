@@ -107,6 +107,7 @@ const {
  * @property {any} [botContactNames]
  * @property {any} [userRestoredChats]
  * @property {any} [caregiverAlert]
+ * @property {any} [stateDb]
  * @property {import('./lib/inbound-decisions').InboundDecision} [inbound]
  * @property {boolean} [bypassLlmCooldown]
  * @property {string|null} [editedFrom]
@@ -324,6 +325,7 @@ async function handleWaMessage(msg, {
   botContactNames,
   userRestoredChats,
   inbound,
+  stateDb = null,
   bypassLlmCooldown = false,
   editedFrom = null,
   isCurrent = () => true,
@@ -412,6 +414,7 @@ async function handleWaMessage(msg, {
     },
     {
       env,
+      stateDb,
       accountId: selfWid(transport),
       maskClient,
       llmReview,
@@ -559,7 +562,7 @@ async function handleWaMessage(msg, {
           transport,
           MENU_PAGES.clear_reviews,
           operator,
-          { reviewQueue, env },
+          { reviewQueue, env, stateDb },
         );
       });
     }
@@ -595,7 +598,7 @@ function attachHandlers(transport, deps) {
   );
   const caregiverAlert = deps.caregiverAlert || createCaregiverAlert({ env: deps.env || process.env });
   const screening = createScreeningStatus(transport, deps);
-  deps = { ...deps, screening, caregiverAlert };
+  deps = { ...deps, screening, caregiverAlert, stateDb: deps.stateDb || transport.stateDb || null };
   const sendAlert = (event, detail) => {
     try {
       void Promise.resolve(caregiverAlert.notify?.(event, detail)).catch(() => {});
@@ -914,7 +917,7 @@ function attachHandlers(transport, deps) {
     if (!isCurrent()) return;
     // An interrupted block needs recovery even when a setup poll is still pending.
     if (deps.reviewQueue && deps.pacer) {
-      void recoverGuidedActions(client, deps.reviewQueue, deps.pacer, deps.env)
+      void recoverGuidedActions(client, deps.reviewQueue, deps.pacer, deps.env, deps.stateDb)
         .catch((err) => log.error('guided recovery failed', { error: err.message }));
     }
     if (setupInFlight === generation) return;
@@ -1546,6 +1549,7 @@ async function main(options = {}) {
       botContactNames,
       userRestoredChats,
       caregiverAlert,
+      stateDb,
     });
 
     const shouldInstallHandlers =
