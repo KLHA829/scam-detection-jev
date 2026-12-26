@@ -33,6 +33,7 @@ jobs:
     outputs:
       python: ${{ steps.filter.outputs.python }}
       docker: ${{ steps.filter.outputs.docker }}
+      lean: ${{ steps.filter.outputs.lean }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,6 +61,17 @@ jobs:
               - 'lib/**'
               - 'data/**'
               - 'wa-bridge/**'
+              - '.github/workflows/test.yml'
+            lean:
+              - 'formal/lean/**'
+              - '.cursor/skills/verify-formal-invariants/**'
+              - 'lib/handle-incoming.js'
+              - 'lib/block-policy.js'
+              - 'lib/context-llm.js'
+              - 'lib/llm-review.js'
+              - 'lib/link-rules.js'
+              - 'lib/pii-xxx.js'
+              - 'mask_spans.py'
               - '.github/workflows/test.yml'
 
   test:
@@ -109,6 +121,37 @@ jobs:
                   print(f"  {test}: {reason}")
           raise SystemExit(0 if result.wasSuccessful() and len(result.skipped) == 0 else 1)
           PY
+
+  formal-lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [static-gates, changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.lean == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: elan-cache
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-v4.5.0-${{ hashFiles('formal/lean/lean-toolchain') }}
+      - name: install pinned elan and Lean toolchain
+        if: steps.elan-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ELAN_VERSION="4.5.0"
+          ELAN_SHA256="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" -o "$tmp/elan.tar.gz"
+          echo "${ELAN_SHA256}  $tmp/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/elan.tar.gz" -C "$tmp"
+          chmod +x "$tmp/elan-init"
+          "$tmp/elan-init" --no-modify-path -y --default-toolchain "$(cat formal/lean/lean-toolchain)"
+      # Validates Lean 4 proof compilation and kernel axioms; model correspondence is audited via verify-formal-invariants.
+      - name: build Lean 4 proofs and audit kernel axioms
+        shell: bash
+        run: bash formal/lean/verify.sh
 
   verify-smoke-ubuntu:
     runs-on: ubuntu-latest
@@ -292,10 +335,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, verify-smoke-ubuntu, verify-smoke-windows, lint, typecheck, e2e, wa-bridge, docker, security]
+    needs: [static-gates, changes, test, python-torch, formal-lean, verify-smoke-ubuntu, verify-smoke-windows, lint, typecheck, e2e, wa-bridge, docker, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","verify-smoke-ubuntu","verify-smoke-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","verify-smoke-ubuntu","verify-smoke-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
