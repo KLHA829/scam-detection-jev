@@ -89,5 +89,5 @@ Exit code `0`. Saved-contact recommendations are deferred and make no automatic 
 - Official bank allowlist and namesake handling come from `ALLOWED_SUFFIXES` and `NAMESAKE_SUFFIXES` in `lib/lookalike.js`; namesakes are left unflagged but are not official hosts.
 - `HEURISTIC_ENABLED` accepts off values `0`, `false`, `off`, `no`, and `disabled` (`lib/env-flag.js`).
 - While the first-run setup poll is unanswered, the bot stays ask-first (`guided`): automatic archives and blocks are both suppressed.
-- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **收埋先，唔封鎖** or **封鎖佢**.
+- In guided mode an AI-confirmed `archive` is deferred, and `processIncomingMessage` does not call archive until the operator picks **收埋對話（唔封鎖）** or **封鎖同收埋對話** (legacy aliases **收埋先，唔封鎖** / **封鎖佢** still parse).
 - Auto-block is only for URLs on `data/malicious-hosts.json`, not for lookalike heuristics.

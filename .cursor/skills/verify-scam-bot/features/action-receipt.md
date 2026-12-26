@@ -5,7 +5,7 @@ After every completed archive or block, the bot messages the operator's own chat
 ## Sub-features
 
 - `receipt-archive` starts with `🤖 已收埋對話，未封鎖` and includes `邊個：` and `電話：`.
-- `receipt-block` starts with `🤖 已封鎖並收埋對話` when the block and archive finished, `🤖 封鎖未完成，對話已收埋` when the block did not finish but the archive did, `🤖 封鎖未完成，對話未收埋` when neither finished, or `🤖 封鎖未完成，收埋亦未完成` when both explicitly failed.
+- `receipt-block` starts with `🤖 已封鎖並收埋對話` when the block and archive finished, `🤖 封鎖未完成，對話已收埋` when the block did not finish but the archive did, `🤖 封鎖未完成，收埋亦未完成` when `blocked === false` and `archived === false` (the live `sendActionNotice` path), or `🤖 封鎖未完成，對話未收埋` when `blocked === false` and `archived` is omitted/undefined (direct `buildActionNotice` calls).
 - `receipt-archive-failed` starts with `🤖 收埋未完成`, or `🤖 已封鎖，收埋未完成` when the block finished and the archive did not. The receipt still goes out.
 - `receipt-phone-missing` writes `電話：搵唔到號碼` when the number was not resolved, and still names the chat.
 - `receipt-guide` sends the local receipt with an independent check and any recovery poll first. Then it masks the transcript and requests a reason key. A valid reason can add one separate `AI 點睇` message.
