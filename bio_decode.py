@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 
 LURE_WORDS = (
     "驗證碼",
@@ -635,20 +636,23 @@ def _erf_numpy(values):
 
 def _resolve_erf():
     global _ERF_FUNC
-    if _ERF_FUNC is None:
+    facade = sys.modules.get("pii_mask_head")
+    has_facade = facade is not None and hasattr(facade, "_ERF_FUNC")
+    cached = facade._ERF_FUNC if has_facade else _ERF_FUNC
+    if cached is None:
         try:
-            from scipy.special import erf as scipy_erf
+            from scipy.special import erf as cached
         except ImportError:
-            scipy_erf = _erf_numpy
-        _ERF_FUNC = scipy_erf
-    return _ERF_FUNC
+            cached = _erf_numpy
+        _ERF_FUNC = cached
+        if has_facade:
+            facade._ERF_FUNC = cached
+    return cached
 
 def _gelu_numpy(values):
     import numpy as np
     x = np.asarray(values, dtype=np.float64)
-    erf_values = np.asarray(
-        _resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64
-    )
+    erf_values = np.asarray(_resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64)
     np.add(1.0, erf_values, out=erf_values)
     result = np.multiply(0.5, x)
     result *= erf_values
@@ -658,9 +662,7 @@ def _gelu_numpy_inplace(x):
     import numpy as np
     if not isinstance(x, np.ndarray):
         x = np.asarray(x, dtype=np.float64)
-    erf_values = np.asarray(
-        _resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64
-    )
+    erf_values = np.asarray(_resolve_erf()(x / math.sqrt(2.0)), dtype=np.float64)
     np.add(1.0, erf_values, out=erf_values)
     np.multiply(0.5, x, out=x)
     np.multiply(x, erf_values, out=x)

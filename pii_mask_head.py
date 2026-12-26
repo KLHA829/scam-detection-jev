@@ -63,6 +63,7 @@ from bio_decode import (
     _TWO_OVER_SQRT_PI,
     _ERF_SERIES_COEFFICIENTS,
     _erf_numpy,
+    _resolve_erf,
     _gelu_numpy,
     _gelu_numpy_inplace,
     _layernorm_numpy,
@@ -90,16 +91,6 @@ from bio_crf_head import (
 )
 
 _ERF_FUNC = None
-
-def _resolve_erf():
-    global _ERF_FUNC
-    if _ERF_FUNC is None:
-        try:
-            from scipy.special import erf as scipy_erf
-        except ImportError:
-            scipy_erf = _erf_numpy
-        _ERF_FUNC = scipy_erf
-    return _ERF_FUNC
 
 __all__ = [
     "BIO_CRF_HEAD_ALIASES",

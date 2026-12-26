@@ -1,7 +1,6 @@
 """Mask batch/window inference, BIO decoding glue, and payload builders."""
 from __future__ import annotations
 
-from mask_runtime import _FastTokenizerAdapter
 from mask_spans import _finalize_mask_spans
 
 
@@ -34,7 +33,7 @@ def _gap_has_tokens(slice_text: str, tokenizer) -> bool:
         return False
     if tokenizer is None:
         return True
-    if isinstance(tokenizer, _FastTokenizerAdapter):
+    if isinstance(tokenizer, _serve_module()._FastTokenizerAdapter):
         return tokenizer.has_tokens(slice_text)
     return tokenizer(slice_text, add_special_tokens=False, return_tensors="pt")["input_ids"].numel() > 0
 
