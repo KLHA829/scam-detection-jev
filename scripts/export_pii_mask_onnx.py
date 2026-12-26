@@ -483,13 +483,12 @@ def export_encoder(
 
     import onnx
     import torch
-    from transformers import AutoModel, AutoTokenizer, BertModel
+    from transformers import AutoTokenizer, BertModel
+
+    from encoder_loader import load_encoder_model
 
     tokenizer = AutoTokenizer.from_pretrained(load_encoder_id, use_fast=True)
-    try:
-        model = AutoModel.from_pretrained(load_encoder_id, add_pooling_layer=False, low_cpu_mem_usage=True)
-    except TypeError:
-        model = AutoModel.from_pretrained(load_encoder_id, low_cpu_mem_usage=True)
+    model = load_encoder_model(load_encoder_id)
     if lora_state:
         from pii_mask_head import apply_lora_state_to_encoder
 
