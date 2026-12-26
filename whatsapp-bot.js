@@ -201,6 +201,7 @@ function createConcurrencyLimiter(limit) {
  * @typedef {Object} WhatsAppMessage
  * @property {boolean} [hasImage]
  * @property {any} [id]
+ * @property {string|null} [editId]
  * @property {boolean} [fromMe]
  * @property {string} [type]
  * @property {string} [from]
@@ -736,6 +737,7 @@ function attachHandlers(transport, deps) {
     const inbound = decisions.start({
       accountId, chatId: key, messageId: id,
       editedBody: options ? msg.body || '' : null,
+      editId: options ? msg.editId : null,
       reviewQueue: deps.reviewQueue,
       onAlias(peerSource, peerKey) {
         if (!options || !peerSource) return;
