@@ -17,17 +17,18 @@ const { createLlmReviewConfig, resolveChatCompletionsUrl } = require('./lib/llm-
 const {
   contextLlmEnabled,
   contextLlmMessageLimit,
-  defaultRecentContextPath,
   createRecentContext,
 } = require('./lib/context-llm');
 const { blockAndRename, clearUnsavedContactLabel, labelUnsavedContact } = require('./lib/wa-actions');
 const { savedContactStatus } = require('./lib/block-policy');
 const { loadSenderContact } = require('./lib/sender-contact');
-const { createBotContactNames, defaultBotContactNamesPath } = require('./lib/bot-contact-names');
-const { createUserRestoredChats, defaultUserRestoredChatsPath } = require('./lib/user-restored-chats');
+const { createBotContactNames } = require('./lib/bot-contact-names');
+const { createUserRestoredChats } = require('./lib/user-restored-chats');
 const { createInboundDecisions, EFFECTS } = require('./lib/inbound-decisions');
 const { deliverInboundRecovery } = require('./lib/inbound-recovery');
-const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/account-scope');
+const { isLogoutDisconnectReason, setAccountOnStores } = require('./lib/store/account');
+const { defaultBotStateDbPath, openStateDb } = require('./lib/store/db');
+const { migrateLegacyStateFiles } = require('./lib/store/migrate-legacy');
 const { createActionPacer } = require('./lib/action-pacer');
 const { createOperatorState } = require('./lib/operator-mode');
 const { createCaregiverAlert } = require('./lib/caregiver-alert');
@@ -60,7 +61,6 @@ const {
 } = require('./lib/malicious-hosts');
 const {
   createLlmReviewCooldownStore,
-  defaultLlmReviewCooldownPath,
   recordChatLlmReviewSuccess,
 } = require('./lib/llm-review-cooldown');
 
@@ -68,6 +68,7 @@ const {
  * @typedef {import('./lib/types').WhatsAppTransport & {
  *   name?: string,
  *   inboundDecisionPath?: string|null,
+ *   stateDb?: any,
  *   getSelfWid: () => string|null,
  *   isSelfChatId: (chatId: string) => Promise<boolean>|boolean,
  *   sendText: (to: string, text: string) => Promise<any>,
@@ -601,7 +602,11 @@ function attachHandlers(transport, deps) {
     } catch { /* alert delivery failures must not break handling */ }
   };
   const qrOutPath = String((deps.env || process.env).WA_QR_OUT_PATH || '').trim();
-  const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
+  const decisions = createInboundDecisions({
+    stateDb: transport.stateDb || null,
+    filePath: transport.stateDb ? null : transport.inboundDecisionPath,
+    env: deps.env,
+  });
   const recovering = new Set();
   // Edits replace inFlight by source while the older revision can still be finishing a write.
   const activeRevisions = new Map();
@@ -1355,6 +1360,7 @@ async function runStartupPreflight({ env = process.env, maskClient, llmReview } 
  * @property {NodeJS.ProcessEnv} [env]
  * @property {number} [timeoutMs]
  * @property {(code: number) => void} [onExit]
+ * @property {any} [stateDb]
  */
 
 /**
@@ -1370,6 +1376,7 @@ function createGracefulShutdown({
   env = process.env,
   timeoutMs = 5000,
   onExit,
+  stateDb = null,
 } = {}) {
   /** @type {Promise<number> | null} */
   let inFlight = null;
@@ -1423,6 +1430,11 @@ function createGracefulShutdown({
         }
       }
       try {
+        stateDb?.close?.();
+      } catch (err) {
+        log.warn('state database close failed', { error: err && err.message ? err.message : String(err) });
+      }
+      try {
         onExit?.(code);
       } catch (err) {
         log.warn('shutdown exit handler failed', { error: err && err.message ? err.message : String(err) });
@@ -1434,7 +1446,7 @@ function createGracefulShutdown({
 }
 
 /**
- * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, preflight?: Function, transport?: BotTransport, signalTarget?: any, installSignalHandlers?: boolean, stopWatcher?: () => void, shutdownTimeoutMs?: number, onExit?: (code: number) => void}} [options]
+ * @param {{env?: NodeJS.ProcessEnv, maskClient?: any, llmReview?: any, caregiverAlert?: any, stateDb?: any, stateDbPath?: string, preflight?: Function, transport?: BotTransport, signalTarget?: any, installSignalHandlers?: boolean, stopWatcher?: () => void, shutdownTimeoutMs?: number, onExit?: (code: number) => void}} [options]
  * @returns {Promise<void>}
  */
 async function main(options = {}) {
@@ -1447,31 +1459,47 @@ async function main(options = {}) {
   const contextOn = contextLlmEnabled(env);
   const pacer = createActionPacer({ env });
   const contextMessages = contextLlmMessageLimit(env);
-  const recentContext = createRecentContext({
-    limit: contextMessages,
-    receiptLimit: receiptContextTurnsFromEnv(env),
-    filePath: defaultRecentContextPath(env),
-  });
-  const operator = createOperatorState({ env });
-  const reviewQueue = createReviewQueue({ env });
-  const llmCooldownStore = createLlmReviewCooldownStore({
-    filePath: defaultLlmReviewCooldownPath(env),
-    env,
-  });
-  const botContactNames = createBotContactNames({
-    filePath: defaultBotContactNamesPath(env),
-  });
-  const userRestoredChats = createUserRestoredChats({
-    filePath: defaultUserRestoredChatsPath(env),
-  });
-  const transport = options.transport || createWhatsAppTransport({ env });
-  const caregiverAlert = createCaregiverAlert({ env });
-  const stopWatcher = options.stopWatcher || stopMaliciousHostsWatcher;
+  const caregiverAlert = options.caregiverAlert || createCaregiverAlert({ env });
+  const onCorrupt = (reason) => {
+    try {
+      void Promise.resolve(caregiverAlert.notify?.('state_corrupt', reason)).catch(() => {});
+    } catch { /* alert delivery failures must not break storage */ }
+  };
+  const stateDb = options.stateDb || openStateDb(
+    options.stateDbPath || defaultBotStateDbPath(env),
+    { env, onCorrupt },
+  );
 
   /** @type {{ stop?: () => void } | null} */
   let cleanup = null;
   let removeSignalListeners = () => {};
+  const stopWatcher = options.stopWatcher || stopMaliciousHostsWatcher;
   try {
+    migrateLegacyStateFiles(stateDb, { env, onCorrupt });
+    const recentContext = createRecentContext({
+      limit: contextMessages,
+      receiptLimit: receiptContextTurnsFromEnv(env),
+      stateDb,
+      env,
+      onCorrupt,
+    });
+    const operator = createOperatorState({ env, stateDb, onCorrupt });
+    const reviewQueue = createReviewQueue({ env, stateDb, onCorrupt });
+    const llmCooldownStore = createLlmReviewCooldownStore({
+      stateDb,
+      env,
+      onCorrupt,
+    });
+    const botContactNames = createBotContactNames({
+      stateDb,
+      onCorrupt,
+    });
+    const userRestoredChats = createUserRestoredChats({
+      stateDb,
+      onCorrupt,
+    });
+    const transport = options.transport || createWhatsAppTransport({ env, stateDb });
+
     try {
       const hosts = loadMaliciousHosts();
       startMaliciousHostsWatcher({
@@ -1530,6 +1558,7 @@ async function main(options = {}) {
         transport,
         cleanup,
         stopWatcher,
+        stateDb,
         env,
         timeoutMs: options.shutdownTimeoutMs,
         onExit: (code) => {
@@ -1568,10 +1597,17 @@ async function main(options = {}) {
       });
     }
     try {
-      stopWatcher();
+      stopWatcher?.();
     } catch (watcherErr) {
       log.warn('startup watcher cleanup failed', {
         error: watcherErr && watcherErr.message ? watcherErr.message : String(watcherErr),
+      });
+    }
+    try {
+      stateDb?.close?.();
+    } catch (closeErr) {
+      log.warn('state database close failed', {
+        error: closeErr && closeErr.message ? closeErr.message : String(closeErr),
       });
     }
     throw err;

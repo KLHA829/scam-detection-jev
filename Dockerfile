@@ -19,14 +19,7 @@ ENV NODE_ENV=production \
     WA_BRIDGE_AUTO_START=1 \
     WA_BRIDGE_BIN=/app/wa-bridge/wa-bridge \
     WA_BRIDGE_DB_PATH=/data/wa-bridge.db \
-    WA_BRIDGE_CURSOR_PATH=/data/wa-bridge-cursor.json \
-    OPERATOR_MODE_PATH=/data/operator-mode.json \
-    REVIEW_QUEUE_PATH=/data/review-queue.json \
-    LLM_REVIEW_COOLDOWN_PATH=/data/llm-review-cooldown.json \
-    BOT_CONTACT_NAMES_PATH=/data/bot-contact-names.json \
-    USER_RESTORED_CHATS_PATH=/data/user-restored-chats.json \
-    RECENT_CONTEXT_PATH=/data/recent-context.json \
-    BLOCK_LOG_PATH=/data/blocks.jsonl
+    BOT_STATE_DB_PATH=/data/bot-state.db
 
 WORKDIR /app
 

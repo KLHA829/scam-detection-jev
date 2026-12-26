@@ -138,14 +138,7 @@ function buildBotEnv({
     WA_BRIDGE_AUTO_START: '0',
     WA_BRIDGE_URL: bridgeUrl,
     WA_BRIDGE_TOKEN: token,
-    WA_BRIDGE_CURSOR_PATH: path.join(stateDir, 'wa-bridge-cursor.json'),
-    OPERATOR_MODE_PATH: path.join(stateDir, 'operator-mode.json'),
-    REVIEW_QUEUE_PATH: path.join(stateDir, 'review-queue.json'),
-    LLM_REVIEW_COOLDOWN_PATH: path.join(stateDir, 'llm-review-cooldown.json'),
-    BOT_CONTACT_NAMES_PATH: path.join(stateDir, 'bot-contact-names.json'),
-    USER_RESTORED_CHATS_PATH: path.join(stateDir, 'user-restored-chats.json'),
-    RECENT_CONTEXT_PATH: path.join(stateDir, 'recent-context.json'),
-    BLOCK_LOG_PATH: path.join(stateDir, 'blocks.jsonl'),
+    BOT_STATE_DB_PATH: path.join(stateDir, 'bot-state.db'),
     WA_ACTION_GAP_MS: baseEnv.WA_ACTION_GAP_MS || '150',
   };
   if (isolatedEnv) {

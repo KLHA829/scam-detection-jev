@@ -397,13 +397,7 @@ test('real whatsmeow transport + attachHandlers E2E inside Mini-WhatsApp without
     WA_BRIDGE_AUTO_START: '0',
     WA_BRIDGE_URL: sandbox.baseUrl,
     WA_BRIDGE_TOKEN: sandbox.token,
-    WA_BRIDGE_CURSOR_PATH: path.join(dir, 'cursor.json'),
-    OPERATOR_MODE_PATH: path.join(dir, 'operator.json'),
-    REVIEW_QUEUE_PATH: path.join(dir, 'queue.json'),
-    LLM_REVIEW_COOLDOWN_PATH: path.join(dir, 'cooldown.json'),
-    BOT_CONTACT_NAMES_PATH: path.join(dir, 'bot-names.json'),
-    USER_RESTORED_CHATS_PATH: path.join(dir, 'restored.json'),
-    BLOCK_LOG_PATH: path.join(dir, 'blocks.jsonl'),
+    BOT_STATE_DB_PATH: path.join(dir, 'bot-state.db'),
     WA_ACTION_GAP_MS: '0',
     JEVLIKE_BASE_URL: ai.baseUrl,
     LLM_REVIEW_ENABLED: '1',
@@ -419,12 +413,12 @@ test('real whatsmeow transport + attachHandlers E2E inside Mini-WhatsApp without
     env,
     baseUrl: sandbox.baseUrl,
     token: sandbox.token,
-    cursorPath: env.WA_BRIDGE_CURSOR_PATH,
+    cursorPath: path.join(dir, 'cursor.db'),
   });
-  const botContactNames = createBotContactNames({ filePath: env.BOT_CONTACT_NAMES_PATH });
-  const userRestoredChats = createUserRestoredChats({ filePath: env.USER_RESTORED_CHATS_PATH });
-  const operator = createOperatorState({ env, filePath: env.OPERATOR_MODE_PATH });
-  const reviewQueue = createReviewQueue({ filePath: env.REVIEW_QUEUE_PATH });
+  const botContactNames = createBotContactNames({ filePath: path.join(dir, 'bot-names.db') });
+  const userRestoredChats = createUserRestoredChats({ filePath: path.join(dir, 'restored.db') });
+  const operator = createOperatorState({ env, filePath: path.join(dir, 'operator.db') });
+  const reviewQueue = createReviewQueue({ filePath: path.join(dir, 'queue.db') });
 
   attachHandlers(transport, {
     env,
@@ -434,7 +428,7 @@ test('real whatsmeow transport + attachHandlers E2E inside Mini-WhatsApp without
     recentContext: createRecentContext({ limit: 10 }),
     operator,
     reviewQueue,
-    llmCooldownStore: createLlmReviewCooldownStore({ filePath: env.LLM_REVIEW_COOLDOWN_PATH, env }),
+    llmCooldownStore: createLlmReviewCooldownStore({ filePath: path.join(dir, 'cooldown.db'), env }),
     botContactNames,
     userRestoredChats,
   });
@@ -615,7 +609,7 @@ for (const [original, other] of [['85261110003@c.us', '111222333@lid'], ['111222
       const env = {
         OPERATOR_MODE: 'auto',
         WA_ACTION_GAP_MS: '0',
-        BLOCK_LOG_PATH: path.join(dir, 'blocks.jsonl'),
+        BOT_STATE_DB_PATH: path.join(dir, 'bot-state.db'),
         LLM_REVIEW_COOLDOWN_MS: cooldown,
         LLM_REVIEW_ENABLED: '1',
         LLM_REVIEW_API_URL: ai.baseUrl + '/v1/chat/completions',

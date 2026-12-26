@@ -11,10 +11,10 @@ async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'),
   const { createActionPacer } = require(path.join(root, 'lib/action-pacer'));
   const { resolveUnblockTarget } = require(path.join(root, 'lib/operator-commands'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-unblock-'));
-  const previousLog = process.env.BLOCK_LOG_PATH;
-  process.env.BLOCK_LOG_PATH = path.join(dir, 'blocks.jsonl');
+  const previousLog = process.env.BOT_STATE_DB_PATH;
+  process.env.BOT_STATE_DB_PATH = path.join(dir, 'blocks.jsonl');
   try {
-    const env = { BLOCK_LOG_PATH: process.env.BLOCK_LOG_PATH };
+    const env = { BOT_STATE_DB_PATH: process.env.BOT_STATE_DB_PATH };
     const queue = createReviewQueue({ filePath: path.join(dir, 'queue.json') });
     const chatId = '85290000000@c.us';
     let unblockCalls = 0;
@@ -56,7 +56,7 @@ async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'),
     polls.sort((a, b) => Number(b.pollId.slice(5)) - Number(a.pollId.slice(5)));
     await vote(polls[0].pollId, choice);
     // Isolate pending-poll resolution from the independent block-history fallback (#105).
-    process.env.BLOCK_LOG_PATH = env.BLOCK_LOG_PATH = path.join(dir, 'poll-only-history.jsonl');
+    process.env.BOT_STATE_DB_PATH = env.BOT_STATE_DB_PATH = path.join(dir, 'poll-only-history.jsonl');
     const secondPending = !queue.get(polls[1].pollId).resolved;
     const bareTarget = resolveUnblockTarget(null, { openUnblockPolls: queue.findOpenUnblock(), recentBlocks: [] }).kind;
     await transport.handlers.message_create({
@@ -67,8 +67,8 @@ async function siblingUnblockScenario({ root = path.resolve(__dirname, '../..'),
     await vote(polls[1].pollId, '解除封鎖');
     return { choice, blockCalls, secondPending, bareTarget, unblockCalls };
   } finally {
-    if (previousLog == null) delete process.env.BLOCK_LOG_PATH;
-    else process.env.BLOCK_LOG_PATH = previousLog;
+    if (previousLog == null) delete process.env.BOT_STATE_DB_PATH;
+    else process.env.BOT_STATE_DB_PATH = previousLog;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }

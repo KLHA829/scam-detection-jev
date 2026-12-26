@@ -5,5 +5,5 @@ const os = require('os');
 const path = require('path');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scam-bot-test-blocks-'));
-process.env.BLOCK_LOG_PATH = path.join(dir, 'blocks.jsonl');
+process.env.BOT_STATE_DB_PATH = path.join(dir, 'bot-state.db');
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));

@@ -236,12 +236,8 @@ async function main() {
       LLM_REVIEW_API_KEY: 'dummy',
       LLM_REVIEW_ENABLED: 'true',
       LLM_REVIEW_COOLDOWN_MS: '0',
-      LLM_REVIEW_COOLDOWN_PATH: path.join(runtimeDir, 'llm-review-cooldown.json'),
-      RECENT_CONTEXT_PATH: path.join(runtimeDir, 'recent-context.json'),
+      BOT_STATE_DB_PATH: path.join(runtimeDir, 'bot-state.db'),
       OPERATOR_MODE: 'auto',
-      OPERATOR_MODE_PATH: path.join(runtimeDir, 'operator-mode.json'),
-      REVIEW_QUEUE_PATH: path.join(runtimeDir, 'review-queue.json'),
-      BLOCK_LOG_PATH: path.join(runtimeDir, 'blocks.jsonl'),
       WA_ACTION_GAP_MS: '0',
     };
     delete env.WA_BRIDGE_URL;
@@ -249,7 +245,6 @@ async function main() {
     env.WA_BRIDGE_AUTO_START = '1';
     env.WA_BRIDGE_BIN = bridgeBin;
     env.WA_BRIDGE_DB_PATH = path.join(runtimeDir, 'wa-bridge.db');
-    env.WA_BRIDGE_CURSOR_PATH = path.join(runtimeDir, 'wa-bridge-cursor.json');
     const timeoutMs = Number(process.env.BOOT_QR_TIMEOUT_MS) || 120000;
     const startedAt = Date.now();
     bot = spawn(process.execPath, [path.join(ROOT, 'whatsapp-bot.js')], {

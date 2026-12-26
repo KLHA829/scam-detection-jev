@@ -26,13 +26,10 @@ It is a plain-language summary, not legal advice. / 本頁畀喺屋企自己部�
 **English:** Local runtime state and PII can live in the data directory (usually the repo root, or `/data` in Docker):
 
 - `wa-bridge.db` (plus `-wal`/`-shm`) — linked WhatsApp session keys, contact/message cache, bridge journal.
-- `wa-bridge-cursor.json` and `*.inbound.json*` — SSE cursor, pending actions, handled aliases.
-- `blocks.jsonl` — local block/unblock history (names, phone numbers, reasons).
-- `recent-context.json` — recent raw inbound/own message turns retained for context.
-- `review-queue.json`, `operator-mode.json`, `llm-review-cooldown.json`, `bot-contact-names.json`, `user-restored-chats.json` — operator choices, pending cards, bot labels and chat state.
+- `bot-state.db` (and its `-wal`/`-shm` sidecars) — the single SQLite state database: SSE cursor, pending actions, inbound decisions, block history, recent message context, operator choices, pending cards, cooldowns, bot labels, restored chats, and legacy-corruption markers. Legacy `operator-mode.json`, `review-queue.json`, `llm-review-cooldown.json`, `bot-contact-names.json`, `user-restored-chats.json`, `recent-context.json`, `wa-bridge-cursor.json`, `*.inbound.json`, and `blocks.jsonl` files are imported once and left untouched as read-only backups.
 - `.bak` / `.corrupt.*` backups, saved QR pairing pages (`qr.html`, `qr.svg`, `*.qr.svg`, `wa-qr.*`, or a configured `WA_QR_OUT_PATH` inside the data directory).
 
-Retention helps: `RECENT_CONTEXT_TTL_MS` (default 14 days; `0` disables) prunes old recent-context turns on load/push and removes chats whose turns all expire, and `BLOCK_LOG_RETENTION_DAYS` (default 90 days; `0` keeps all) prunes old `blocks.jsonl` records while keeping the latest active block per chat so a false block can still be unblocked.
+Retention helps: `RECENT_CONTEXT_TTL_MS` (default 14 days; `0` disables) prunes old recent-context turns on load/push and removes chats whose turns all expire, and `BLOCK_LOG_RETENTION_DAYS` (default 90 days; `0` keeps all) prunes old block-history records while keeping the latest active block per chat so a false block can still be unblocked.
 
 **To wipe completely:** stop the bot and `wa-bridge` first. From the repo, preview then delete all recognized runtime/PII files:
 
@@ -46,13 +43,10 @@ The wipe tool only touches the listed runtime files (and their backups) and QR p
 **廣東話：** 本機執行狀態同個人資料通常喺資料目錄（一般係專案根目錄，Docker 就係 `/data`）：
 
 - `wa-bridge.db`（連 `-wal`/`-shm`）— WhatsApp 登入金鑰、聯絡人/訊息快取同事件紀錄。
-- `wa-bridge-cursor.json` 同 `*.inbound.json*` — SSE 游標、待處理動作、已處理別名。
-- `blocks.jsonl` — 本機封鎖/解除封鎖紀錄（名、電話、原因）。
-- `recent-context.json` — 用嚟做上下文嘅近期原始訊息。
-- `review-queue.json`、`operator-mode.json`、`llm-review-cooldown.json`、`bot-contact-names.json`、`user-restored-chats.json` — 操作選擇、待答卡片、機械人標籤同對話狀態。
+- `bot-state.db`（同 `-wal`/`-shm` sidecar）— 單一 SQLite 狀態資料庫：SSE 游標、待處理動作、入站決定、封鎖紀錄、近期訊息上下文、操作選擇、待答卡片、冷卻時間、機械人標籤、已還原對話，以及舊檔損壞標記。舊嘅 `operator-mode.json`、`review-queue.json`、`llm-review-cooldown.json`、`bot-contact-names.json`、`user-restored-chats.json`、`recent-context.json`、`wa-bridge-cursor.json`、`*.inbound.json` 同 `blocks.jsonl` 會一次性匯入，之後原封不動留作唯讀備份。
 - `.bak` / `.corrupt.*` 備份、儲存咗嘅 QR 配對頁（`qr.html`、`qr.svg`、`*.qr.svg`、`wa-qr.*`，或者喺資料目錄內設定嘅 `WA_QR_OUT_PATH`）。
 
-保留期限有幫助：`RECENT_CONTEXT_TTL_MS`（預設 14 日；`0` 關閉）會喺載入/寫入時清走過期 `recent-context.json` 訊息，訊息全部過期嘅對話亦會移除；`BLOCK_LOG_RETENTION_DAYS`（預設 90 日；`0` 全部保留）會清走過期 `blocks.jsonl` 紀錄，但會保留每個對話最新嘅生效封鎖，方便長者仍然可以解除錯誤封鎖。
+保留期限有幫助：`RECENT_CONTEXT_TTL_MS`（預設 14 日；`0` 關閉）會喺載入/寫入時清走過期 recent-context 訊息，訊息全部過期嘅對話亦會移除；`BLOCK_LOG_RETENTION_DAYS`（預設 90 日；`0` 全部保留）會清走過期封鎖紀錄，但會保留每個對話最新嘅生效封鎖，方便長者仍然可以解除錯誤封鎖。
 
 **想徹底清除：** 先停咗機械人同 `wa-bridge`。喺專案目錄先預覽，再刪除所有認得嘅執行/個人資料檔案：
 
