@@ -1,0 +1,6 @@
+name = "scam-detection-formal"
+version = "0.1.0"
+defaultTargets = ["ScamDetectionFormal"]
+
+[[lean_lib]]
+name = "ScamDetectionFormal"

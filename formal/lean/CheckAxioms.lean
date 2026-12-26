@@ -1,0 +1,69 @@
+import ScamDetectionFormal
+
+/-!
+Kernel axiom audit: prints the axioms depended upon by every top-level theorem.
+`./verify.sh` verifies that neither `sorryAx` nor any custom axiom appears.
+-/
+
+#print axioms ScamDetectionFormal.mem_filterNonEmpty
+#print axioms ScamDetectionFormal.spanLe_start_le
+#print axioms ScamDetectionFormal.spanLe_false_start_le
+#print axioms ScamDetectionFormal.mem_insertSorted
+#print axioms ScamDetectionFormal.mem_sortSpans
+#print axioms ScamDetectionFormal.insertSorted_startSorted
+#print axioms ScamDetectionFormal.sortSpans_startSorted
+#print axioms ScamDetectionFormal.startSorted_tail
+#print axioms ScamDetectionFormal.startSorted_head_le_mem
+#print axioms ScamDetectionFormal.startSorted_replace_head
+#print axioms ScamDetectionFormal.mergeStep_head_start
+#print axioms ScamDetectionFormal.mergeStep_disjointSorted
+#print axioms ScamDetectionFormal.mergeSpans_disjointSorted
+#print axioms ScamDetectionFormal.mergeStep_inBounds
+#print axioms ScamDetectionFormal.mergeSpans_inBounds
+#print axioms ScamDetectionFormal.listCovers_cons
+#print axioms ScamDetectionFormal.mergeStep_covers_iff
+#print axioms ScamDetectionFormal.mergeSpans_covers_iff
+#print axioms ScamDetectionFormal.filterNonEmpty_of_disjointSorted
+#print axioms ScamDetectionFormal.sortSpans_of_disjointSorted
+#print axioms ScamDetectionFormal.mergeSorted_of_disjointSorted
+#print axioms ScamDetectionFormal.mergeSpans_idempotent
+#print axioms ScamDetectionFormal.utf16UnitWidth_pos
+#print axioms ScamDetectionFormal.utf16UnitWidth_le_two
+#print axioms ScamDetectionFormal.sanitizeCodePoint_preserves_width
+#print axioms ScamDetectionFormal.utf16Prefix_strictMono
+#print axioms ScamDetectionFormal.utf16Prefix_mono
+#print axioms ScamDetectionFormal.utf16Prefix_le_total
+#print axioms ScamDetectionFormal.convertSpan_nonEmpty
+#print axioms ScamDetectionFormal.convertSpan_inBounds
+#print axioms ScamDetectionFormal.toUtf16Spans_preserves_disjointSorted
+#print axioms ScamDetectionFormal.toUtf16Spans_inBounds
+#print axioms ScamDetectionFormal.prePolicyAction_eq_archive_iff
+#print axioms ScamDetectionFormal.prePolicyAction_ne_block
+#print axioms ScamDetectionFormal.modelSavedContact_unsaved_implies_unsaved
+#print axioms ScamDetectionFormal.postPolicyAction_eq_block_iff
+#print axioms ScamDetectionFormal.postPolicyAction_eq_label_iff
+#print axioms ScamDetectionFormal.postPolicyAction_not_write_of_pre_ne_archive
+#print axioms ScamDetectionFormal.finalDecisionAction_eq_block_iff
+#print axioms ScamDetectionFormal.finalDecisionAction_eq_label_iff
+#print axioms ScamDetectionFormal.finalDecisionAction_eq_archive_or_block_iff
+#print axioms ScamDetectionFormal.finalDecisionAction_not_write_of_pre_ne_archive
+#print axioms ScamDetectionFormal.postPolicyAction_write_iff
+#print axioms ScamDetectionFormal.writes_iff_reviewConfirmsArchive
+#print axioms ScamDetectionFormal.autoWrite_false_of_mustDefer
+#print axioms ScamDetectionFormal.labelled_false_of_mustDefer
+#print axioms ScamDetectionFormal.saved_or_unknown_never_autoWrite
+#print axioms ScamDetectionFormal.saved_or_unknown_never_block
+#print axioms ScamDetectionFormal.saved_or_unknown_never_label_or_clear
+#print axioms ScamDetectionFormal.paused_never_autoWrite_or_label_or_clear
+#print axioms ScamDetectionFormal.userRestoredDegraded_never_autoWrite_or_label_or_clear
+#print axioms ScamDetectionFormal.autoBlock_iff
+#print axioms ScamDetectionFormal.model_never_blocks_without_curated_host
+#print axioms ScamDetectionFormal.fail_closed_on_untriggered_or_error
+#print axioms ScamDetectionFormal.fail_closed_on_invalid_or_low_confidence
+#print axioms ScamDetectionFormal.pitch_label_requires_opt_in_and_unsaved_auto_unpaused
+#print axioms ScamDetectionFormal.guided_mode_never_autoWrite
+#print axioms ScamDetectionFormal.user_restored_defers_non_curated
+#print axioms ScamDetectionFormal.user_restored_curated_unsaved_auto_writes
+#print axioms ScamDetectionFormal.pitch_never_archives_or_blocks_alone
+#print axioms ScamDetectionFormal.hold_block_never_blocks
+#print axioms ScamDetectionFormal.first_contact_unsaved_guard

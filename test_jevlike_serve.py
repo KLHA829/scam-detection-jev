@@ -3173,6 +3173,76 @@ class MaskHeadLoadTests(unittest.TestCase):
         serve._MASK_OPTION_CACHE = saved["cache"]
 
 
+class LegacyEncoderLoadTests(unittest.TestCase):
+    """The default encoder ships only a legacy pickle that current PyTorch refuses."""
+
+    def _load(self, tmp, trusted):
+        import hashlib
+        import pickle
+        import types
+
+        import encoder_loader
+
+        weights = Path(tmp) / encoder_loader.LEGACY_WEIGHTS_NAME
+        weights.write_bytes(b"legacy weights")
+        calls = {"unpickled": [], "state": None}
+
+        class AutoModel:
+            @staticmethod
+            def from_pretrained(_name, **_kwargs):
+                raise pickle.UnpicklingError("not in the zipfile format")
+
+        class BertModel:
+            @staticmethod
+            def from_pretrained(name, *, config, state_dict, add_pooling_layer):
+                self.assertIsNone(name)
+                self.assertEqual(config, "config")
+                self.assertFalse(add_pooling_layer)
+                calls["state"] = state_dict
+                return "encoder"
+
+        def torch_load(handle, *, map_location, weights_only):
+            self.assertEqual((map_location, weights_only), ("cpu", False))
+            calls["unpickled"].append(handle.read())
+            return {"weight": 1}
+
+        torch_stub = types.ModuleType("torch")
+        torch_stub.load = torch_load
+        transformers_stub = types.ModuleType("transformers")
+        transformers_stub.AutoModel = AutoModel
+        transformers_stub.BertModel = BertModel
+        transformers_stub.AutoConfig = SimpleNamespace(from_pretrained=lambda _name: "config")
+        utils_stub = types.ModuleType("transformers.utils")
+        utils_stub.cached_file = lambda *_args: self.fail("a local directory needs no download")
+        digest = hashlib.sha256(b"legacy weights").hexdigest()
+        modules = {
+            "torch": torch_stub,
+            "transformers": transformers_stub,
+            "transformers.utils": utils_stub,
+        }
+        with patch.dict(sys.modules, modules), patch.object(
+            encoder_loader, "TRUSTED_LEGACY_SHA256", frozenset({digest} if trusted else ())
+        ):
+            try:
+                return encoder_loader.load_encoder_model(str(tmp)), calls
+            except RuntimeError as exc:
+                return exc, calls
+
+    def test_trusted_legacy_weights_load_when_pytorch_refuses_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, calls = self._load(tmp, trusted=True)
+        self.assertEqual(model, "encoder")
+        self.assertEqual(calls["unpickled"], [b"legacy weights"])
+        self.assertEqual(calls["state"], {"weight": 1})
+
+    def test_unknown_legacy_weights_are_never_unpickled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error, calls = self._load(tmp, trusted=False)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("not trusted", str(error))
+        self.assertEqual(calls["unpickled"], [])
+
+
 class RegressionFixTests(unittest.TestCase):
     def test_clear_lure_chars_clears_advice_but_keeps_names_emails_and_urls(self):
         try:

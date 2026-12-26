@@ -78,8 +78,9 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 | Dimension | Verified Metric / Gate | Scope & Source |
 |---|---|---|
 | **Legitimate Message FPR** | **0 / 322 (0.0%)** false blocks & **0 / 322 (0.0%)** false archives (both unsaved & saved; 644 total runs) | [`scripts/legit-fpr.js`](scripts/legit-fpr.js), [`fixtures/legit-fpr-baseline.json`](fixtures/legit-fpr-baseline.json) |
-| **Offline Test Suite** | **807** JS tests across **106** suites (806 pass, 1 platform-specific skip) + **72** Python `unittest` cases | `npm test` (CI `python-torch` job enforces 0 skipped Python tests) |
-| **Static Invariant Gates** | **7 / 7** gates passing (policy validation, fail-closed doc/code locks, no circular JS deps) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Offline Test Suite** | **2,108** JS tests across **91** test files (lines 95.35%, branches 89.71%, functions 95.74%) + **180** Python `unittest` cases | `npm test` / `npm run test:coverage` (CI `python-torch` job enforces 0 skipped Python tests) |
+| **Static Invariant Gates** | **8 / 8** gates (9 checks) passing (policy validation, fail-closed doc/code locks, no circular JS deps, chat API chokepoint, offline egress) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Formal Invariant Proofs** | **62** Lean 4.16.0 kernel-checked theorems (zero `sorryAx`, standard axioms only: inbound policy, PII span merge, UTF-16 conversion) | [`formal/lean/verify.sh`](formal/lean/verify.sh), [`.cursor/skills/verify-formal-invariants/SKILL.md`](.cursor/skills/verify-formal-invariants/SKILL.md) |
 | **Normalized Corpus** | **6,044** train / **559** dev / **30** public holdout (`uci_sms`: 5,574; `vanila434_elder_safety`: 1,059 incl. 401 Cantonese) | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) (lab repo) |
 | **CI Pipeline** | Static gates, `eslint` + `ruff`, `tsc --noEmit`, HTTP & Mini-WA E2E, `go test -race` + 4-OS cross-build, Docker smoke, `npm audit` + `govulncheck` | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
 | **Container Memory Caps** | Node.js heap `--max-old-space-size=256`; Go `wa-bridge` `WA_BRIDGE_MEM_LIMIT=64MiB`; Python `JEVLIKE_THREADS=min(4, cpu_count)` | [`Dockerfile`](Dockerfile), [`wa-bridge/main.go`](wa-bridge/main.go), [`jevlike_serve.py`](jevlike_serve.py) |
@@ -88,7 +89,8 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 <summary>Run local verification & offline evaluation scripts</summary>
 
 ```bash
-node scripts/ci-static-gates.js   # Static invariant & circular-dep checks
+node scripts/ci-static-gates.js   # Static invariant, chokepoint, egress & circular-dep checks
+formal/lean/verify.sh             # Lean 4.16.0 machine-checked proofs & fail-closed axiom audit
 npm test                          # Offline JS + Python unit/integration suite
 node scripts/legit-fpr.js         # 322-message legitimate FPR benchmark
 node scripts/review-eval.js --llm dry --mode all   # Dry-run mask -> LLM payload check
@@ -295,7 +297,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `JEVLIKE_WINDOW_FUSION` | Checkpoint `window_fusion` (or `union`) | Overrides overlapping sliding-window fusion (`union` or `center_logit` in the typed BIO decoder). |
 | `JEVLIKE_CONTEXT_TOKENS` | Checkpoint `context_tokens` (or `96`) | Overrides tokenizer window size (minimum 8) for the mask worker. |
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
-| `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. |
+| `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. Set it to `0`, `false`, `off`, `no` or `disabled` to turn it off. The same values turn off `HEURISTIC_ENABLED`, `PITCH_LABEL_ENABLED`, `CONTEXT_LLM_ENABLED` and `LLM_REVIEW_ENABLED`. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
 | `MALICIOUS_FEED_HOSTS_PATH` | `data/threat-feed-hosts.json` in the repo | Offline threat-feed snapshot merging PhishTank, HKMA Fraudulent Bank Scams (DATA.GOV.HK), and Phishing.Database (MIT). A feed host match **never archives or blocks**; it only adds a line to the review LLM prompt as strong scam evidence. Refresh with `node scripts/update-threat-feeds.js` — manual/cron only; the bot itself never downloads. |
 | `THREAT_FEED_SOURCES` | `phishtank,hkma,phishing-database` | Comma-separated sources enabled for `scripts/update-threat-feeds.js`. |
