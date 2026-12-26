@@ -270,7 +270,6 @@ npm start
 
 - **[PRIVACY_AND_RISK.md](PRIVACY_AND_RISK.md)** — Bilingual (Traditional Cantonese + English) household guide to masking limits, external LLM data handling, unofficial WhatsApp client / ToS risk, local PII locations, and `npm run wipe-data`.
 - **[LICENSE](LICENSE)** / **[NOTICE](NOTICE)** — MIT license for original code (MPL-2.0 headers under `wa-bridge/` retained) and third-party software/data/model attribution.
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Process boundaries, data flow, protected evaluation boundaries, and CI layout.
 - **[DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)** — Full decision matrix, operator modes (`auto` vs `guided`), and rationale.
 - **[AGENTS.md](AGENTS.md)** — Enforced product invariants, contributor workflow, and repository map.
 

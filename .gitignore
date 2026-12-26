@@ -35,8 +35,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .huggingface/
-.cursor/skills/verify-scam-bot/run/
-.cursor/skills/verify-scam-bot/evidence/
 models/*.pt
 models/*.bin
 models/*.safetensors

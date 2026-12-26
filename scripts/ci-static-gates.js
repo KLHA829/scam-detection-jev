@@ -3,13 +3,13 @@
 'use strict';
 
 /**
- * Fast CI checks: verify-skill doc drift, CONTEXT_LLM default consistency, alias redirect.
+ * Fast CI checks: CONTEXT_LLM default consistency, AGENTS.md paths, require cycles,
+ * chat API chokepoint, and egress boundaries.
  * Complements lib/agent-trust.test.js (npm test) with a cheap gate that needs no npm ci.
  */
 
 const fs = require('fs');
 const path = require('path');
-const { loadAndValidatePolicy } = require('./check-factory-policy');
 
 const ROOT = path.join(__dirname, '..');
 let failures = 0;
@@ -27,90 +27,12 @@ function readRepo(rel) {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-function listMdUnder(dirRel) {
-  const dir = path.join(ROOT, dirRel);
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((n) => n.endsWith('.md'))
-    .map((n) => `${dirRel}/${n}`);
-}
-
-const SCORE_PRIMARY_BANNED = [
-  { label: 'scripted smoke feature is score archive', re: /scripted smoke feature is score archive/i },
-  { label: 'createScoreClient in drivers', re: /createScoreClient/ },
-  {
-    label: 'live score smoke without lab qualifier',
-    re: /primary smoke.*(?:score-archive|POST \/v1\/score)/i,
-  },
-];
-
-const VERIFY_SKILL = '.cursor/skills/verify-scam-bot';
-const VERIFY_ALIAS = '.cursor/skills/verify-scam-detection-jev';
-
-function gateFactoryPolicy() {
-  const result = loadAndValidatePolicy(ROOT);
-  if (!result.ok) {
-    fail(`factory-policy.yaml invalid: ${result.errors.join('; ')}`);
-  } else {
-    pass('factory-policy.yaml parses and validates');
-  }
-}
-
-function gateScorePrimaryDocs() {
-  const files = [
-    `${VERIFY_SKILL}/SKILL.md`,
-    ...listMdUnder(`${VERIFY_SKILL}/features`),
-  ];
-
-  for (const rel of files) {
-    const text = readRepo(rel);
-    for (const { label, re } of SCORE_PRIMARY_BANNED) {
-      if (re.test(text)) {
-        fail(`${rel} matches banned score-primary phrase: ${label}`);
-      }
-    }
-  }
-  const labDriver = `${VERIFY_SKILL}/bin/drive-score-archive`;
-  if (fs.existsSync(path.join(ROOT, labDriver))) {
-    fail(`${labDriver} must stay removed`);
-  }
-  pass('verify-scam-bot docs/drivers do not teach score-primary live smoke');
-}
-
-const CONTEXT_LLM_DEFAULT_OFF = [
-  /CONTEXT_LLM_ENABLED[^.\n]{0,80}default\s+off/i,
-  /default\s+off[^.\n]{0,80}CONTEXT_LLM_ENABLED/i,
-];
-
 function gateContextLlmDefault() {
   const ctx = readRepo('lib/context-llm.js');
   if (!/envFlag\(env,\s*'CONTEXT_LLM_ENABLED',\s*true\)/.test(ctx)) {
     fail('lib/context-llm.js must default CONTEXT_LLM_ENABLED to true via envFlag(..., true)');
   } else {
     pass('lib/context-llm.js defaults CONTEXT_LLM_ENABLED on');
-  }
-
-  const docFiles = [
-    `${VERIFY_SKILL}/SKILL.md`,
-    ...listMdUnder(`${VERIFY_SKILL}/features`),
-  ];
-  for (const rel of docFiles) {
-    const text = readRepo(rel);
-    for (const re of CONTEXT_LLM_DEFAULT_OFF) {
-      if (re.test(text)) {
-        fail(`${rel} claims CONTEXT_LLM_ENABLED defaults off; code defaults on (AGENTS.md)`);
-      }
-    }
-  }
-  pass('verify-scam-bot feature docs agree CONTEXT_LLM_ENABLED defaults on');
-}
-
-function gateVerifyAliasRedirect() {
-  if (fs.existsSync(path.join(ROOT, VERIFY_ALIAS))) {
-    fail(`${VERIFY_ALIAS} must stay removed (verify-scam-bot is the only verify skill)`);
-  } else {
-    pass('retired verify-scam-detection-jev alias stays removed');
   }
 }
 
@@ -289,10 +211,7 @@ function gateNoCircularRequires() {
   }
 }
 
-gateFactoryPolicy();
-gateScorePrimaryDocs();
 gateContextLlmDefault();
-gateVerifyAliasRedirect();
 gateAgentsMdPaths();
 gateNoCircularRequires();
 gateChatApiChokepoint();

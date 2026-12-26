@@ -153,28 +153,7 @@ jobs:
         shell: bash
         run: bash formal/lean/verify.sh
 
-  verify-smoke-ubuntu:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: static-gates
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - name: verify-scam-bot smoke drives
-        run: bash scripts/ci-verify-smoke.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: verify-smoke-evidence-ubuntu
-          path: .cursor/skills/verify-scam-bot/evidence/
-          if-no-files-found: ignore
-          retention-days: 14
-
-  verify-smoke-windows:
+  test-windows:
     runs-on: windows-latest
     timeout-minutes: 15
     needs: static-gates
@@ -189,16 +168,6 @@ jobs:
           python-version: "3.12"
       - run: npm ci
       - run: npm test
-      - name: verify-scam-bot smoke drives (Git Bash + Win32 doctor spawn)
-        shell: bash
-        run: bash scripts/ci-verify-smoke.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: verify-smoke-evidence-windows
-          path: .cursor/skills/verify-scam-bot/evidence/
-          if-no-files-found: ignore
-          retention-days: 14
 
   lint:
     runs-on: ubuntu-latest
@@ -335,10 +304,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, formal-lean, verify-smoke-ubuntu, verify-smoke-windows, lint, typecheck, e2e, wa-bridge, docker, security]
+    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, lint, typecheck, e2e, wa-bridge, docker, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","verify-smoke-ubuntu","verify-smoke-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","test-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'

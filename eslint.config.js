@@ -9,7 +9,6 @@ module.exports = [
       'node_modules/**',
       'graphify-out/**',
       'models/**',
-      '.cursor/skills/**/evidence/**',
     ],
   },
   {
