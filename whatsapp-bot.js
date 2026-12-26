@@ -40,7 +40,6 @@ const { chatListName } = require('./lib/action-notice');
 const { serializedId, messageIdOf, hasActiveMenuPollKind } = require('./lib/self-chat');
 const { sendBotText, sendBotPoll, prefixBotMessage } = require('./lib/bot-message');
 const { shouldIgnoreMessage } = require('./lib/filters');
-const { createImageShadow } = require('./lib/image-shadow');
 const {
   selfWid,
   sendActionNotice,
@@ -199,7 +198,6 @@ function createConcurrencyLimiter(limit) {
 
 /**
  * @typedef {Object} WhatsAppMessage
- * @property {boolean} [hasImage]
  * @property {any} [id]
  * @property {string|null} [editId]
  * @property {boolean} [fromMe]
@@ -602,13 +600,11 @@ function attachHandlers(transport, deps) {
       void Promise.resolve(caregiverAlert.notify?.(event, detail)).catch(() => {});
     } catch {}
   };
-  const observeImage = createImageShadow(deps.env || process.env);
   const qrOutPath = String((deps.env || process.env).WA_QR_OUT_PATH || '').trim();
   const decisions = createInboundDecisions({ filePath: transport.inboundDecisionPath });
   const recovering = new Set();
   // Edits replace inFlight by source while the older revision can still be finishing a write.
   const activeRevisions = new Map();
-  const observations = new Map();
   const inFlight = new Map();
   let generation = 0;
   const initialOwner = selfWid(transport);
@@ -762,7 +758,7 @@ function attachHandlers(transport, deps) {
     }
     const event = session({ inbound });
     const revision = {
-      inbound, key: inbound.key, current: event.isCurrent, hasImage: msg?.hasImage && !options,
+      inbound, key: inbound.key, current: event.isCurrent,
       messageId: id, chatId: key,
       edited: false, revoked: false,
       pending: /** @type {ReturnType<typeof handleWaMessage>|null} */ (null),
@@ -798,18 +794,6 @@ function attachHandlers(transport, deps) {
           '我暫時記唔低處理結果。請檢查 WhatsApp 入面嘅對話。'));
       }
       if (isCurrent()) await screening.flush();
-      if (observeImage && revision.hasImage && id && key &&
-          result?.ignored === false && !result.stale && isCurrent() && event.transport.hashImage) {
-        const hashImage = event.transport.hashImage;
-        observations.set(id, revision);
-        void observeImage(
-          () => hashImage(id, key, 'shadow'),
-          () => event.isCurrent() && observations.get(id) === revision,
-          () => deps.llmCooldownStore?.get(key),
-        ).finally(() => {
-          if (observations.get(id) === revision) observations.delete(id);
-        });
-      }
       return result;
     } finally {
       releaseTurn();
@@ -1067,7 +1051,6 @@ function attachHandlers(transport, deps) {
    * @returns {Promise<unknown>}
    */
   async function handleEdit(msg, newBody, prevBody) {
-    observations.delete(incomingMessageId(msg));
     if (typeof newBody === 'string') {
       if (newBody === prevBody) return;
       if (msg) msg.body = newBody;
@@ -1126,7 +1109,6 @@ function attachHandlers(transport, deps) {
   async function handleRevoke(msg) {
     const id = incomingMessageId(msg);
     if (!id) return;
-    observations.delete(id);
     if (loggedOut) return holdUntilReady(() => handleRevoke(msg));
     const event = session({ operatorWork: true });
     if (!event.isCurrent()) return;

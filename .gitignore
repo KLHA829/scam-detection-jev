@@ -14,11 +14,6 @@ qr.html
 *.qr.svg
 onnx-cache/
 wa-data/
-*.candidate.json
-image-hash-inbox/
-image-hash-store/
-hashdb-cli
-hashdb-cli.exe
 wa-bridge.db
 wa-bridge.db-shm
 wa-bridge.db-wal
