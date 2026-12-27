@@ -315,6 +315,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `CONTEXT_TURNS` | `4` | Recent inbound messages available to archive/block receipts and guided explanations, including the current message; capped at 10. |
 | `CONTEXT_LLM_ENABLED` | On | Use masked recent-message review; `0` or `false` selects single-message review. |
 | `CONTEXT_LLM_MESSAGES` | `10` | Recent 1:1 message limit (inbound plus your own messages) including current message; capped at 10. |
+| `SEMANTIC_MASKING_ENABLED` | `false` | Optional V12.1 semantic masking (`<AMOUNT:...>`, `<DURATION:...>`, neutral `<VALUE_n>`) and local device evidence notes in `<device_verified_facts>`; set `false` or `0` to revert immediately to pure v5 typed placeholders. |
 | `RECENT_CONTEXT_TTL_MS` | `1209600000` (14 days) | Prune raw recent-context turns stored in `BOT_STATE_DB_PATH` older than this many ms on load and push, removing chats whose turns all expire; `0` disables the age limit. |
 | `INBOUND_MESSAGE_MAX_CHARS` | `1024` | Per-message safe budget for recent-context storage and `POST /v1/mask`. Longer inbound messages are truncated with `[TRUNCATED]`, keeping head, URL/malicious-host excerpts, and tail before masking/review. |
 | `INBOUND_MAX_CONCURRENCY` | `4` | Maximum concurrent inbound message reviews; excess reviews wait for a slot while per-chat ordering stays preserved. |
