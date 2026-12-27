@@ -549,7 +549,7 @@ async function evaluateRows(rows, options = {}) {
         let redacted = null;
         try {
           const maskResult = await maskTracker.client.maskMessages([text]);
-          redacted = maskMessagesForLlm([text], maskResult)[0];
+          redacted = maskMessagesForLlm([text], maskResult, undefined, { env })[0];
         } catch (err) {
           llmReview = {
             ok: false,
