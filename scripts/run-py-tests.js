@@ -39,7 +39,7 @@ if (!python) {
   process.exit(1);
 }
 
-const run = spawnSync(python, ['-m', 'unittest', 'test_jevlike_serve.py'], {
+const run = spawnSync(python, ['-m', 'unittest', 'test_jevlike_serve.py', 'scripts/test_run_torch_tests.py'], {
   stdio: 'inherit',
 });
 
