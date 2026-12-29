@@ -17,6 +17,7 @@ test/
 tools/
 fixtures
 coverage
+.eslintcache
 **/__pycache__
 **/.ruff_cache
 **/*.test.js
