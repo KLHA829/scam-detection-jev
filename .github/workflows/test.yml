@@ -21,7 +21,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node scripts/ci-static-gates.js
 
   changes:
@@ -172,7 +171,7 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
 
-  lint:
+  checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -192,29 +191,7 @@ jobs:
       - run: npm run lint
       - run: python -m pip install ruff==0.17.6
       - run: ruff check .
-
-  typecheck:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
       - run: npm run typecheck
-
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
       - run: npm run test:e2e
       - run: npm run test:e2e:mini-wa
 
@@ -324,10 +301,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, lint, typecheck, e2e, wa-bridge, docker, security]
+    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, checks, wa-bridge, docker, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","test-windows","lint","typecheck","e2e","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","test-windows","checks","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
