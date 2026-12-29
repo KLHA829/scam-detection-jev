@@ -191,14 +191,14 @@ Requirements files: `requirements.txt` is for the PyTorch path; `requirements-on
    docker compose cp whatsapp-bot:/data/qr.html ./qr.html
    ```
 
-   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
+   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:26-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
 
 </details>
 
 <details>
 <summary>Docker (standalone bot image, ARM64 / amd64, 256 MB Node heap cap)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
 
 ```bash
 docker build -t scam-detection-jev .
