@@ -17,12 +17,14 @@
     "lib/**/*.js",
     "scripts/**/*.js",
     "tools/**/*.js",
+    "evals/**/*.js",
     "stub-jevlike.js"
   ],
   "exclude": [
     "**/*.test.js",
     "**/*.spec.js",
     "test/**",
+    "evals/agent-tooling/profiles/**",
     "node_modules",
     "graphify-out",
     "models"

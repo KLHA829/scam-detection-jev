@@ -1,0 +1,23 @@
+{
+  "name": "baseline",
+  "description": "Frozen snapshot of scam-detection-jev at commit 04d4f8a before agent-tooling, skill, CLAUDE.md, AGENTS.md, and system-prompt improvements.",
+  "systemPrompt": "system-prompt.md",
+  "instructions": [
+    "./AGENTS.md"
+  ],
+  "claudeModeInstructions": [
+    "./CLAUDE.md"
+  ],
+  "fileOverrides": {
+    "AGENTS.md": "AGENTS.md",
+    ".cursor/skills/verify-formal-invariants/SKILL.md": "verify-formal-invariants.SKILL.md",
+    "formal/lean/README.md": "formal-lean.README.md",
+    "package.json": "package.json",
+    "scripts/ci-static-gates.js": "ci-static-gates.js"
+  },
+  "removePaths": [
+    "CLAUDE.md",
+    "scripts/agent-preflight.js",
+    ".cursor/skills/scam-bot-dev-workflow"
+  ]
+}
