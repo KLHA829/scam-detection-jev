@@ -13,6 +13,55 @@ from unittest.mock import patch
 import jevlike_serve as serve
 from test_url_parity_invariants import UrlParityInvariantsTests  # noqa: F401
 
+_ORIG_RUN_ONNX_EXPORT = serve._run_onnx_export
+_EXPORTER_MODULE = None
+
+
+def _load_exporter_module():
+    global _EXPORTER_MODULE
+    if _EXPORTER_MODULE is None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "export_pii_mask_onnx_inproc_test",
+            Path(__file__).resolve().parent / "scripts" / "export_pii_mask_onnx.py",
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _EXPORTER_MODULE = module
+    return _EXPORTER_MODULE
+
+
+def _inprocess_run_onnx_export(checkpoint: Path, cache_dir: Path) -> dict:
+    """Reuse the test process's imported torch/transformers stack for ONNX export.
+
+    Production `mask_runtime._run_onnx_export` runs in a subprocess to isolate
+    worker RSS. In tests where `torch` is already imported in-process, avoiding
+    repeated subprocess cold-imports cuts multi-minute export overhead while
+    `OnnxEndToEndParityTests` still exercises the real subprocess CLI path.
+    """
+    if "torch" not in sys.modules:
+        return _ORIG_RUN_ONNX_EXPORT(checkpoint, cache_dir)
+    import contextlib
+    import io
+
+    exporter = _load_exporter_module()
+    encoder_override = os.environ.get("JEVLIKE_ENCODER") or os.environ.get("JEVLIKE_HF_MODEL") or None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return exporter.export_all(Path(checkpoint).expanduser(), Path(cache_dir), encoder_override, False)
+    except Exception as exc:
+        raise RuntimeError(f"pii mask ONNX export failed: {exc}") from exc
+
+
+def setUpModule():
+    serve._run_onnx_export = _inprocess_run_onnx_export
+
+
+def tearDownModule():
+    serve._run_onnx_export = _ORIG_RUN_ONNX_EXPORT
+
 
 def _char_token(ch: str) -> int:
     if "0" <= ch <= "9":
@@ -2725,15 +2774,18 @@ class OnnxEndToEndParityTests(unittest.TestCase):
                     with torch.inference_mode():
                         hidden = serve._ENCODER(input_ids=ids, attention_mask=mask).last_hidden_state.numpy()
 
-                with patch.dict(
-                    os.environ,
-                    {
-                        "JEVLIKE_MASK_CKPT": str(ckpt),
-                        "JEVLIKE_ENCODER": str(enc_dir),
-                        "JEVLIKE_ONNX_CACHE_DIR": str(cache),
-                        "JEVLIKE_BACKEND": "onnx",
-                        "JEVLIKE_DEVICE": "cpu",
-                    },
+                with (
+                    patch.object(serve, "_run_onnx_export", _ORIG_RUN_ONNX_EXPORT),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "JEVLIKE_MASK_CKPT": str(ckpt),
+                            "JEVLIKE_ENCODER": str(enc_dir),
+                            "JEVLIKE_ONNX_CACHE_DIR": str(cache),
+                            "JEVLIKE_BACKEND": "onnx",
+                            "JEVLIKE_DEVICE": "cpu",
+                        },
+                    ),
                 ):
                     serve.load_runtime()
                     self.assertEqual(serve._BACKEND, "onnx")
