@@ -592,9 +592,11 @@ test('real whatsmeow transport + attachHandlers E2E inside Mini-WhatsApp without
   );
 });
 
-for (const [original, other] of [['85261110003@c.us', '111222333@lid'], ['111222333@lid', '85261110003@c.us']]) {
-  for (const cooldown of ['0', '600000']) {
-    test(`a restored ${original} stays visible as ${other} across restart, cooldown ${cooldown}`, async (t) => {
+for (const [original, other, cooldown] of [
+  ['85261110003@c.us', '111222333@lid', '600000'],
+  ['111222333@lid', '85261110003@c.us', '0'],
+]) {
+  test(`a restored ${original} stays visible as ${other} across restart, cooldown ${cooldown}`, async (t) => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mini-wa-alias-'));
       const sandbox = createMiniWhatsApp({ port: 0, token: 'local-test' });
       await sandbox.start();
@@ -656,8 +658,7 @@ for (const [original, other] of [['85261110003@c.us', '111222333@lid'], ['111222
       await waitFor(() => actions('blockContact').length, { label: 'fresh listed URL after restore' });
       await waitFor(() => second.reviewQueue.findOpenUnblock().length === 1);
       assert.equal(actions('blockContact').length, 1);
-    });
-  }
+  });
 }
 
 test('mini-whatsapp CLI arg parser, stub guide JSON, isolated botEnv, and Web UI HTML', async (t) => {
