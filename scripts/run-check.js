@@ -119,11 +119,13 @@ function formatSummary(results, totalMs) {
   return `check: ${failed.length} gate(s) failed (${failed.map((r) => r.name).join(', ')}) in ${(totalMs / 1000).toFixed(1)}s (${parts.join(', ')})`;
 }
 
-async function main() {
-  const startedAt = Date.now();
-  const results = await runAllGates(defaultGates());
-  const totalMs = Date.now() - startedAt;
-
+/**
+ * Write all buffered gate outputs in order and set `process.exitCode` on failure
+ * (never calling `process.exit()` so >128 KB piped output drains completely).
+ * @param {GateResult[]} results
+ * @param {number} totalMs
+ */
+function emitResults(results, totalMs) {
   for (const result of results) {
     const label = result.status === 0 ? 'ok' : `FAILED (exit ${result.status})`;
     process.stdout.write(`==> ${result.name}: ${label} (${(result.durationMs / 1000).toFixed(1)}s)\n`);
@@ -138,16 +140,23 @@ async function main() {
   const failed = results.find((r) => r.status !== 0);
   if (failed) {
     console.error(summary);
-    process.exit(failed.status);
+    process.exitCode = failed.status;
+    return;
   }
   console.log(summary);
+}
+
+async function main() {
+  const startedAt = Date.now();
+  const results = await runAllGates(defaultGates());
+  emitResults(results, Date.now() - startedAt);
 }
 
 if (require.main === module) {
   main().catch((err) => {
     console.error(`[ERROR] check runner failed: ${err && err.message ? err.message : err}`);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
 
-module.exports = { defaultGates, runGate, runAllGates, formatSummary };
+module.exports = { defaultGates, runGate, runAllGates, formatSummary, emitResults };

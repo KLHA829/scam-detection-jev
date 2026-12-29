@@ -542,9 +542,11 @@ async function main() {
     }
     if (jsResult.error) {
       console.error(`[ERROR] failed to run JS tests: ${jsResult.error.message}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
-    process.exit(jsResult.status === null ? 1 : jsResult.status);
+    process.exitCode = jsResult.status === null ? 1 : jsResult.status;
+    return;
   }
 
   const pyResult = await pyProc.done;
@@ -552,16 +554,19 @@ async function main() {
   if (pyResult.stderr) process.stderr.write(pyResult.stderr);
   if (pyResult.error) {
     console.error(`[ERROR] failed to run Python tests: ${pyResult.error.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  process.exit(pyResult.status === null ? 1 : pyResult.status);
+  // Use exitCode rather than process.exit() so buffered Python output flushes
+  // completely when stdout/stderr is piped.
+  process.exitCode = pyResult.status === null ? 1 : pyResult.status;
 }
 
 if (require.main === module) {
   main().catch((err) => {
     console.error(`[ERROR] test runner failed: ${err && err.message ? err.message : err}`);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
 

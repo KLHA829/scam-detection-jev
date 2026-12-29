@@ -2,7 +2,9 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
+const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { defaultGates, runGate, runAllGates, formatSummary } = require('./run-check');
 
@@ -109,5 +111,24 @@ describe('scripts/run-check.js', () => {
       2100
     );
     assert.match(failSummary, /1 gate\(s\) failed \(lint\) in 2\.1s/);
+  });
+
+  it('drains >200 KB of failing buffered output on piped stdout without truncation', () => {
+    const runCheckPath = path.join(__dirname, 'run-check.js');
+    const script = [
+      `const { emitResults } = require(${JSON.stringify(runCheckPath)});`,
+      'const tail = "TAIL-FAILURE-DIAGNOSTIC-SENTINEL\\n";',
+      'const big = "x".repeat(256 * 1024) + "\\n" + tail;',
+      'emitResults([{ name: "test", status: 2, durationMs: 500, stdout: big, stderr: "err-sentinel\\n", error: null }], 500);',
+    ].join('\n');
+    const res = spawnSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.equal(res.status, 2);
+    assert.ok(res.stdout.length > 256 * 1024, `expected >256 KB stdout, got ${res.stdout.length}`);
+    assert.match(res.stdout, /TAIL-FAILURE-DIAGNOSTIC-SENTINEL/);
+    assert.match(res.stderr, /err-sentinel/);
+    assert.match(res.stderr, /1 gate\(s\) failed \(test\)/);
   });
 });
