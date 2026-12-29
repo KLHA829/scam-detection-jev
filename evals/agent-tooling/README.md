@@ -41,3 +41,11 @@ npm run eval:agent-tooling -- --profile my-experiment --compare evals/agent-tool
 ```
 
 See `evals/agent-tooling/profiles/baseline/profile.json` for the schema.
+
+## Results directory
+
+Runs write timestamped JSON and Markdown reports to `evals/agent-tooling/results/` (gitignored so local eval runs do not dirty git).
+
+Verified progression on `vercel/deepseek/deepseek-v4.1-flash-1214`:
+- `baseline` (frozen `04d4f8a` snapshot): `59%` overall (`3/9` cases at `100%`, `2` failed bash commands, `412.4s`, `$0.1144`)
+- `current` (with `CLAUDE.md`, updated `AGENTS.md`, fixed formal skill + new workflow skill, `scripts/agent-preflight.js`, `npm run verify`, and sharpened `system-prompt.md`): `100%` overall (`9/9` cases at `100%`, `0` failed bash commands, `225.9s`, `$0.0924`)
