@@ -215,3 +215,38 @@ it('preserves Node exit semantics across relative, absolute, brace, negated, glo
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+it('forwards TEST_CONCURRENCY unless overridden on CLI and rejects invalid values', () => {
+  const { resolveTestConcurrencyArgs } = require('./run-tests');
+  assert.deepEqual(resolveTestConcurrencyArgs([], {}), []);
+  assert.deepEqual(resolveTestConcurrencyArgs([], { TEST_CONCURRENCY: '   ' }), []);
+  assert.deepEqual(resolveTestConcurrencyArgs([], { TEST_CONCURRENCY: '2' }), ['--test-concurrency=2']);
+  assert.deepEqual(
+    resolveTestConcurrencyArgs(['--', 'lib/a.test.js'], { TEST_CONCURRENCY: '1' }),
+    ['--test-concurrency=1'],
+  );
+  assert.deepEqual(
+    resolveTestConcurrencyArgs(['--test-concurrency=4'], { TEST_CONCURRENCY: '1' }),
+    [],
+  );
+  assert.deepEqual(
+    resolveTestConcurrencyArgs(['--test-concurrency', '4', 'lib/a.test.js'], { TEST_CONCURRENCY: '1' }),
+    [],
+  );
+  assert.throws(() => resolveTestConcurrencyArgs([], { TEST_CONCURRENCY: '0' }), /positive integer/);
+  assert.throws(() => resolveTestConcurrencyArgs([], { TEST_CONCURRENCY: '-2' }), /positive integer/);
+  assert.throws(() => resolveTestConcurrencyArgs([], { TEST_CONCURRENCY: 'abc' }), /positive integer/);
+
+  const okRun = spawnSync(process.execPath, ['scripts/run-tests.js', 'scripts/build-wa-bridge.test.js'], {
+    encoding: 'utf8',
+    env: { ...process.env, TEST_CONCURRENCY: '1' },
+  });
+  assert.equal(okRun.status, 0, okRun.stderr + okRun.stdout);
+
+  const badRun = spawnSync(process.execPath, ['scripts/run-tests.js', 'scripts/build-wa-bridge.test.js'], {
+    encoding: 'utf8',
+    env: { ...process.env, TEST_CONCURRENCY: '0' },
+  });
+  assert.equal(badRun.status, 1, badRun.stderr + badRun.stdout);
+  assert.match(badRun.stderr, /TEST_CONCURRENCY must be a positive integer/);
+});
