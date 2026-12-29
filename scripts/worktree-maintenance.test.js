@@ -122,11 +122,12 @@ describe('worktree-maintenance', () => {
       assert.equal(dry.action, 'would-symlink');
       assert.equal(fs.existsSync(path.join(wtDir, 'node_modules')), false);
 
-      // Apply creates the symlink.
+      // Apply creates the symlink and keeps git status clean (even when .gitignore has `node_modules/`).
       const applied = linkNodeModules(mainDir, wtDir, { apply: true });
       assert.equal(applied.ok, true);
       assert.equal(applied.action, 'symlinked');
       assert.equal(fs.lstatSync(path.join(wtDir, 'node_modules')).isSymbolicLink(), true);
+      assert.equal(git(['status', '--porcelain'], wtDir), '');
 
       // Second call is a clean noop.
       const noop = linkNodeModules(mainDir, wtDir, { apply: true });

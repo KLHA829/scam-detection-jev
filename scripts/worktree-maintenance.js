@@ -106,14 +106,17 @@ function runGit(args, cwd) {
 }
 
 /**
- * Compute SHA-256 hex digest of a file, or null if the file does not exist.
+ * Compute SHA-256 hex digest of a text lockfile with line endings normalized
+ * (`\r\n` -> `\n`) so Windows `core.autocrlf` checkouts match LF lockfiles,
+ * or null if the file does not exist.
  * @param {string} filePath
  * @returns {string | null}
  */
 function hashFileSha256(filePath) {
   if (!fs.existsSync(filePath)) return null;
+  const content = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
+  hash.update(content, 'utf8');
   return hash.digest('hex');
 }
 
@@ -205,11 +208,8 @@ function inspectWorktrees(repoDir, options = {}) {
     }
 
     const nm = inspectNodeModules(entry.path);
-    // Treat a symlinked node_modules as ignored even if untracked, while still catching real edits.
     const statusRes = runGit(['status', '--porcelain', '--untracked-files=normal'], entry.path);
-    const dirtyLines = statusRes.stdout
-      .split(/\r?\n/)
-      .filter((line) => line.length > 0 && line !== '?? node_modules');
+    const dirtyLines = statusRes.stdout.split(/\r?\n/).filter((line) => line.length > 0);
     if (statusRes.status !== 0 || dirtyLines.length > 0) {
       return {
         path: entry.path,
@@ -235,6 +235,41 @@ function inspectWorktrees(repoDir, options = {}) {
   });
 
   return { baseRef, mainPath, inspections };
+}
+
+/**
+ * Compare whether an existing symlink/junction points to `sourcePath`,
+ * tolerating Windows junction realpath / trailing-separator differences.
+ * @param {string} linkPath
+ * @param {string} sourcePath
+ * @returns {boolean}
+ */
+function pointsToSameTarget(linkPath, sourcePath) {
+  try {
+    return fs.realpathSync(linkPath) === fs.realpathSync(sourcePath);
+  } catch {
+    // Broken link or unreadable target does not match.
+    return false;
+  }
+}
+
+/**
+ * Ensure `node_modules` (including symlink/junction form) is ignored in the
+ * repository's local exclude file if `.gitignore` does not already ignore it.
+ * @param {string} worktreeDir
+ */
+function ensureNodeModulesIgnored(worktreeDir) {
+  const check = runGit(['check-ignore', '--quiet', 'node_modules'], worktreeDir);
+  if (check.status === 0) return;
+  const excludeRes = runGit(['rev-parse', '--git-path', 'info/exclude'], worktreeDir);
+  if (excludeRes.status !== 0) return;
+  const excludePath = path.resolve(worktreeDir, excludeRes.stdout.trim());
+  const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+  const lines = existing.split(/\r?\n/).map((l) => l.trim());
+  if (lines.includes('node_modules')) return;
+  fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  fs.appendFileSync(excludePath, `${prefix}node_modules\n`, 'utf8');
 }
 
 /**
@@ -272,7 +307,8 @@ function linkNodeModules(mainPath, targetWorktree, options = {}) {
   }
 
   if (existingStat) {
-    if (existingStat.isSymbolicLink() && path.resolve(targetWorktree, fs.readlinkSync(destModules)) === path.resolve(sourceModules)) {
+    if (existingStat.isSymbolicLink() && pointsToSameTarget(destModules, sourceModules)) {
+      if (apply) ensureNodeModulesIgnored(targetWorktree);
       return { ok: true, action: 'noop', reason: 'already symlinked to main node_modules' };
     }
     if (!replace) {
@@ -297,6 +333,7 @@ function linkNodeModules(mainPath, targetWorktree, options = {}) {
 
   const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
   fs.symlinkSync(sourceModules, destModules, symlinkType);
+  ensureNodeModulesIgnored(targetWorktree);
   return { ok: true, action: 'symlinked', reason: `${destModules} -> ${sourceModules}` };
 }
 
