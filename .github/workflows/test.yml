@@ -125,7 +125,7 @@ jobs:
   python-torch:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.python == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,7 +143,7 @@ jobs:
   formal-lean:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.lean == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,7 +178,7 @@ jobs:
         shard: [1, 2]
     runs-on: windows-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.runtime == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -231,7 +231,7 @@ jobs:
   wa-bridge:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.go == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -274,16 +274,15 @@ jobs:
           test -s /tmp/wa-bridge-windows-amd64.exe
           test -s /tmp/wa-bridge-darwin-arm64
 
-  docker:
+  docker-bot:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
-    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_bot == 'true' || needs.changes.outputs.docker_mask == 'true' }}
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_bot == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build bot image
-        if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_bot == 'true' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -293,11 +292,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: smoke check container
-        if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_bot == 'true' }}
         run: |
           docker run --rm --entrypoint sh scam-detection-jev:ci -c "test -x /app/wa-bridge/wa-bridge && node -e \"require('./lib/pipeline/handle-incoming'); console.log('node', process.version, 'ok')\""
+
+  docker-mask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_mask == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build mask worker image
-        if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_mask == 'true' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -308,7 +314,6 @@ jobs:
           cache-from: type=gha,scope=mask
           cache-to: type=gha,mode=max,scope=mask
       - name: smoke check mask worker image is PyTorch-free
-        if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_mask == 'true' }}
         run: |
           docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'onnx'; print('mask runtime ok')"
           if docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import torch" 2>/dev/null; then
@@ -319,7 +324,7 @@ jobs:
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.security_npm == 'true' || needs.changes.outputs.security_go == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -345,10 +350,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, checks, wa-bridge, docker, security]
+    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, checks, wa-bridge, docker-bot, docker-mask, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","checks"];const conditional=["python-torch","docker","formal-lean","test-windows","wa-bridge","security"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","checks"];const conditional=["python-torch","docker-bot","docker-mask","formal-lean","test-windows","wa-bridge","security"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
