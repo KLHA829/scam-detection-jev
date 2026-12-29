@@ -26,7 +26,14 @@ function loadBaseline(file = BASELINE_PATH) {
  * Production defaults (context review on, automatic mode), with the model always answering
  * not_scam. Any archive or block therefore comes from the bot's own rules, not the model.
  */
-async function runLegitMessage(message, { savedContact }) {
+async function runLegitMessage(
+  message,
+  {
+    savedContact,
+    maskClient = createStubJevlikeClient(),
+    recentContext = createRecentContext(),
+  },
+) {
   const llmCalls = [];
   /** @type {(...args: any[]) => Promise<Response>} */
   const notScam = notScamLlmFetch({ action: 'no_action' });
@@ -41,8 +48,8 @@ async function runLegitMessage(message, { savedContact }) {
     {
       env: { LLM_REVIEW_COOLDOWN_MS: '0', LLM_REVIEW_MIN_CONFIDENCE: '0.7' },
       operatorMode: 'auto',
-      maskClient: createStubJevlikeClient(),
-      recentContext: createRecentContext(),
+      maskClient,
+      recentContext,
       llmReview: {
         enabled: true,
         apiUrl: 'http://llm.test/v1',
@@ -76,10 +83,16 @@ async function runLegitBenchmark(messages = loadLegitMessages()) {
   // Measure the shipped host list, not a local override.
   process.env.MALICIOUS_HOSTS_PATH = MALICIOUS_HOSTS_PATH;
   try {
+    const maskClient = createStubJevlikeClient();
+    const recentContext = createRecentContext({ maxChats: 1 });
     const results = [];
     for (const message of messages) {
       for (const savedContact of [false, true]) {
-        results.push({ message, savedContact, ...(await runLegitMessage(message, { savedContact })) });
+        results.push({
+          message,
+          savedContact,
+          ...(await runLegitMessage(message, { savedContact, maskClient, recentContext })),
+        });
       }
     }
     return results;

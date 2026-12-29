@@ -90,6 +90,42 @@ function gateAgentsMdPaths() {
   }
 }
 
+function gateFormalSkillAndClaudePaths() {
+  const docs = [
+    '.cursor/skills/verify-formal-invariants/SKILL.md',
+    '.cursor/skills/scam-bot-dev-workflow/SKILL.md',
+    'formal/lean/README.md',
+    'CLAUDE.md',
+  ];
+  const staleFlatRx = /\blib\/(?:handle-incoming|block-policy|context-llm|llm-review|link-rules|pii-xxx|url-extract|lookalike|malicious-hosts)\.js\b/g;
+  const missing = [];
+
+  for (const rel of docs) {
+    const abs = path.join(ROOT, rel);
+    if (!fs.existsSync(abs)) {
+      missing.push(`missing doc ${rel}`);
+      continue;
+    }
+    const text = fs.readFileSync(abs, 'utf8');
+    for (const m of text.matchAll(staleFlatRx)) {
+      missing.push(`${rel} references stale flat path ${m[0]}`);
+    }
+    for (const m of text.matchAll(/`((?:lib|scripts|formal|\.cursor\/skills)\/[A-Za-z0-9._/-]+\.(?:js|py|sh|md|lean))`/g)) {
+      const target = m[1];
+      if (target.includes('*')) continue;
+      if (!fs.existsSync(path.join(ROOT, target))) {
+        missing.push(`${rel} references missing path ${target}`);
+      }
+    }
+  }
+
+  if (missing.length > 0) {
+    fail(`skill/CLAUDE doc drift: ${missing.join(', ')}`);
+  } else {
+    pass('formal verification skill, formal/lean/README.md, and CLAUDE.md paths resolve with zero stale flat lib/ paths');
+  }
+}
+
 function walkProductionJs(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -260,6 +296,7 @@ function gateLibRootProductionFiles() {
 
 gateContextLlmDefault();
 gateAgentsMdPaths();
+gateFormalSkillAndClaudePaths();
 gateNoCircularRequires();
 gateChatApiChokepoint();
 gateEgress();

@@ -1,0 +1,8 @@
+{
+  "defaultModel": "vercel/deepseek/deepseek-v4.1-flash-1214",
+  "defaultProfile": "current",
+  "concurrency": 4,
+  "timeoutMs": 180000,
+  "providerConfigPath": "~/.config/opencode/opencode.json",
+  "resultsDir": "evals/agent-tooling/results"
+}

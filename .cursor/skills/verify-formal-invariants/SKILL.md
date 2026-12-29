@@ -1,6 +1,6 @@
 ---
 name: verify-formal-invariants
-description: "Run and interpret the Lean 4 machine-checked proofs in formal/lean/ for the scam-detection-jev inbound decision policy, PII span merging, and UTF-16 span conversion. Use after changing lib/handle-incoming.js, lib/block-policy.js, lib/context-llm.js, lib/llm-review.js, lib/link-rules.js, lib/pii-xxx.js, or mask_spans.py span/decision logic, or when checking saved/unknown contact protection, paused/guided/holdBlock/userRestoredDegraded/canAutoWrite deferral, pitch-label opt-in, curated malicious-host auto-block, fail-closed confidence, or PII span invariants."
+description: "Run and interpret the Lean 4 machine-checked proofs in formal/lean/ for the scam-detection-jev inbound decision policy, PII span merging, and UTF-16 span conversion. Use after changing lib/pipeline/handle-incoming.js, lib/core/block-policy.js, lib/pipeline/context-llm.js, lib/pipeline/llm-review.js, lib/pipeline/link-rules.js, lib/core/pii-xxx.js, or mask_spans.py span/decision logic, or when checking saved/unknown contact protection, paused/guided/holdBlock/userRestoredDegraded/canAutoWrite deferral, pitch-label opt-in, curated malicious-host auto-block, fail-closed confidence, or PII span invariants."
 ---
 
 # Verify formal invariants (Lean 4.16.0)
@@ -12,36 +12,33 @@ functions: arbitrary-length span lists and Unicode code-point sequences, and
 every combination of the modeled policy fields (including arbitrary `Int`
 confidence values, in-range or not).
 
-- **Sync commit:** `647b836` (`chore: remove unreferenced functions and exports (#437)`; zero logic changes in covered functions since `98c061e`).
+- **Sync commit:** `04d4f8a` (verified zero logic changes in modeled policy/span/UTF-16 functions since `647b836`; `d44cb5e` moved the JS files into the 5-layer `lib/` layout and `b81c79e` changed only prompt/semantic-mask text outside the policy model).
 - **Toolchain:** `formal/lean/lean-toolchain` pins `leanprover/lean4:v4.16.0`, zero external package dependencies, zero `sorry`.
 - **Kernel axiom audit:** `formal/lean/CheckAxioms.lean` prints axioms for every one of the 62 top-level theorems (public safety theorems and helper lemmas). A clean run uses only Lean's standard kernel axioms (`propext`, `Quot.sound`, and `Classical.choice` where classical list lemmas use it); `sorryAx` or any custom axiom is a failure.
 
 ## Rerun
 
-One command from the repo root:
+One command from the repo root (automatically prepends `$HOME/.elan/bin` when `lake` is not on `PATH` — do **not** run bare `lake build` or `lake env lean` directly):
 
 ```bash
 formal/lean/verify.sh
 ```
 
-Exit 0 means every proof compiled, `CheckAxioms.lean` audited all 62+ theorems, and no `sorryAx` or custom axiom appeared (the script exits non-zero on `sorryAx` or unexpected axioms). On this host Lean
-4.16.0 lives under `/var/lib/openbot/.elan/bin`; if `lake` is not on `PATH`, run
-`export PATH="/var/lib/openbot/.elan/bin:$PATH"` first. The whole check is small
-and should stay part of review after any covered file changes.
+Exit 0 means every proof compiled, `CheckAxioms.lean` audited all 62+ theorems, and no `sorryAx` or custom axiom appeared (the script exits non-zero on `sorryAx` or unexpected axioms). The whole check is small and should stay part of review after any covered file changes.
 
 To prove the check can still fail, temporarily remove a guard in
 `formal/lean/ScamDetectionFormal/Policy.lean` (for example remove `&& !inp.paused`
-from `mayChangeContact`), run `lake build`, confirm Lean rejects the relevant
+from `mayChangeContact`), run `formal/lean/verify.sh`, confirm Lean rejects the relevant
 theorem, and revert immediately. Never weaken a theorem to make a changed product
 behavior pass.
 
-## Coverage record at `647b836`
+## Coverage record at `04d4f8a`
 
 | Module / synchronized code | Functions / branches modeled | What is proved (plain English) |
 |---|---|---|
-| `formal/lean/ScamDetectionFormal/Policy.lean` · `lib/handle-incoming.js` (`runIncomingMessage`, `isFirstContact`, `executeWhatsAppWrite`, `executeContactLabel`, `executeClearContactLabel`, `mayChangeContact`, `mustDefer`, `liveState`), `lib/block-policy.js` (`blockEnabled`, `pitchLabelEnabled`, `savedContactStatus`, `blockEligibility`, `applyBlockPolicy`), `lib/context-llm.js` (`contextMeetsMinConfidence`, `clearsPitchLabel`, `applyContextLlmDecision`), `lib/llm-review.js` (`isValidConfidence`, `llmMeetsMinConfidence`, `mergeLlmDecision`), `lib/link-rules.js` (`isCuratedMaliciousHit`) | `PolicyInput` carries `savedContact`, review mode/trigger/okness, context/single verdict fields, scaled `confidence`/`minConfidence`/`scale`, `strong`, `pitch`, `firstContact`, `heuristicHit`/`heuristicId`, `blockEnabled`, `holdBlock`, `userRestored`, `userRestoredDegraded`, `paused`, `pitchLabelEnabled`, `canAutoWrite`, `operatorMode`, `labelledByBot`. `evaluatePolicy` mirrors `modelSavedContact` (degraded or restored non-curated), context/single archive confirmation with first-contact strong gate and curated-host exemption, context `pitch: true` labeling, `applyBlockPolicy` (malicious URL host only; email host never blocks), pitch opt-in filter, `holdBlock` downgrade to archive + `heldBlock`, label-write deferral, clear-label guard, cooldown flag, and `warnFirstContact`. | 16 safety theorems listed below; helper characterization lemmas are also kernel-checked. |
-| `formal/lean/ScamDetectionFormal/Spans.lean` · `lib/pii-xxx.js:85-106` (`mergeSpans`), `mask_spans.py:268-296` (`merge_mask_spans`) | Filter non-empty spans, sort by start ascending / end descending, forward merge while `next.start < cur.end`, label/replacement metadata ignored by the structural proofs. | `mergeSpans_disjointSorted` (output sorted, strictly non-overlapping, non-empty), `mergeSpans_inBounds` (stops stay `≤ n`), `mergeSpans_covers_iff` (every position covered after merge iff covered by a non-empty input span: no PII leak, no over-masking), `mergeSpans_idempotent` (merging already-merged spans is a no-op). |
-| `formal/lean/ScamDetectionFormal/Utf16.lean` · `mask_spans.py:865-870` (`_sanitize_surrogates`), `mask_spans.py:872-891` (`_to_utf16_spans`) | `_sanitize_surrogates` replaces lone surrogates `0xD800..0xDFFF` with `U+FFFD` 1:1; current `_to_utf16_spans` adds one extra UTF-16 unit per non-BMP (`> 0xFFFF`) code point before each offset via `_NON_BMP` + `bisect_left`. The model uses the equivalent prefix sum of UTF-16 widths (BMP/lone surrogate = 1, supplementary = 2). `_utf16_units` from older code is no longer present on `98c061e`. | `sanitizeCodePoint_preserves_width` (sanitizing never shifts UTF-16 offsets), `utf16Prefix_strictMono` / `utf16Prefix_mono` / `utf16Prefix_le_total`, `convertSpan_nonEmpty` / `convertSpan_inBounds`, `toUtf16Spans_preserves_disjointSorted` (span order/disjointness preserved), `toUtf16Spans_inBounds` (UTF-16 offsets stay within string length). Invalid-span filtering (`start < 0`, `end > limit`, `end <= start`) is a precondition assumption: proofs cover in-bounds non-empty spans. |
+| `formal/lean/ScamDetectionFormal/Policy.lean` · `lib/pipeline/handle-incoming.js` (`runIncomingMessage`, `isFirstContact`, `executeWhatsAppWrite`, `executeContactLabel`, `executeClearContactLabel`, `mayChangeContact`, `mustDefer`, `liveState`), `lib/core/block-policy.js` (`blockEnabled`, `pitchLabelEnabled`, `savedContactStatus`, `blockEligibility`, `applyBlockPolicy`), `lib/pipeline/context-llm.js` (`contextMeetsMinConfidence`, `clearsPitchLabel`, `applyContextLlmDecision`), `lib/pipeline/llm-review.js` (`isValidConfidence`, `llmMeetsMinConfidence`, `mergeLlmDecision`), `lib/pipeline/link-rules.js` (`isCuratedMaliciousHit`) | `PolicyInput` carries `savedContact`, review mode/trigger/okness, context/single verdict fields, scaled `confidence`/`minConfidence`/`scale`, `strong`, `pitch`, `firstContact`, `heuristicHit`/`heuristicId`, `blockEnabled`, `holdBlock`, `userRestored`, `userRestoredDegraded`, `paused`, `pitchLabelEnabled`, `canAutoWrite`, `operatorMode`, `labelledByBot`. `evaluatePolicy` mirrors `modelSavedContact` (degraded or restored non-curated), context/single archive confirmation with first-contact strong gate and curated-host exemption, context `pitch: true` labeling, `applyBlockPolicy` (malicious URL host only; email host never blocks), pitch opt-in filter, `holdBlock` downgrade to archive + `heldBlock`, label-write deferral, clear-label guard, cooldown flag, and `warnFirstContact`. | 16 safety theorems listed below; helper characterization lemmas are also kernel-checked. |
+| `formal/lean/ScamDetectionFormal/Spans.lean` · `lib/core/pii-xxx.js:85-106` (`mergeSpans`), `mask_spans.py:268-296` (`merge_mask_spans`) | Filter non-empty spans, sort by start ascending / end descending, forward merge while `next.start < cur.end`, label/replacement metadata ignored by the structural proofs. | `mergeSpans_disjointSorted` (output sorted, strictly non-overlapping, non-empty), `mergeSpans_inBounds` (stops stay `≤ n`), `mergeSpans_covers_iff` (every position covered after merge iff covered by a non-empty input span: no PII leak, no over-masking), `mergeSpans_idempotent` (merging already-merged spans is a no-op). |
+| `formal/lean/ScamDetectionFormal/Utf16.lean` · `mask_spans.py:865-870` (`_sanitize_surrogates`), `mask_spans.py:872-891` (`_to_utf16_spans`) | `_sanitize_surrogates` replaces lone surrogates `0xD800..0xDFFF` with `U+FFFD` 1:1; current `_to_utf16_spans` adds one extra UTF-16 unit per non-BMP (`> 0xFFFF`) code point before each offset via `_NON_BMP` + `bisect_left`. The model uses the equivalent prefix sum of UTF-16 widths (BMP/lone surrogate = 1, supplementary = 2). `_utf16_units` from older code is no longer present. | `sanitizeCodePoint_preserves_width` (sanitizing never shifts UTF-16 offsets), `utf16Prefix_strictMono` / `utf16Prefix_mono` / `utf16Prefix_le_total`, `convertSpan_nonEmpty` / `convertSpan_inBounds`, `toUtf16Spans_preserves_disjointSorted` (span order/disjointness preserved), `toUtf16Spans_inBounds` (UTF-16 offsets stay within string length). Invalid-span filtering (`start < 0`, `end > limit`, `end <= start`) is a precondition assumption: proofs cover in-bounds non-empty spans. |
 
 ### Policy properties and the harm each guards
 
@@ -75,16 +72,16 @@ Read the failing theorem name, then compare the changed production branch to the
 
 - **Real bug** — the production branch still intends the invariant, but a changed guard/condition lets a counterexample through. Example: removing `savedContact === false` from `mayChangeContact` or `savedContact !== false` from `blockEligibility` makes `saved_or_unknown_never_*` fail; removing `!paused` makes `paused_never_autoWrite_or_label_or_clear` fail; adding a new block path for LLM verdicts makes `autoBlock_iff` / `model_never_blocks_without_curated_host` fail. Report the counterexample in code terms (which field values select the bad branch) and fix product code unless the change was explicitly intended.
 - **Modeling error** — the production code gained an intentional new condition/state or renamed a branch, so the proof fails because `PolicyInput` / `evaluatePolicy` (or `Spans` / `Utf16` definitions) no longer match the code 1-for-1. Update the model definition and proof to the new behavior while keeping the safety theorem statement; do not weaken or delete a safety property to get green. Re-run the one command and inspect the axiom audit.
-- If the check passes, that only covers the code at the sync commit. Any diff after `647b836` in the covered files means re-run and re-audit correspondence.
+- If the check passes, that only covers the code at the sync commit. Any diff after `04d4f8a` in the covered files means re-run and re-audit correspondence.
 
 ## Updating the sync commit
 
 Only move the sync commit forward after confirming every changed branch in the
 covered files is represented in `formal/lean/ScamDetectionFormal/*.lean`:
 
-1. Run `git diff 647b836..HEAD -- lib/handle-incoming.js lib/block-policy.js lib/context-llm.js lib/llm-review.js lib/link-rules.js lib/pii-xxx.js mask_spans.py` and read every changed line in the functions from the coverage table.
+1. Run `git diff 04d4f8a..HEAD -- lib/pipeline/handle-incoming.js lib/core/block-policy.js lib/pipeline/context-llm.js lib/pipeline/llm-review.js lib/pipeline/link-rules.js lib/core/pii-xxx.js mask_spans.py` and read every changed line in the functions from the coverage table.
 2. Update `Policy.lean`, `Spans.lean`, and/or `Utf16.lean` for any new guard/state/condition; add or strengthen a theorem if a new safety guarantee appears.
-3. Run `cd formal/lean && lake build && lake env lean CheckAxioms.lean`. Confirm exit 0, no `sorryAx`, no custom axioms, and every top-level theorem (including new ones) is printed by `CheckAxioms.lean`.
+3. Run `formal/lean/verify.sh`. Confirm exit 0, no `sorryAx`, no custom axioms, and every top-level theorem (including new ones) is printed by `CheckAxioms.lean`.
 4. Update the sync commit and coverage record in this skill and `formal/lean/README.md` to the confirmed commit. Never bump the commit merely because tests pass; bump only after step 1's correspondence check.
 
 Longer term drift maintenance uses the global pstack `/maintain-formal-verification-skill`

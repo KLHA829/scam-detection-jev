@@ -239,7 +239,17 @@ func chmodSQLiteSidecars(dbPath string) {
 	_ = os.Chmod(dbPath+"-shm", 0o600)
 }
 
+const bridgeSQLiteDefaultSynchronous = "FULL"
+
+// bridgeSQLiteSynchronous is always "FULL" in production binaries; unit tests
+// override it once in TestMain before m.Run() to avoid fsync stalls in t.TempDir.
+var bridgeSQLiteSynchronous = bridgeSQLiteDefaultSynchronous
+
 func sqliteBridgeDSN(dbPath string) string {
+	return sqliteBridgeDSNWithSync(dbPath, bridgeSQLiteDefaultSynchronous)
+}
+
+func sqliteBridgeDSNWithSync(dbPath, syncMode string) string {
 	pragmas := []string{
 		"foreign_keys(1)",
 		"journal_mode(WAL)",
@@ -248,7 +258,7 @@ func sqliteBridgeDSN(dbPath string) string {
 		"mmap_size(0)",
 		"journal_size_limit(4194304)",
 		"temp_store(FILE)",
-		"synchronous(FULL)",
+		"synchronous(" + syncMode + ")",
 	}
 	base := dbPath
 	fragment := ""
@@ -278,15 +288,19 @@ func sqliteBridgeDSN(dbPath string) string {
 }
 
 func openBridgeSQLite(ctx context.Context, dbPath string) (*sql.DB, error) {
+	return openBridgeSQLiteWithSync(ctx, dbPath, bridgeSQLiteSynchronous)
+}
+
+func openBridgeSQLiteWithSync(ctx context.Context, dbPath, syncMode string) (*sql.DB, error) {
 	if err := ensurePrivateSQLiteFile(dbPath); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", sqliteBridgeDSN(dbPath))
+	db, err := sql.Open("sqlite", sqliteBridgeDSNWithSync(dbPath, syncMode))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE; PRAGMA synchronous = FULL;`); err != nil {
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE; PRAGMA synchronous = %s;`, syncMode)); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
 	}
