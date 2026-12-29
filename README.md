@@ -113,7 +113,7 @@ npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
 
 ## Quick Start & Deployment
 
-**Prerequisites:** **Node.js 22+** (>=22.13), **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
+**Prerequisites:** **Node.js 22+** (>=22.13), **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.27+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
 
 ## Run the worker and the bot
 
@@ -144,7 +144,7 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 # Full export/dev path (torch + ONNX export); for runtime-only ONNX serving without torch use requirements-onnx-runtime.txt.
 python -m pip install -r requirements-onnx.txt   # Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
-npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
+npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.27+)
 scripts/download_pii_mask_ckpt.sh
 
 # Terminal 1 — first start downloads the frozen HF encoder once (~400 MB)
@@ -191,14 +191,14 @@ Requirements files: `requirements.txt` is for the PyTorch path; `requirements-on
    docker compose cp whatsapp-bot:/data/qr.html ./qr.html
    ```
 
-   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
+   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
 
 </details>
 
 <details>
 <summary>Docker (standalone bot image, ARM64 / amd64, 256 MB Node heap cap)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
 
 ```bash
 docker build -t scam-detection-jev .
@@ -222,7 +222,7 @@ The worker accepts `Host: host.docker.internal` (with optional port) in addition
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 22+** (>=22.13)、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
+需要 **Node.js 22+** (>=22.13)、**Python 3.11+**、**Go 1.27+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev

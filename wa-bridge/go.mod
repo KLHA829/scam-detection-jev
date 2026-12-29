@@ -1,6 +1,6 @@
 module github.com/KLHA829/scam-detection-jev/wa-bridge
 
-go 1.26.0
+go 1.27.0
 
 require (
 	go.mau.fi/whatsmeow v0.0.0-20261116172437-19d61352436f
