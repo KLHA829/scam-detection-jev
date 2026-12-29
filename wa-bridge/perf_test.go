@@ -96,7 +96,7 @@ func TestSQLiteBridgeDSNAppliesPragmasOnReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bridge.db")
 	pragmas := func() map[string]string {
-		db, err := openBridgeSQLite(ctx, path)
+		db, err := openBridgeSQLiteWithSync(ctx, path, bridgeSQLiteDefaultSynchronous)
 		if err != nil {
 			t.Fatalf("open sqlite: %v", err)
 		}
