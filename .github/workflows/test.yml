@@ -169,6 +169,11 @@ jobs:
           python-version: "3.12"
       - run: npm ci
       - run: npm test
+        env:
+          # The default temp dir is on C:, where each synchronous SQLite commit waits
+          # on slow storage. RUNNER_TEMP is on the same fast drive as the checkout.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
 
   lint:
     runs-on: ubuntu-latest
@@ -222,18 +227,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: setup-go
         with:
           go-version: '1.26.x'
           check-latest: true
-          cache-dependency-path: wa-bridge/go.sum
+          cache: false
+      # setup-go's built-in cache key is shared with the faster `security` job, which
+      # saves it first without any race or cross-compiled objects. Use a separate key.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-wa-bridge-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('wa-bridge/go.sum') }}
+      # Go drops build cache entries unused for 5 days, judged by the restored mtimes.
+      - name: keep restored Go build cache entries fresh
+        run: |
+          mkdir -p ~/.cache/go-build
+          find ~/.cache/go-build -type f -exec touch {} +
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      # -count=1 keeps the tests running every time instead of reusing a cached pass.
       - name: vet and test wa-bridge
         working-directory: wa-bridge
         run: |
           go vet ./...
-          go test -race ./...
+          go test -race -count=1 ./...
       - name: verify wa-bridge cross-compilation
         run: |
           node scripts/build-wa-bridge.js --goos linux --goarch amd64 --out /tmp/wa-bridge-linux-amd64
