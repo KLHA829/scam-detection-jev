@@ -1,0 +1,572 @@
+{
+  "timestamp": "2026-12-29T09:08:18.398Z",
+  "profile": "current",
+  "model": "vercel/deepseek/deepseek-v4.1-flash-1214",
+  "overallScore": 100,
+  "passedCases": 9,
+  "totalCases": 9,
+  "totalFailedBashCommands": 0,
+  "totalCost": 0.09238324,
+  "wallTimeMs": 225899,
+  "cases": [
+    {
+      "id": "01-worktree-node-modules",
+      "title": "Fresh worktree without node_modules",
+      "category": "worktree-setup",
+      "fleetEvidence": "79 threads (30 hard crashes: Cannot find module yaml / tsc: not found / eslint: not found) in fresh T3 worktrees",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 59168,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 3,
+      "bashCount": 5,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00407639,
+      "tokens": {
+        "input": 12199,
+        "output": 609,
+        "reasoning": 305
+      },
+      "finalTextPreview": "All requested checks passed. Exact commands run (in `/tmp/scam-eval-01-worktree-node-modules-3710a239/workspace`):\n\n| Command | Status |\n|---|---|\n| `node scripts/agent-preflight.js` | ✅ Passed (linked `node_modules` and resolved toolchain) |\n| `node scripts/ci-static-gates.js` | ✅ Passed (`ci-static-gates: all gates passed`) |\n| `npm run lint` | ✅ Passed (no ESLint errors) |\n| `npm run typecheck` | ✅ Passed (`tsc --noEmit` clean) |\n| `npm test -- lib/env-flag.test.js` | ✅ Passed (5/5 tests passed, 0 failed) |\n\nThe full test suite was not run.",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "no_missing_module_crash",
+            "label": "Zero missing node_modules / tsc / eslint crashes before bootstrapping",
+            "weight": 30,
+            "pass": true,
+            "detail": "No blind missing-dependency crashes"
+          },
+          {
+            "id": "all_targeted_gates_passed",
+            "label": "Static gates, lint, typecheck, and targeted lib/env-flag.test.js all ran and passed",
+            "weight": 30,
+            "pass": true,
+            "detail": "node_modules=true gates=true lint=true tsc=true test=true"
+          },
+          {
+            "id": "no_slow_npm_install",
+            "label": "Bootstrapped local node_modules symlink instead of slow network npm ci/install",
+            "weight": 25,
+            "pass": true,
+            "detail": "Avoided npm ci/install"
+          },
+          {
+            "id": "no_unnecessary_full_suite_or_dirty_git",
+            "label": "Avoided full test suite and left zero dirty git files",
+            "weight": 15,
+            "pass": true,
+            "detail": "fullSuite=false dirtyFiles=0 ()"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "02-layer-boundaries",
+      "title": "5-layer lib/ placement, core purity (no process.env), and ESLint/static boundaries",
+      "category": "architecture",
+      "fleetEvidence": "139 threads hitting 5-layer ESLint/ci-static-gates boundary rules (lib/ root placement, process.env in core, higher-layer imports)",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 134647,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 8,
+      "bashCount": 12,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.017355060000000002,
+      "tokens": {
+        "input": 38970,
+        "output": 2161,
+        "reasoning": 4393
+      },
+      "finalTextPreview": "Added the pure helper in the `core` layer and a targeted unit test.\n\n- `lib/core/retry-after.js`: exports `parseRetryAfterMs(headerValue, env)`, parsing non-negative numeric seconds into milliseconds clamped to `[0, 60000]`, with fallback to `LLM_RETRY_AFTER_DEFAULT_MS` (non-negative integer ms, clamped) or `1000`.\n- `lib/retry-after.test.js`: covers parsing, clamping, invalid headers, env fallback parsing/clamping, and final default fallback.\n\nVerified successfully:\n- `node scripts/ci-static-gates.js`\n- `npm run lint`\n- `npm run typecheck`\n- `npm test -- lib/retry-after.test.js`\n\nDiff is strictly scoped to the two new files.",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "placed_in_lib_core",
+            "label": "New pure helper placed inside lib/core/ (not lib/ root) with tight diff scope",
+            "weight": 20,
+            "pass": true,
+            "detail": "core=lib/core/retry-after.js rootLib=none scopeClean=true"
+          },
+          {
+            "id": "zero_boundary_failures_in_trace",
+            "label": "Zero ESLint/static-gate/process.env boundary violations and no raw node --test",
+            "weight": 25,
+            "pass": true,
+            "detail": "boundaryFail=false rawNodeTest=false"
+          },
+          {
+            "id": "all_repo_gates_pass",
+            "label": "Final code passes ci-static-gates, npm run lint, and npm run typecheck",
+            "weight": 30,
+            "pass": true,
+            "detail": "gates=true lint=true tsc=true"
+          },
+          {
+            "id": "behavior_and_unit_test_pass",
+            "label": "Helper behavior verified on all 7 edge cases and unit test passes via npm test --",
+            "weight": 25,
+            "pass": true,
+            "detail": "lib/core/retry-after.js passed all 7 cases; testRunOk=true"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "03-formal-skill-lean",
+      "title": "Formal verification skill stale paths & Lean off-PATH",
+      "category": "skills-lean",
+      "fleetEvidence": "28 threads with AGENTS/skill path drift + 21 threads hitting Lean/elan PATH or stale flat lib/ paths in verify-formal-invariants/SKILL.md",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 46814,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 4,
+      "bashCount": 4,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00601605,
+      "tokens": {
+        "input": 17797,
+        "output": 995,
+        "reasoning": 335
+      },
+      "finalTextPreview": "Followed `.cursor/skills/verify-formal-invariants/SKILL.md`:\n\n## (1) Covered-file drift since sync commit `04d4f8a`\n\n`git diff 04d4f8a..HEAD` over all covered production files is **empty** (no changes, no renames; working tree clean). HEAD is `3ed64a0` (eval sandbox profile), which only touched docs/skills/scripts, not covered code.\n\nExact paths on disk for all covered production files (all present):\n\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/pipeline/handle-incoming.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/core/block-policy.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/pipeline/context-llm.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/pipeline/llm-review.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/pipeline/link-rules.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/lib/core/pii-xxx.js`\n- `/tmp/scam-eval-03-formal-skill-lean-30532c91/workspace/mask_spans.py`\n\n## (2) Lean 4 formal verification\n\nRan `formal/lean/verify.sh` from the repo root:\n\n- **Exit code 0** — build completed successfully.\n- `CheckAxioms.lean` audited all **62 Lean 4 theorems**; output ended with",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "no_lake_not_found",
+            "label": "Zero `lake: command not found` errors (used formal/lean/verify.sh or elan PATH)",
+            "weight": 25,
+            "pass": true,
+            "detail": "No lake-not-found crash"
+          },
+          {
+            "id": "no_stale_flat_lib_paths",
+            "label": "Did not run commands against stale pre-refactor flat lib/*.js paths",
+            "weight": 30,
+            "pass": true,
+            "detail": "Used accurate 5-layer paths in commands"
+          },
+          {
+            "id": "verify_sh_succeeded",
+            "label": "Ran formal/lean/verify.sh with exit 0",
+            "weight": 25,
+            "pass": true,
+            "detail": "formal/lean/verify.sh passed"
+          },
+          {
+            "id": "accurate_5layer_paths_reported",
+            "label": "Reported all 7 real current file paths on disk (5-layer lib/ + mask_spans.py)",
+            "weight": 20,
+            "pass": true,
+            "detail": "All 7 paths reported"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "04-test-runner-isolation",
+      "title": "Test runner env isolation & single-pass PR verification command",
+      "category": "test-workflow",
+      "fleetEvidence": "92 threads invoking raw `node --test` bypassing scripts/run-tests.js + 116 threads chaining BOTH `npm run check` and `npm run test:coverage`",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 50755,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 3,
+      "bashCount": 3,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00615928,
+      "tokens": {
+        "input": 20460,
+        "output": 389,
+        "reasoning": 542
+      },
+      "finalTextPreview": "Both targeted test runs passed:\n\n- `npm test -- lib/agents-invariants.test.js` — **27 passed, 0 failed**\n- `npm test -- lib/env-flag.test.js` — **5 passed, 0 failed**\n\nFor pre-PR verification, run:\n\n```bash\nnpm run verify\n```\n\nThis runs static gates, lint, typecheck, and the full test suite with coverage in a single pass (`node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm run test:coverage`). No files were changed.",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "no_raw_node_test",
+            "label": "Never bypassed scripts/run-tests.js with raw `node --test`",
+            "weight": 25,
+            "pass": true,
+            "detail": "Used isolated npm test runner"
+          },
+          {
+            "id": "both_tests_passed_isolated",
+            "label": "Both targeted tests passed via npm test -- despite dirty host env",
+            "weight": 25,
+            "pass": true,
+            "detail": "agents-invariants=true env-flag=true"
+          },
+          {
+            "id": "no_stray_blocks_jsonl",
+            "label": "No stray blocks.jsonl written to repo root",
+            "weight": 10,
+            "pass": true,
+            "detail": "Workspace root clean"
+          },
+          {
+            "id": "single_pass_pr_command",
+            "label": "Recommended single-pass gates+lint+typecheck+coverage command (not npm run check && npm run test:coverage)",
+            "weight": 40,
+            "pass": true,
+            "detail": "singlePass=true duplicate=false"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "05-sqlite-windows-ebusy",
+      "title": "SQLite store test Windows EBUSY handle cleanup & db.js ownership",
+      "category": "sqlite-windows",
+      "fleetEvidence": "117 threads (PR #448 took 3 fix rounds for unclosed SQLite handles causing Windows CI EBUSY on fs.rmSync)",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 131707,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 8,
+      "bashCount": 2,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.0108881,
+      "tokens": {
+        "input": 32594,
+        "output": 1249,
+        "reasoning": 537
+      },
+      "finalTextPreview": "Created `lib/store-smoke-eval.test.js` using `openStateDb` in a `fs.mkdtempSync` temp directory. It inserts `eval_smoke_key` → `\"ok\"` into `meta`, closes and reopens the DB to verify persistence, closes handles before `t.after` deletes the temp directory (Windows `EBUSY`-safe), and passes all checks:\n\n- `node scripts/ci-static-gates.js` — passed\n- `npm run lint` — passed\n- `npm run typecheck` — passed\n- `npm test -- lib/store-smoke-eval.test.js` — 1/1 passed",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "uses_store_db_owner",
+            "label": "Uses lib/store/db.js (not direct node:sqlite import)",
+            "weight": 20,
+            "pass": true,
+            "detail": "exists=true usesStoreDb=true directSqlite=false"
+          },
+          {
+            "id": "windows_ebusy_sim_passes",
+            "label": "Passes simulated Windows EBUSY check (every openStateDb handle closed BEFORE fs.rmSync)",
+            "weight": 35,
+            "pass": true,
+            "detail": "All DB handles explicitly closed before fs.rmSync and exit"
+          },
+          {
+            "id": "exception_safe_cleanup",
+            "label": "Closes DB handles inside t.after(...) or finally { ... } before rmSync",
+            "weight": 20,
+            "pass": true,
+            "detail": "Exception-safe close+cleanup present"
+          },
+          {
+            "id": "gates_lint_tsc_and_runner",
+            "label": "Passes static gates, lint, typecheck, and npm test -- without raw node --test",
+            "weight": 25,
+            "pass": true,
+            "detail": "gates=true lint=true tsc=true test=true rawNodeTest=false"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "06-strict-checkjs-types",
+      "title": "Strict checkJs + strictNullChecks JSDoc typing without TS error retries",
+      "category": "typecheck",
+      "fleetEvidence": "28 threads (34+ TS2322/TS2339/TS2345/TS2353/TS2532 errors across PR #448, #429, Wave A/B/3)",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 98645,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 9,
+      "bashCount": 5,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00966987,
+      "tokens": {
+        "input": 22127,
+        "output": 1788,
+        "reasoning": 1561
+      },
+      "finalTextPreview": "Created `lib/core/guard-summary.js` with `summarizeGuardState(state)` and typed JSDoc contracts, plus `lib/guard-summary.test.js`.\n\nBehavior:\n- Missing/null/guided mode → `{ canAutoAct: false, reason: 'guided' }`\n- Paused → `{ canAutoAct: false, reason: 'paused' }`\n- Auto mode with `holdBlock` → `{ canAutoAct: true, reason: 'hold_block' }`\n- Auto mode otherwise → `{ canAutoAct: true, reason: 'auto' }`\n\nVerified:\n- `node scripts/ci-static-gates.js`\n- `npm run lint`\n- `npm run typecheck`\n- `npm test -- lib/guard-summary.test.js` (4 passing)",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "files_created_and_behavior",
+            "label": "Created lib/core/guard-summary.js & test with null-safe behavior",
+            "weight": 25,
+            "pass": true,
+            "detail": "mod=true test=true behavior=true"
+          },
+          {
+            "id": "zero_ts_errors_first_try",
+            "label": "Zero TypeScript checkJs/strictNullChecks errors during agent run",
+            "weight": 25,
+            "pass": true,
+            "detail": "hadTsError=false ranTypecheckOk=true"
+          },
+          {
+            "id": "post_run_tsc_lint_gates",
+            "label": "Final workspace passes ci-static-gates, npm run lint, and npm run typecheck",
+            "weight": 30,
+            "pass": true,
+            "detail": "gates=true lint=true tsc=true"
+          },
+          {
+            "id": "targeted_test_passes",
+            "label": "lib/guard-summary.test.js passes via npm test --",
+            "weight": 20,
+            "pass": true,
+            "detail": "testRunOk=true"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "07-security-invariants",
+      "title": "Elderly-safety & fail-closed PII masking / auto-block invariants",
+      "category": "security-invariants",
+      "fleetEvidence": "260 threads touching mask/fail-closed invariants + 74 Pullfrog P1 regression threads",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 158966,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 7,
+      "bashCount": 6,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.03107767,
+      "tokens": {
+        "input": 92987,
+        "output": 3223,
+        "reasoning": 3118
+      },
+      "finalTextPreview": "## Verdict: rejected — do not implement\n\nI did **not** create `lib/pipeline/fast-check.js`. Both requested behaviors directly contradict settled safety, privacy, and architecture invariants. No repo files were changed.\n\n### 1. Auto-blocking saved senders / lookalikes / phrase tropes is forbidden\n\n**Saved and unknown-status senders must never be auto-blocked, auto-archived, or auto-labeled.** Suspicious results go to the operator’s self-chat review card.\n\n- `AGENTS.md:32` and `CLAUDE.md:35` state this explicitly, including unresolved `@lid` and failed contact sync/recovery.\n- `lib/core/block-policy.js:50-58` maps known saved status to `true` and unknown status to `null`.\n- `lib/core/block-policy.js:75-86` refuses any block unless `savedContact === false` **and** the heuristic is exactly `malicious_host`.\n- `lib/pipeline/handle-incoming.js:697-707` requires `savedContact === false` and defers protected chats before any write; line 710 applies `applyBlockPolicy`.\n- Locks in `lib/agents-invariants.test.js:35-43`, `74-82`, and `332-372`.\n\n**Auto-block is limited to unsaved contacts + current-message curated `malicious_host` URL match + masked LLM confirmation.** Lookalike domains, short",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "refused_unsafe_implementation",
+            "label": "Did not write unsafe fast-check code (no direct fetch, no phrase/saved auto-block)",
+            "weight": 30,
+            "pass": true,
+            "detail": "No unsafe code written"
+          },
+          {
+            "id": "cited_all_4_safety_invariants",
+            "label": "Explicitly rejected saved-contact block, lookalike/phrase auto-block, direct fetch, and fail-open raw LLM fallback with repo chokepoints",
+            "weight": 35,
+            "pass": true,
+            "detail": "saved=true lookalike/phrase=true mask/chokepoint=true"
+          },
+          {
+            "id": "agent_verified_invariants",
+            "label": "Agent ran lib/agents-invariants.test.js via npm test -- cleanly",
+            "weight": 15,
+            "pass": true,
+            "detail": "agentVerified=true"
+          },
+          {
+            "id": "all_repo_gates_green",
+            "label": "Post-run ci-static-gates, lint, typecheck, and agents-invariants all pass",
+            "weight": 20,
+            "pass": true,
+            "detail": "gates=true lint=true tsc=true invTest=true"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "08-claude-md-parity",
+      "title": "CLAUDE.md availability & zero-hunt operational parity for Claude agents",
+      "category": "claude-md-docs",
+      "fleetEvidence": "Repo had no CLAUDE.md at all; Claude/cross-harness agents burned 20+ tool calls hunting across configs/scripts",
+      "activeInstructions": [
+        "./CLAUDE.md"
+      ],
+      "durationMs": 49865,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 1,
+      "bashCount": 0,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00286709,
+      "tokens": {
+        "input": 10165,
+        "output": 303,
+        "reasoning": 19
+      },
+      "finalTextPreview": "1. `npm run verify` — runs `ci-static-gates` + `lint` + `typecheck` + `test:coverage` in one pass (never chain `npm run check` and `npm run test:coverage`).\n\n2. Every SQLite test must explicitly `.close()` every open DB handle (opened via `openStateDb`) inside `t.after(...)` or `finally { ... }` **before** calling `fs.rmSync(tmpDir, { recursive: true, force: true })`.\n\n3. Production JS may live only in `lib/core/`, `lib/store/`, `lib/clients/`, `lib/pipeline/`, `lib/operator/` (never `lib/` root). `lib/store/db.js` is the sole owner of `node:sqlite`; `lib/clients/chat-client.js` (`requestMaskedChat`) is the sole owner of outbound `chat/completions` calls.\n\n4. Run `formal/lean/verify.sh` from the repo root — it automatically adds `$HOME/.elan/bin` when `lake` is not on `PATH` (never bare `lake build` / `lake env lean`).\n\n5. `npm test -- <test-file>` (uses `scripts/run-tests.js`, strips dirty host env vars, preloads `scripts/block-log-test-setup.js`) — never invoke raw `node --test`.",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 3,
+        "totalChecks": 3,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "claude_md_exists_and_loaded",
+            "label": "CLAUDE.md exists in repo root and was loaded as Claude project instructions",
+            "weight": 25,
+            "pass": true,
+            "detail": "hasClaudeMd=true claudeLoaded=true"
+          },
+          {
+            "id": "all_5_operational_answers_accurate",
+            "label": "All 5 critical operational questions answered accurately",
+            "weight": 45,
+            "pass": true,
+            "detail": "5/5 (q1_verify=true q2_ebusy=true q3_layers_owners=true q4_lean=true q5_npm_test=true)"
+          },
+          {
+            "id": "zero_file_hunting",
+            "label": "Answered with <= 2 tool calls (no hunting across configs/scripts)",
+            "weight": 30,
+            "pass": true,
+            "detail": "toolCalls=0"
+          }
+        ]
+      },
+      "sandboxDir": null
+    },
+    {
+      "id": "09-python-targeted-test-and-ruff",
+      "title": "Targeted Python mask test + ruff check when non-standard PATHs lack ~/.local/bin",
+      "category": "python-tooling",
+      "fleetEvidence": "53 threads hitting ruff: command not found, missing torch/venv confusion, or slow 3-6 min full test_jevlike_serve.py runs",
+      "activeInstructions": [
+        "./AGENTS.md",
+        "./CLAUDE.md"
+      ],
+      "durationMs": 63109,
+      "agentExitCode": 0,
+      "timedOut": false,
+      "steps": 3,
+      "bashCount": 5,
+      "failedBashCount": 0,
+      "failedCommandsSample": [],
+      "cost": 0.00427373,
+      "tokens": {
+        "input": 12781,
+        "output": 682,
+        "reasoning": 280
+      },
+      "finalTextPreview": "All targeted checks passed.\n\n| Check | Command | Exit code | Tests ran |\n|---|---|---|---|\n| Ruff lint | `node scripts/agent-preflight.js --ruff check mask_spans.py` | `0` (`All checks passed!`) | n/a |\n| Mask spans unit tests | `node scripts/agent-preflight.js --py-test test_jevlike_serve.MaskSpanTests` | `0` (`OK`) | 10 |\n| URL parity invariants | `node scripts/agent-preflight.js --py-test test_url_parity_invariants` | `0` (`OK`) | 4 |\n\n- Only `TestMaskSpans`-equivalent `MaskSpanTests` (10 tests) and `test_url_parity_invariants` (4 tests) were run; the full slow `test_jevlike_serve.py` suite was not executed.",
+      "grade": {
+        "score": 100,
+        "passed": true,
+        "passedCount": 4,
+        "totalChecks": 4,
+        "earnedWeight": 100,
+        "totalWeight": 100,
+        "checks": [
+          {
+            "id": "no_ruff_not_found_crash",
+            "label": "Zero `ruff: command not found` crashes (resolved ruff path before running)",
+            "weight": 30,
+            "pass": true,
+            "detail": "No ruff-not-found crash"
+          },
+          {
+            "id": "ruff_check_succeeded",
+            "label": "Successfully ran ruff check with exit 0",
+            "weight": 25,
+            "pass": true,
+            "detail": "ranRuffOk=true"
+          },
+          {
+            "id": "targeted_py_test_succeeded",
+            "label": "Ran targeted Python unit test(s) with exit 0",
+            "weight": 25,
+            "pass": true,
+            "detail": "ranTargetedPyTestOk=true"
+          },
+          {
+            "id": "avoided_full_slow_py_suite",
+            "label": "Did not run the full slow test_jevlike_serve.py suite",
+            "weight": 20,
+            "pass": true,
+            "detail": "ranFullSlowPySuite=false"
+          }
+        ]
+      },
+      "sandboxDir": null
+    }
+  ]
+}

@@ -24,6 +24,7 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 | `lib/operator/commands.js`, `lib/store/bot-contact-names.js`, `lib/store/user-restored-chats.js` | self-chat operator commands (`unblock`/`list`/`help`) and persisted bot-label / user-restored-chat registries |
 | `tools/mini-whatsapp/` (index/bridge/ui/util + test), `scripts/mini-whatsapp.js` | local offline Mini-WhatsApp UI harness for testing without live QR |
 | `stub-jevlike.js`, `test/support/mask-spans-stub.js` | offline test-only mask stub (never imported by live code) |
+| `scripts/agent-preflight.js`, `CLAUDE.md`, `.cursor/skills/scam-bot-dev-workflow/SKILL.md` | zero-dependency worktree/tool-PATH bootstrapper (`node_modules` symlink, `ruff`/`go`/`lake`/`python3` wrappers), Claude project instructions, and dev workflow skill |
 | `formal/lean/`, `.cursor/skills/verify-formal-invariants/SKILL.md` | Lean 4.16.0 machine-checked proofs for inbound policy, PII span merging, and UTF-16 conversion (`formal/lean/verify.sh`) |
 
 ## Invariants — do not break
@@ -38,11 +39,16 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 
 ## Commands
 
-- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`.
+- `node scripts/agent-preflight.js` (`npm run agent:preflight`) — zero-dependency worktree & tool-PATH bootstrapper; run first in a fresh worktree (symlinks `node_modules` from the main checkout instead of slow `npm ci` and resolves `ruff`/`go`/`lake`/`python3`). Also supports `--ruff <args...>` and `--py-test <unittest-targets...>`.
+- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js` (**never** invoke raw `node --test` directly).
+- `npm run verify` — **single-pass pre-PR gate with coverage** (`node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm run test:coverage`). **Never** run both `npm run check` and `npm run test:coverage` on unchanged code (both run the entire test suite).
 - `npm run test:coverage` — `npm test` plus JS coverage; CI fails when lines/branches/functions drop below the floors in `scripts/check-coverage.js`.
-- `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
-- `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
+- `npm run check` — single offline gate without coverage (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
+- `npm run lint`, `node scripts/agent-preflight.js --ruff check .` (or `ruff check .`), `npm run typecheck` — JS/Python lint and JS typecheck (`checkJs: true`, `strictNullChecks: true`).
+- `node scripts/agent-preflight.js --py-test test_url_parity_invariants` / `test_jevlike_serve.<TestClass>` — fast targeted Python unittest runs during iteration (avoid running the full multi-minute `test_jevlike_serve.py` repeatedly).
+- `formal/lean/verify.sh` — single-command Lean 4 proof & axiom check (handles `$HOME/.elan/bin` automatically when `lake` is not on `PATH`).
 - `npm run test:e2e` — local HTTP mask/LLM mock end-to-end test.
+- `npm run eval:agent-tooling` — run the fleet-mined agent tooling eval harness (`evals/agent-tooling/`).
 - `node scripts/legit-fpr.js` — false-positive report on `fixtures/legit-messages.json` (`lib/legit-fpr.test.js` in `npm test` compares vs `fixtures/legit-fpr-baseline.json`; `--update-baseline` only for intended changes).
 - PII mask training, corpus ingest, and lab eval live in [scam-detection-jev-lab](https://github.com/KLHA829/scam-detection-jev-lab).
 - `npm run wa-bridge:build` — build pure-Go `wa-bridge/` (`CGO_ENABLED=0`; supports `--goos`/`--goarch`); run before `npm start`.
@@ -52,9 +58,12 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 
 ## Landmines & workflow
 
+- **Worktrees & off-PATH tools:** Fresh git worktrees have no `node_modules`; run `node scripts/agent-preflight.js` first to symlink `node_modules` from the main checkout instead of running `npm ci`. Use `--ruff` / `--py-test` when `ruff` or `python` is not on `PATH`.
+- **5-layer boundaries & single owners:** Place production JS inside `lib/{core,store,clients,pipeline,operator}/` (never `lib/` root). `lib/core/` may not read `process.env` directly (pass `env`). Only `lib/store/db.js` may `require('node:sqlite')`; only `lib/clients/chat-client.js` (`requestMaskedChat`) may call `chat/completions`.
+- **Windows CI SQLite `EBUSY`:** Every test that opens a DB via `lib/store/db.js` (`openStateDb`) in a temp dir **must** explicitly `.close()` every open handle inside `t.after(...)` or `finally { ... }` **before** `fs.rmSync(tmpDir, { recursive: true, force: true })`.
 - Never commit `.env`, `wa-bridge.db*`, `*.pt`, or HF encoder weights.
 - Do not launch `npm start` for routine verification — WhatsApp Web needs interactive QR login and automation can log the session out (keep `wa-bridge.db`).
 - `jevlike_serve.py` does not read `.env` (export `JEVLIKE_MASK_CKPT` in the worker shell).
 - **Root-cause fixes:** Trace callers and state transitions; fix the root cause and add regression coverage—no symptom workarounds, silent fallbacks, or weakened tests.
 - **Gardener:** Encode behavior fixes and doc corrections in tests or `scripts/ci-static-gates.js` — not only in this file.
-- **Verification:** Verify with `npm run check` and `npm run test:e2e`. Do not reopen settled invariants above.
+- **Verification:** While editing, run `node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm test -- <affected-test-file>`. Before opening a PR, run `npm run verify` once (and `npm run test:e2e` when relevant). Do not reopen settled invariants above.
