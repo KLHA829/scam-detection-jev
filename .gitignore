@@ -42,3 +42,4 @@ data/corpus/raw/
 
 graphify-out/
 coverage/
+.eslintcache
