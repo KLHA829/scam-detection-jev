@@ -15,6 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = "test_jevlike_serve"
+# Slowest class takes about 35s in CI. Stop a hung one well before the job's 15-minute
+# timeout, so the output naming the stuck test still gets printed.
+CLASS_TIMEOUT_S = 300
 
 
 def load_classes() -> dict[str, unittest.TestSuite]:
@@ -32,11 +35,18 @@ def run_class(name: str) -> int:
     return 0 if result.wasSuccessful() and not result.skipped and result.testsRun == expected else 1
 
 
-def run_class_process(name: str) -> tuple[str, float, subprocess.CompletedProcess]:
+def run_class_process(name: str) -> tuple[str, float, str, str]:
+    """Return the class name, seconds taken, failure reason (empty if it passed), and output."""
     started = time.monotonic()
-    command = [sys.executable, str(Path(__file__).resolve()), name]
-    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-    return name, time.monotonic() - started, result
+    command = [sys.executable, "-u", str(Path(__file__).resolve()), name]
+    try:
+        result = subprocess.run(
+            command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CLASS_TIMEOUT_S, check=False
+        )
+        output, failure = result.stdout, f"exit {result.returncode}" if result.returncode else ""
+    except subprocess.TimeoutExpired as err:
+        output, failure = err.stdout or b"", f"timed out after {CLASS_TIMEOUT_S}s"
+    return name, time.monotonic() - started, failure, output.decode("utf-8", "replace")
 
 
 def main() -> int:
@@ -46,9 +56,9 @@ def main() -> int:
         # The longest classes sit at the end of the file, so start those first.
         futures = [pool.submit(run_class_process, name) for name in reversed(classes)]
         for future in as_completed(futures):
-            name, seconds, result = future.result()
-            print(f"== {name}: exit {result.returncode} in {seconds:.1f}s\n{result.stdout}", flush=True)
-            if result.returncode != 0:
+            name, seconds, failure, output = future.result()
+            print(f"== {name}: {failure or 'passed'} in {seconds:.1f}s\n{output}", flush=True)
+            if failure:
                 failed.append(name)
 
     total = sum(group.countTestCases() for group in classes.values())
