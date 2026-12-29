@@ -5,67 +5,59 @@ Every test in `test_jevlike_serve` must run and none may be skipped: skips mean 
 torch/ONNX stack is missing, which `npm test` tolerates but the python-torch job must not.
 """
 
-import io
-import multiprocessing
 import os
+import subprocess
 import sys
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULE = "test_jevlike_serve"
 
 
-def class_suites() -> list[unittest.TestSuite]:
+def load_classes() -> dict[str, unittest.TestSuite]:
     sys.path.insert(0, str(ROOT))
     suite = unittest.defaultTestLoader.loadTestsFromName(MODULE)
-    return [group for group in suite if group.countTestCases()]
+    return {type(next(iter(group))).__name__: group for group in suite if group.countTestCases()}
 
 
-def run_class(index: int) -> dict:
-    group = SUITES[index]
-    # The suite drops its references to tests as they finish, so read the name first.
-    name = type(next(iter(group))).__name__
-    stream = io.StringIO()
+def run_class(name: str) -> int:
+    group = load_classes()[name]
+    expected = group.countTestCases()
+    result = unittest.TextTestRunner(verbosity=2).run(group)
+    for test, reason in result.skipped:
+        print(f"Skipped tests are not allowed in python-torch CI: {test}: {reason}", file=sys.stderr)
+    return 0 if result.wasSuccessful() and not result.skipped and result.testsRun == expected else 1
+
+
+def run_class_process(name: str) -> tuple[str, float, subprocess.CompletedProcess]:
     started = time.monotonic()
-    result = unittest.TextTestRunner(stream=stream, verbosity=2).run(group)
-    return {
-        "name": name,
-        "seconds": time.monotonic() - started,
-        "ran": result.testsRun,
-        "ok": result.wasSuccessful(),
-        "skipped": [(str(test), reason) for test, reason in result.skipped],
-        "output": stream.getvalue(),
-    }
-
-
-SUITES = class_suites()
+    command = [sys.executable, str(Path(__file__).resolve()), name]
+    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    return name, time.monotonic() - started, result
 
 
 def main() -> int:
-    expected = sum(group.countTestCases() for group in SUITES)
-    # Longest classes sit at the end of the file, so start those first.
-    order = range(len(SUITES) - 1, -1, -1)
-    # A fresh fork per class keeps module state from leaking between classes.
-    with multiprocessing.get_context("fork").Pool(os.cpu_count(), maxtasksperchild=1) as pool:
-        results = []
-        for result in pool.imap_unordered(run_class, order):
-            print(f"== {result['name']} ({result['seconds']:.1f}s)\n{result['output']}", flush=True)
-            results.append(result)
+    classes = load_classes()
+    failed = []
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        # The longest classes sit at the end of the file, so start those first.
+        futures = [pool.submit(run_class_process, name) for name in reversed(classes)]
+        for future in as_completed(futures):
+            name, seconds, result = future.result()
+            print(f"== {name}: exit {result.returncode} in {seconds:.1f}s\n{result.stdout}", flush=True)
+            if result.returncode != 0:
+                failed.append(name)
 
-    ran = sum(result["ran"] for result in results)
-    failed = [result["name"] for result in results if not result["ok"]]
-    skipped = [item for result in results for item in result["skipped"]]
-    print(f"Ran {ran} of {expected} tests in {len(results)} classes")
+    total = sum(group.countTestCases() for group in classes.values())
     if failed:
-        print(f"Failed classes: {', '.join(failed)}")
-    if skipped:
-        print("Skipped tests are not allowed in python-torch CI:")
-        for test, reason in skipped:
-            print(f"  {test}: {reason}")
-    return 0 if ran == expected and not failed and not skipped else 1
+        print(f"Failed test classes: {', '.join(sorted(failed))}")
+        return 1
+    print(f"All {total} tests in {len(classes)} classes passed with no skips")
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_class(sys.argv[1]) if len(sys.argv) > 1 else main())
