@@ -55,6 +55,7 @@ jobs:
               - 'docker-compose.yml'
               - '.dockerignore'
               - 'requirements-onnx-runtime.txt'
+              - 'scripts/smoke-mask-tokenizer.py'
               - 'package.json'
               - 'package-lock.json'
               - 'whatsapp-bot.js'
@@ -290,6 +291,8 @@ jobs:
           tags: scam-detection-jev-mask:ci
           cache-from: type=gha,scope=mask
           cache-to: type=gha,mode=max,scope=mask
+      - name: smoke check mask worker image splits long messages
+        run: docker run --rm -i --entrypoint python scam-detection-jev-mask:ci - < scripts/smoke-mask-tokenizer.py
       - name: smoke check mask worker image is PyTorch-free
         run: |
           docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'onnx'; print('mask runtime ok')"
