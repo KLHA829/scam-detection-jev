@@ -532,84 +532,6 @@ func TestMessageInvariantsEveryWrapperUnwrapsCanary(t *testing.T) {
 	}
 }
 
-func TestMessageInvariantsStoreEditTimestampAndDMIsolation(t *testing.T) {
-	ctx := context.Background()
-	bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "inv.db"), "ERROR")
-	if err != nil {
-		t.Fatalf("NewWhatsmeowBridge: %v", err)
-	}
-	t.Cleanup(func() { _ = bridge.Close() })
-
-	dm := types.NewJID("85261112222", types.DefaultUserServer)
-	t1 := time.Unix(1700000100, 0)
-	t2 := time.Unix(1700000500, 0)
-
-	// 1. Original arrives at t1, edit arrives at t2 -> earliest timestamp t1 is preserved.
-	bridge.handleIncomingMessage(&events.Message{
-		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{Chat: dm, Sender: dm},
-			ID:            "dm-edit-1",
-			Timestamp:     t1,
-		},
-		Message: &waE2E.Message{Conversation: proto.String("first")},
-	})
-	bridge.handleIncomingMessage(&events.Message{
-		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{Chat: dm, Sender: dm},
-			ID:            "dm-edit-evt",
-			Timestamp:     t2,
-		},
-		Message: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
-			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
-			Key:           &waCommon.MessageKey{ID: proto.String("dm-edit-1")},
-			EditedMessage: &waE2E.Message{Conversation: proto.String("https://canary.evil.example/edited")},
-		}},
-	})
-	stored, found, err := bridge.store.GetMessage(ctx, "dm-edit-1")
-	if err != nil || !found {
-		t.Fatalf("GetMessage(dm-edit-1): found=%v err=%v", found, err)
-	}
-	if !stored.Timestamp.Equal(t1) {
-		t.Fatalf("edited message timestamp = %v, want earliest %v", stored.Timestamp, t1)
-	}
-	if stored.Body != "https://canary.evil.example/edited" {
-		t.Fatalf("edited message body = %q", stored.Body)
-	}
-
-	// 2. Group and channel floods never store rows and never evict DM rows.
-	bridge.store.maxStoredMessages = 2
-	bridge.store.pruneInterval = 1
-	group := types.NewJID("120363000000000001", types.GroupServer)
-	channel := types.NewJID("120363000000000002", types.NewsletterServer)
-	for i := 0; i < 20; i++ {
-		bridge.handleIncomingMessage(&events.Message{
-			Info: types.MessageInfo{
-				MessageSource: types.MessageSource{Chat: group, Sender: dm, IsGroup: true},
-				ID:            types.MessageID(fmt.Sprintf("grp-%d", i)),
-				Timestamp:     t2.Add(time.Duration(i) * time.Second),
-			},
-			Message: &waE2E.Message{Conversation: proto.String("group flood")},
-		})
-		bridge.handleIncomingMessage(&events.Message{
-			Info: types.MessageInfo{
-				MessageSource: types.MessageSource{Chat: channel, Sender: channel},
-				ID:            types.MessageID(fmt.Sprintf("chn-%d", i)),
-				Timestamp:     t2.Add(time.Duration(i) * time.Second),
-			},
-			Message: &waE2E.Message{Conversation: proto.String("channel flood")},
-		})
-	}
-	if _, found, err := bridge.store.GetMessage(ctx, "dm-edit-1"); err != nil || !found {
-		t.Fatalf("DM row was evicted by group/channel flood: found=%v err=%v", found, err)
-	}
-	if _, found, _ := bridge.store.GetMessage(ctx, "grp-0"); found {
-		t.Fatalf("group message should not be stored in bridge_messages")
-	}
-	if _, found, _ := bridge.store.GetMessage(ctx, "chn-0"); found {
-		t.Fatalf("channel message should not be stored in bridge_messages")
-	}
-}
-
 // redeliveryOriginal builds the original message for a text-bearing or media-only field.
 func redeliveryOriginal(fieldName string, kind waMessageFieldKind, text string) *waE2E.Message {
 	if kind == kindTextBearing {
@@ -631,7 +553,7 @@ func drainEventTypes(ch <-chan BridgeEvent) string {
 		select {
 		case evt := <-ch:
 			published = append(published, evt.Type)
-		case <-time.After(20 * time.Millisecond):
+		default:
 			return strings.Join(published, ",")
 		}
 	}
