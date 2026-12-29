@@ -310,7 +310,9 @@ func TestEventHubHoldsSameEpochResumeAfterDisconnectUntilReady(t *testing.T) {
 
 func TestPreReadyAndCursorRecoveryBoundaries(t *testing.T) {
 	for _, count := range []int{200, 201, 256, 257, 300} {
+		count := count
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			t.Parallel()
 			store, _ := newTestBridgeStore(t)
 			hub := newJournaledHub(t, store)
 			waiting, stop := hub.SubscribeWithCursor(1, "")
@@ -377,7 +379,9 @@ func TestJournalTailAcrossSQLiteReopen(t *testing.T) {
 		{"unbound legacy epoch", false, 0},
 		{"different owner", false, 0},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			path := filepath.Join(t.TempDir(), "bridge.db")
 			open := func() *BridgeStore {
 				db, err := openBridgeSQLite(t.Context(), path)

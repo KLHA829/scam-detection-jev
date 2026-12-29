@@ -661,6 +661,7 @@ func TestMessageInvariantsRedeliveredOriginalNeverUndoesEdit(t *testing.T) {
 		}
 		fieldName, kind := fieldName, kind
 		t.Run(fieldName, func(t *testing.T) {
+			t.Parallel()
 			bridge, err := NewWhatsmeowBridge(ctx, filepath.Join(t.TempDir(), "redeliver.db"), "ERROR")
 			if err != nil {
 				t.Fatalf("NewWhatsmeowBridge: %v", err)
