@@ -194,6 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                     "context_tokens": None if serve._MASK_CFG is None else serve._MASK_CFG.get("context_tokens"),
                     "pii_mask_checkpoint": None if serve._MASK_PATH is None else str(serve._MASK_PATH),
                     "backend": serve._BACKEND,
+                    "name_guard": bool(getattr(serve, "_NAME_GUARD", None) is not None),
                 }
             )
         return payload

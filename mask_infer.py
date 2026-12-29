@@ -454,8 +454,20 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
             "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
         )
     if isinstance(serve._ENCODER, serve._OnnxEncoderAdapter) and isinstance(serve._TOKENIZER, serve._FastTokenizerAdapter):
-        return _model_mask_spans_batch_bio_onnx(texts)
-    return _model_mask_spans_batch_bio_torch(texts)
+        results = _model_mask_spans_batch_bio_onnx(texts)
+    else:
+        results = _model_mask_spans_batch_bio_torch(texts)
+    name_guard = getattr(serve, "_NAME_GUARD", None)
+    if name_guard is not None:
+        with serve._MASK_LOCK:
+            results = name_guard.augment_spans_batch(
+                texts,
+                results,
+                serve._ENCODER,
+                serve._TOKENIZER,
+                device=serve._DEVICE,
+            )
+    return results
 
 
 def model_mask_spans(text: str) -> list[dict]:
