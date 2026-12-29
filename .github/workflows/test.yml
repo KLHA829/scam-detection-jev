@@ -101,27 +101,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pip
-          key: pip-torch-cpu-${{ runner.os }}-py312-${{ hashFiles('requirements.txt', 'requirements-onnx.txt') }}
-          restore-keys: pip-torch-cpu-${{ runner.os }}-py312-
-      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-      - run: python -m pip install -r requirements-onnx.txt
+      # uv downloads and installs from scratch faster than pip installs from a restored
+      # cache, so this job keeps no package cache.
+      - run: python -m pip install uv==0.14.0
+      - run: uv pip install --system --index-url https://download.pytorch.org/whl/cpu torch
+      - run: uv pip install --system -r requirements-onnx.txt
       - name: run torch-backed jevlike tests without silent skips
-        shell: bash
-        run: |
-          python - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.loadTestsFromName("test_jevlike_serve")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.skipped:
-              print("\nSkipped tests are not allowed in python-torch CI:")
-              for test, reason in result.skipped:
-                  print(f"  {test}: {reason}")
-          raise SystemExit(0 if result.wasSuccessful() and len(result.skipped) == 0 else 1)
-          PY
+        run: python scripts/run-torch-tests.py
 
   formal-lean:
     runs-on: ubuntu-latest
@@ -155,9 +141,12 @@ jobs:
         run: bash formal/lean/verify.sh
 
   test-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: windows-latest
     timeout-minutes: 15
-    needs: static-gates
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -168,7 +157,19 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      - run: npm test
+      # The default temp dir is on C:, where each synchronous SQLite commit waits
+      # on slow storage. RUNNER_TEMP is on the same fast drive as the checkout.
+      # Sharded runs cover only the JS half of `npm test`; shard 1 is the shorter one,
+      # so it runs the Python half too.
+      - run: npm test -- --test-shard=${{ matrix.shard }}/2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - if: matrix.shard == 1
+        run: node scripts/run-py-tests.js
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
 
   lint:
     runs-on: ubuntu-latest
@@ -222,18 +223,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: setup-go
         with:
           go-version: '1.26.x'
           check-latest: true
-          cache-dependency-path: wa-bridge/go.sum
+          cache: false
+      # setup-go's built-in cache key is shared with the faster `security` job, which
+      # saves it first without any race or cross-compiled objects. Use a separate key.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-wa-bridge-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('wa-bridge/go.sum') }}
+      # Go drops build cache entries unused for 5 days, judged by the restored mtimes.
+      - name: keep restored Go build cache entries fresh
+        run: |
+          mkdir -p ~/.cache/go-build
+          find ~/.cache/go-build -type f -exec touch {} +
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      # -count=1 keeps the tests running every time instead of reusing a cached pass.
       - name: vet and test wa-bridge
         working-directory: wa-bridge
         run: |
           go vet ./...
-          go test -race ./...
+          go test -race -count=1 ./...
       - name: verify wa-bridge cross-compilation
         run: |
           node scripts/build-wa-bridge.js --goos linux --goarch amd64 --out /tmp/wa-bridge-linux-amd64
