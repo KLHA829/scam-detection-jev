@@ -40,7 +40,7 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 ## Commands
 
 - `node scripts/agent-preflight.js` (`npm run agent:preflight`) — zero-dependency worktree & tool-PATH bootstrapper; run first in a fresh worktree (symlinks `node_modules` from the main checkout instead of slow `npm ci` and resolves `ruff`/`go`/`lake`/`python3`). Also supports `--ruff <args...>` and `--py-test <unittest-targets...>`.
-- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js` (**never** invoke raw `node --test` directly).
+- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js` (**never** invoke raw `node --test` directly). Set `TEST_CONCURRENCY=1` (or `2`) when running multiple local agents concurrently on shared CPU/RAM.
 - `npm run verify` — **single-pass pre-PR gate with coverage** (`node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm run test:coverage`). **Never** run both `npm run check` and `npm run test:coverage` on unchanged code (both run the entire test suite).
 - `npm run test:coverage` — `npm test` plus JS coverage; CI fails when lines/branches/functions drop below the floors in `scripts/check-coverage.js`.
 - `npm run check` — single offline gate without coverage (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
