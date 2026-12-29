@@ -168,12 +168,21 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      - run: npm test
-        env:
-          # The default temp dir is on C:, where each synchronous SQLite commit waits
-          # on slow storage. RUNNER_TEMP is on the same fast drive as the checkout.
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+      # `npm test` runs these two suites one after the other. `--test-shard=1/1` selects
+      # every JS test but makes the launcher skip its Python half, which runs alongside.
+      # The default temp dir is on C:, where each synchronous SQLite commit waits
+      # on slow storage. RUNNER_TEMP is on the same fast drive as the checkout.
+      - parallel:
+          - name: JS tests
+            run: npm test -- --test-shard=1/1
+            env:
+              TEMP: ${{ runner.temp }}
+              TMP: ${{ runner.temp }}
+          - name: Python tests
+            run: node scripts/run-py-tests.js
+            env:
+              TEMP: ${{ runner.temp }}
+              TMP: ${{ runner.temp }}
 
   lint:
     runs-on: ubuntu-latest
