@@ -158,6 +158,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     needs: static-gates
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -168,21 +172,19 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci
-      # `npm test` runs these two suites one after the other. `--test-shard=1/1` selects
-      # every JS test but makes the launcher skip its Python half, which runs alongside.
       # The default temp dir is on C:, where each synchronous SQLite commit waits
       # on slow storage. RUNNER_TEMP is on the same fast drive as the checkout.
-      - parallel:
-          - name: JS tests
-            run: npm test -- --test-shard=1/1
-            env:
-              TEMP: ${{ runner.temp }}
-              TMP: ${{ runner.temp }}
-          - name: Python tests
-            run: node scripts/run-py-tests.js
-            env:
-              TEMP: ${{ runner.temp }}
-              TMP: ${{ runner.temp }}
+      # Sharded runs cover only the JS half of `npm test`; shard 1 is the shorter one,
+      # so it runs the Python half too.
+      - run: npm test -- --test-shard=${{ matrix.shard }}/2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - if: matrix.shard == 1
+        run: node scripts/run-py-tests.js
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
 
   lint:
     runs-on: ubuntu-latest
