@@ -108,21 +108,52 @@ def _add_utf16_name_spans(
     proposals: list[tuple[int, int]],
     bounds: list[int],
 ) -> list[dict]:
-    out = list(spans)
-    for a, b in proposals:
-        changes: list[list[int]] = []
-        for idx in range(a, b):
+    if not proposals:
+        return sorted(spans, key=lambda item: (item["start"], item["end"]))
+
+    existing_other = [s for s in spans if s.get("label") != "name"]
+    existing_name = [dict(s) for s in spans if s.get("label") == "name"]
+
+    length = len(text)
+    other_covered = [False] * length
+    if existing_other:
+        for idx in range(length):
             pos = bounds[idx]
-            if any(s["start"] <= pos < s["end"] for s in out):
-                continue
-            if changes and changes[-1][1] == idx:
-                changes[-1][1] = idx + 1
-            else:
-                changes.append([idx, idx + 1])
-        for s_i, e_i in changes:
-            if text[s_i:e_i].strip():
-                out.append({"start": bounds[s_i], "end": bounds[e_i], "label": "name"})
-    return sorted(out, key=lambda item: (item["start"], item["end"]))
+            if any(s["start"] <= pos < s["end"] for s in existing_other):
+                other_covered[idx] = True
+
+    accepted = [False] * length
+    for a, b in proposals:
+        for idx in range(max(0, a), min(length, b)):
+            if not other_covered[idx]:
+                accepted[idx] = True
+
+    new_name_spans: list[dict] = []
+    idx = 0
+    while idx < length:
+        if not accepted[idx]:
+            idx += 1
+            continue
+        start_i = idx
+        while idx < length and accepted[idx]:
+            idx += 1
+        end_i = idx
+        while start_i < end_i and text[start_i].isspace():
+            start_i += 1
+        while end_i > start_i and text[end_i - 1].isspace():
+            end_i -= 1
+        if start_i < end_i:
+            new_name_spans.append({"start": bounds[start_i], "end": bounds[end_i], "label": "name"})
+
+    merged_name: list[dict] = []
+    for span in sorted(existing_name + new_name_spans, key=lambda item: (item["start"], item["end"])):
+        if merged_name and span["start"] <= merged_name[-1]["end"]:
+            if span["end"] > merged_name[-1]["end"]:
+                merged_name[-1]["end"] = span["end"]
+        else:
+            merged_name.append({"start": span["start"], "end": span["end"], "label": "name"})
+
+    return sorted(existing_other + merged_name, key=lambda item: (item["start"], item["end"]))
 
 
 def _resolve_special_token_ids(tokenizer) -> tuple[int, int, int, int]:

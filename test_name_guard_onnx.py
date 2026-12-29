@@ -182,6 +182,46 @@ class TestNameGuardOnnx(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     mask_runtime._load_optional_name_guard(jevlike_serve, 1)
 
+    def test_span_coalescing_and_whitespace_trimming(self) -> None:
+        # Overlapping 2-char and 3-char proposals coalesce into a single span.
+        text_zh = "找陳大文幫手"
+        bounds_zh = name_guard_onnx._utf16_bounds(text_zh)
+        merged_zh = name_guard_onnx._add_utf16_name_spans(text_zh, [], [(1, 3), (1, 4)], bounds_zh)
+        self.assertEqual(merged_zh, [{"start": 1, "end": 4, "label": "name"}])
+
+        # Partial existing name span merges cleanly with full accepted name without a leading-space split span.
+        text_en = "Contact Jason Wong now"
+        bounds_en = name_guard_onnx._utf16_bounds(text_en)
+        existing_en = [{"start": 8, "end": 13, "label": "name"}]  # "Jason"
+        merged_en = name_guard_onnx._add_utf16_name_spans(text_en, existing_en, [(8, 18)], bounds_en)
+        self.assertEqual(merged_en, [{"start": 8, "end": 18, "label": "name"}])
+
+        # Remainder bordering a non-name span trims leading whitespace.
+        text_mix = "12345678 Wong"
+        bounds_mix = name_guard_onnx._utf16_bounds(text_mix)
+        existing_mix = [{"start": 0, "end": 8, "label": "phone"}]
+        merged_mix = name_guard_onnx._add_utf16_name_spans(text_mix, existing_mix, [(0, 13)], bounds_mix)
+        self.assertEqual(
+            merged_mix,
+            [
+                {"start": 0, "end": 8, "label": "phone"},
+                {"start": 9, "end": 13, "label": "name"},
+            ],
+        )
+
+    def test_load_optional_name_guard_encoder_compatibility(self) -> None:
+        class _IncompatibleOnnxEncoder:
+            session = object()
+            feature_mode = "last"
+            feature_layers = 1
+
+        with mock.patch.object(jevlike_serve, "_ENCODER", _IncompatibleOnnxEncoder()):
+            with mock.patch.dict(os.environ, {"JEVLIKE_NAME_GUARD_ENABLED": "auto"}, clear=True):
+                self.assertIsNone(mask_runtime._load_optional_name_guard(jevlike_serve, 1))
+            with mock.patch.dict(os.environ, {"JEVLIKE_NAME_GUARD_ENABLED": "true"}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    mask_runtime._load_optional_name_guard(jevlike_serve, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

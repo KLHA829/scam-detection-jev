@@ -696,14 +696,29 @@ def load_runtime() -> None:
 
 
 def _load_optional_name_guard(serve, threads: int):
-    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX, load_name_guard_onnx
-
     mode = serve.resolve_name_guard_mode()
     if mode == "false":
         return None
+
+    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX, _NAME_GUARD_LAYERS, load_name_guard_onnx
+
     onnx_path, is_explicit = serve.resolve_name_guard_onnx_path()
     threshold = serve.resolve_name_guard_threshold()
     required = mode == "true" or is_explicit
+
+    encoder = getattr(serve, "_ENCODER", None)
+    if encoder is not None and hasattr(encoder, "session") and hasattr(encoder, "feature_mode"):
+        feat_mode = getattr(encoder, "feature_mode", None)
+        feat_layers = int(getattr(encoder, "feature_layers", 0) or 0)
+        if feat_mode != "concat" or feat_layers != _NAME_GUARD_LAYERS:
+            msg = (
+                "V12.2 name guard requires a 4-layer concat ONNX encoder "
+                f"(got feature_mode={feat_mode!r}, feature_layers={feat_layers!r})"
+            )
+            if required:
+                raise RuntimeError(msg)
+            print(f"[WARN] {msg}; skipping V12.2 name guard ONNX head", file=sys.stderr, flush=True)
+            return None
 
     if not onnx_path.is_file():
         if required:
