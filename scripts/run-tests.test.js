@@ -2,7 +2,7 @@
 
 const { it } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -156,44 +156,62 @@ it('does not recurse into subtrees for shallow unmatched globs', () => {
   }
 });
 
-it('preserves Node exit semantics across relative, absolute, brace, negated, globstar, and flag-targeted runs', () => {
+it('preserves Node exit semantics across relative, absolute, brace, negated, globstar, and flag-targeted runs', async () => {
   const runLauncher = (args) =>
-    spawnSync(process.execPath, ['scripts/run-tests.js', ...args], {
-      encoding: 'utf8',
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['scripts/run-tests.js', ...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
     });
 
   // Plain-path targeted checks work across all supported Node versions (including Node 20).
-  assert.equal(runLauncher(['./scripts/build-wa-bridge.test.js']).status, 0);
-  assert.equal(runLauncher([path.resolve('scripts/build-wa-bridge.test.js')]).status, 0);
-  assert.equal(runLauncher(['--test-only', 'scripts/build-wa-bridge.test.js']).status, 0);
+  /** @type {Array<[string[], number]>} */
+  const cases = [
+    [['./scripts/build-wa-bridge.test.js'], 0],
+    [[path.resolve('scripts/build-wa-bridge.test.js')], 0],
+    [['--test-only', 'scripts/build-wa-bridge.test.js'], 0],
+  ];
 
   // Glob selectors in `node --test` require Node >= 22 (fs.globSync).
-  if (typeof fs.globSync !== 'function') return;
-
-  assert.equal(runLauncher(['./scripts/build-wa-bridge.test.*']).status, 0);
-  assert.equal(runLauncher([path.resolve('scripts/build-wa-bridge.test.*')]).status, 0);
-  assert.equal(runLauncher([path.resolve('scripts/does-not-exist-*.test.js')]).status, 1);
-  assert.equal(runLauncher(['scripts/{build-wa-bridge,missing}.test.js']).status, 0);
-  assert.equal(runLauncher(['scripts/[!x]uild-wa-bridge.test.js']).status, 0);
-  assert.equal(runLauncher(['--test-only', 'scripts/[!x]uild-wa-bridge.test.js']).status, 0);
-  assert.equal(runLauncher(['scripts/**/tests.test.js']).status, 1);
-  assert.equal(
-    runLauncher(['--test-only', 'scripts/build-wa-bridge.test.js', 'scripts/missing*.test.js']).status,
-    0,
-  );
-  assert.equal(runLauncher(['--test-only', 'scripts/missing*.test.js']).status, 1);
+  if (typeof fs.globSync === 'function') {
+    cases.push(
+      [['./scripts/build-wa-bridge.test.*'], 0],
+      [[path.resolve('scripts/build-wa-bridge.test.*')], 0],
+      [[path.resolve('scripts/does-not-exist-*.test.js')], 1],
+      [['scripts/{build-wa-bridge,missing}.test.js'], 0],
+      [['scripts/[!x]uild-wa-bridge.test.js'], 0],
+      [['--test-only', 'scripts/[!x]uild-wa-bridge.test.js'], 0],
+      [['scripts/**/tests.test.js'], 1],
+      [['--test-only', 'scripts/build-wa-bridge.test.js', 'scripts/missing*.test.js'], 0],
+      [['--test-only', 'scripts/missing*.test.js'], 1],
+    );
+  }
 
   // --test-rerun-failures requires Node >= 24.
-  if (Number(process.versions.node.split('.')[0]) >= 24) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-tests-rerun-'));
-    try {
-      const stateFile = path.join(tmpDir, 'rerun-state.json');
+  let tmpDir = null;
+  if (typeof fs.globSync === 'function' && Number(process.versions.node.split('.')[0]) >= 24) {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-tests-rerun-'));
+    const stateFile = path.join(tmpDir, 'rerun-state.json');
+    cases.push([['--test-rerun-failures', stateFile, 'scripts/does-not-exist-*.test.js'], 1]);
+  }
+
+  try {
+    const results = await Promise.all(cases.map(([args]) => runLauncher(args)));
+    for (let i = 0; i < cases.length; i += 1) {
+      const [args, expected] = cases[i];
       assert.equal(
-        runLauncher(['--test-rerun-failures', stateFile, 'scripts/does-not-exist-*.test.js']).status,
-        1,
+        results[i].status,
+        expected,
+        `args=${JSON.stringify(args)}\n${results[i].stdout}${results[i].stderr}`,
       );
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  } finally {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
