@@ -39,9 +39,13 @@ if (!python) {
   process.exit(1);
 }
 
-const child = spawn(python, ['-m', 'unittest', 'test_jevlike_serve.py', 'scripts/test_run_torch_tests.py'], {
-  stdio: 'inherit',
-});
+const child = spawn(
+  python,
+  ['-m', 'unittest', 'test_jevlike_serve.py', 'test_name_guard_onnx.py', 'scripts/test_run_torch_tests.py'],
+  {
+    stdio: 'inherit',
+  }
+);
 
 /** @param {NodeJS.Signals} signal */
 function forwardSignal(signal) {
