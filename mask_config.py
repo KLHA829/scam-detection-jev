@@ -220,6 +220,57 @@ def resolve_bio_window_fusion(head=None) -> str:
     return mode
 
 
+_NAME_GUARD_MODES = frozenset({"auto", "true", "false"})
+
+
+def resolve_name_guard_mode() -> str:
+    raw = env_str("JEVLIKE_NAME_GUARD_ENABLED", "auto").lower()
+    if raw in {"1", "yes", "on", "true"}:
+        return "true"
+    if raw in {"0", "no", "off", "false"}:
+        return "false"
+    if raw == "auto":
+        return "auto"
+    raise ValueError(
+        f"JEVLIKE_NAME_GUARD_ENABLED 必須係 auto、true 或 false（收到 {raw!r}）。\n"
+        f"JEVLIKE_NAME_GUARD_ENABLED must be auto, true, or false (got {raw!r})."
+    )
+
+
+def resolve_name_guard_onnx_path() -> tuple[Path, bool]:
+    """Return (path, is_explicit) for the V12.2 bilingual name guard ONNX asset."""
+    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX
+
+    spec = env_str("JEVLIKE_NAME_GUARD_ONNX", "")
+    if spec:
+        path = Path(spec).expanduser()
+        if not path.is_absolute():
+            path = ROOT / path
+        return path, True
+    return DEFAULT_NAME_GUARD_ONNX, False
+
+
+def resolve_name_guard_threshold() -> float:
+    from name_guard_onnx import DEFAULT_NAME_GUARD_THRESHOLD
+
+    raw = env_str("JEVLIKE_NAME_GUARD_THRESHOLD", "")
+    if not raw:
+        return DEFAULT_NAME_GUARD_THRESHOLD
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_NAME_GUARD_THRESHOLD 必須係 0 至 1 之間嘅數值（收到 {raw!r}）。\n"
+            f"JEVLIKE_NAME_GUARD_THRESHOLD must be a number strictly between 0 and 1 (got {raw!r})."
+        ) from exc
+    if not (0.0 < value < 1.0):
+        raise ValueError(
+            f"JEVLIKE_NAME_GUARD_THRESHOLD 必須係 0 至 1 之間嘅數值（收到 {raw!r}）。\n"
+            f"JEVLIKE_NAME_GUARD_THRESHOLD must be a number strictly between 0 and 1 (got {raw!r})."
+        )
+    return value
+
+
 def validate_mask_env_config() -> None:
     context_tokens = env_str("JEVLIKE_CONTEXT_TOKENS", "")
     if context_tokens:
@@ -238,6 +289,8 @@ def validate_mask_env_config() -> None:
             f"JEVLIKE_WINDOW_FUSION 必須係 {allowed} 之一（收到 {window_fusion!r}）。\n"
             f"JEVLIKE_WINDOW_FUSION must be one of {allowed} (got {window_fusion!r})."
         )
+    resolve_name_guard_mode()
+    resolve_name_guard_threshold()
 
 def _normalize_bind_host(host: str) -> str:
     h = str(host or "").strip()

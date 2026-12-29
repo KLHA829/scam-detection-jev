@@ -286,6 +286,9 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | `JEVLIKE_MASK_NORMALIZATION` | Checkpoint `normalization` | Overrides BIO text normalization (`none`, `nfkc_zw_ws`, `nfkc_zw_ws_emoji`); emoji mode also strips decorative emoji and CJK inner whitespace noise. |
 | `JEVLIKE_WINDOW_FUSION` | Checkpoint `window_fusion` (or `union`) | Overrides overlapping sliding-window fusion (`union` or `center_logit` in the typed BIO decoder). |
 | `JEVLIKE_CONTEXT_TOKENS` | Checkpoint `context_tokens` (or `96`) | Overrides tokenizer window size (minimum 8) for the mask worker. |
+| `JEVLIKE_NAME_GUARD_ENABLED` | `auto` | V12.2 bilingual context-only ONNX name guard (`auto` loads automatically when `models/jevlike_pii_name_guard_v122.onnx` is present; `true` requires it and fails closed if missing; `false` disables it). |
+| `JEVLIKE_NAME_GUARD_ONNX` | `models/jevlike_pii_name_guard_v122.onnx` | Path override for the V12.2 name guard ONNX head (downloaded and SHA-256 verified by `scripts/download_pii_mask_ckpt.sh`). |
+| `JEVLIKE_NAME_GUARD_THRESHOLD` | `0.98` | Probability threshold strictly between `0` and `1` for the V12.2 name guard ONNX head. |
 | `HEURISTIC_ENABLED` | `true` | Enables structural link rules and curated blocklist matching; matches still require mask → LLM confirmation. |
 | `BLOCK_ENABLED` | `true` | Enables malicious-host auto-block of unsaved contacts, not model-based blocking. Set it to `0`, `false`, `off`, `no` or `disabled` to turn it off. The same values turn off `HEURISTIC_ENABLED`, `PITCH_LABEL_ENABLED`, `CONTEXT_LLM_ENABLED` and `LLM_REVIEW_ENABLED`. |
 | `MALICIOUS_HOSTS_PATH` | `data/malicious-hosts.json` in the repo | Maintained host list override. |
