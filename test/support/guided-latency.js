@@ -9,12 +9,14 @@ const { stripBotPrefix } = require('../../lib/core/bot-message');
 const { createActionPacer } = require('../../lib/core/action-pacer');
 const { createReviewQueue } = require('../../lib/store/review-queue');
 
-async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } = {}) {
+async function measureGuidedLatency({ stage = 'mask', fails = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guided-latency-'));
   const events = [];
   let pending = false;
   let started;
   const ready = new Promise((resolve) => { started = resolve; });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
   let archiveLatency;
   let archivedWhilePending;
   let bStarted;
@@ -26,7 +28,7 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
     pending = true;
     events.push('explanation');
     started();
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await gate;
     pending = false;
     if (fails) throw new Error('explanation unavailable');
   }
@@ -49,6 +51,7 @@ async function measureGuidedLatency(delayMs, { stage = 'mask', fails = false } =
         events.push(`${chat.name}:archive`);
         archiveLatency = performance.now() - bStarted;
         archivedWhilePending = pending;
+        if (chat.name === 'B') release();
       },
     },
     pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),

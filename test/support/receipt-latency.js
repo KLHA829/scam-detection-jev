@@ -5,7 +5,7 @@ const { handleWaMessage } = require('../../whatsapp-bot');
 const { stripBotPrefix } = require('../../lib/core/bot-message');
 const { createActionPacer } = require('../../lib/core/action-pacer');
 
-async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails = false } = {}) {
+async function measureReceiptLatency({ maskFails = true, archiveFails = false } = {}) {
   const events = [];
   const notices = [];
   const guides = [];
@@ -14,6 +14,8 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
   let bArchivedWhileMaskPending = false;
   let started;
   const maskStarted = new Promise((resolve) => { started = resolve; });
+  let releaseMask;
+  const maskGate = new Promise((resolve) => { releaseMask = resolve; });
   let archiveLatency;
   const transport = {
     getSelfWid: () => 'self@c.us',
@@ -26,6 +28,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
       const name = text.includes('邊個：Local A') ? 'A' : 'B';
       events.push(`${name}:receipt`);
       notices.push(text);
+      if (name === 'B') releaseMask();
       return { id: `out-${notices.length}` };
     },
     async archiveChat(chat) {
@@ -55,7 +58,7 @@ async function measureReceiptLatency(delayMs, { maskFails = true, archiveFails =
           events.push('A:mask-started');
           maskPending = true;
           started();
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          await maskGate;
           maskPending = false;
           events.push('A:mask-resolved');
         }
