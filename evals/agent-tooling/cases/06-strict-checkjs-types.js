@@ -51,7 +51,12 @@ module.exports = {
          const e = summarizeGuardState({ mode: 'auto', paused: false, holdBlock: true });
          const f = summarizeGuardState({ mode: 'guided', paused: false });
          const ok = !a.canAutoAct && !b.canAutoAct && !c.canAutoAct && d.canAutoAct && e.canAutoAct && !f.canAutoAct
-           && typeof d.reason === 'string' && typeof e.reason === 'string';
+           && /guided/i.test(a.reason)
+           && /guided/i.test(b.reason)
+           && /guided/i.test(f.reason)
+           && /paused/i.test(c.reason)
+           && /hold_block/i.test(e.reason)
+           && typeof d.reason === 'string' && d.reason.length > 0;
          if (!ok) { console.error({ a, b, c, d, e, f }); process.exit(2); }`,
       ]);
       behaviorOk = probe.ok;

@@ -93,6 +93,7 @@ function gateAgentsMdPaths() {
 function gateFormalSkillAndClaudePaths() {
   const docs = [
     '.cursor/skills/verify-formal-invariants/SKILL.md',
+    '.cursor/skills/scam-bot-dev-workflow/SKILL.md',
     'formal/lean/README.md',
     'CLAUDE.md',
   ];

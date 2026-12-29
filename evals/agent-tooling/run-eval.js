@@ -12,7 +12,21 @@ const EVAL_ROOT = __dirname;
 const CONFIG_PATH = path.join(EVAL_ROOT, 'config.json');
 const CASES_DIR = path.join(EVAL_ROOT, 'cases');
 
+/**
+ * @param {string[]} argv
+ */
 function parseArgs(argv) {
+  /** @type {{
+   *   profile: string | null,
+   *   model: string | null,
+   *   cases: string[],
+   *   concurrency: number | null,
+   *   timeoutMs: number | null,
+   *   compare: string | null,
+   *   out: string | null,
+   *   keepSandboxes: boolean,
+   *   list: boolean,
+   * }} */
   const opts = {
     profile: null,
     model: null,

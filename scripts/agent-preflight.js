@@ -38,14 +38,13 @@ function isExecutable(p) {
 }
 
 /**
- * Search PATH first, then known fallback directories on Linux/macOS/Windows.
+ * Search ONLY the explicit directory list (without scanning host PATH first).
+ * Used for virtualenv interpreters so a system python3 on PATH does not shadow a torch venv.
  * @param {string[]} names
- * @param {string[]} extraDirs
+ * @param {string[]} dirs
  * @returns {string | null}
  */
-function findTool(names, extraDirs = []) {
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const dirs = [...pathDirs, ...extraDirs];
+function findToolInDirs(names, dirs) {
   for (const dir of dirs) {
     for (const name of names) {
       const candidate = path.join(dir, name);
@@ -53,6 +52,17 @@ function findTool(names, extraDirs = []) {
     }
   }
   return null;
+}
+
+/**
+ * Search PATH first, then known fallback directories on Linux/macOS/Windows.
+ * @param {string[]} names
+ * @param {string[]} extraDirs
+ * @returns {string | null}
+ */
+function findTool(names, extraDirs = []) {
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  return findToolInDirs(names, [...pathDirs, ...extraDirs]);
 }
 
 /**
@@ -145,7 +155,7 @@ function discoverTools() {
       isWin ? ['python.exe', 'python3.exe'] : ['python3', 'python'],
       [localBin, '/usr/bin', '/usr/local/bin'],
     ),
-    torchPython: findTool(
+    torchPython: findToolInDirs(
       isWin ? ['python.exe'] : ['python', 'python3'],
       [labVenvBin, winLabVenv, openCodeVenvBin],
     ),
@@ -182,7 +192,7 @@ function main() {
   const pyTestIdx = argv.indexOf('--py-test');
   if (pyTestIdx !== -1) {
     const tools = discoverTools();
-    const py = tools.python || tools.torchPython;
+    const py = tools.torchPython || tools.python;
     if (!py) {
       console.error('agent-preflight: python3 executable not found');
       process.exit(127);
@@ -225,6 +235,7 @@ if (require.main === module) {
 
 module.exports = {
   findTool,
+  findToolInDirs,
   findMainNodeModules,
   ensureNodeModules,
   discoverTools,

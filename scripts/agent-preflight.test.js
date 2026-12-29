@@ -64,5 +64,17 @@ describe('scripts/agent-preflight.js', () => {
     const parsed = JSON.parse(jsonRes.stdout);
     assert.equal(parsed.nodeModules.status, 'present');
     assert.ok(parsed.tools.node);
+    // torchPython must only point to a virtualenv dir (never shadowed by system PATH python)
+    if (parsed.tools.torchPython) {
+      assert.match(parsed.tools.torchPython, /venv/i);
+    }
+
+    const pyRes = spawnSync(
+      process.execPath,
+      ['scripts/agent-preflight.js', '--py-test', 'test_url_parity_invariants'],
+      { cwd: root, encoding: 'utf8' },
+    );
+    assert.equal(pyRes.status, 0, `${pyRes.stdout}\n${pyRes.stderr}`);
+    assert.match(`${pyRes.stdout}\n${pyRes.stderr}`, /OK/);
   });
 });

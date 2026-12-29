@@ -138,21 +138,24 @@ function loadProviderConfig(providerConfigPath) {
  *   caseDef: any,
  *   profile: ReturnType<typeof loadProfile>,
  *   providerConfigPath: string,
+ *   repoRoot?: string,
  * }} opts
  */
-function createSandbox({ caseDef, profile, providerConfigPath }) {
+function createSandbox({ caseDef, profile, providerConfigPath, repoRoot = REPO_ROOT }) {
   const suffix = crypto.randomBytes(4).toString('hex');
   const rootDir = path.join(os.tmpdir(), `scam-eval-${caseDef.id}-${suffix}`);
   const workspaceDir = path.join(rootDir, 'workspace');
   const configDir = path.join(rootDir, 'opencode-cfg');
 
-  fs.mkdirSync(rootDir, { recursive: true });
-  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(rootDir, 0o700);
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(configDir, 0o700);
 
   // Fast local git clone with full commit history (zero interference with main repo)
   const clone = spawnSync(
     'git',
-    ['clone', '--local', '--no-hardlinks', '--quiet', REPO_ROOT, workspaceDir],
+    ['clone', '--local', '--no-hardlinks', '--quiet', repoRoot, workspaceDir],
     { encoding: 'utf8' },
   );
   if (clone.status !== 0) {
@@ -189,13 +192,13 @@ function createSandbox({ caseDef, profile, providerConfigPath }) {
   }
 
   // Link node_modules unless the case intentionally simulates a fresh worktree without node_modules
-  const mainNodeModules = path.join(REPO_ROOT, 'node_modules');
+  const mainNodeModules = path.join(repoRoot, 'node_modules');
   if (!caseDef.omitNodeModules && fs.existsSync(mainNodeModules)) {
     fs.symlinkSync(mainNodeModules, path.join(workspaceDir, 'node_modules'));
   }
 
   // Link formal/lean/.lake build cache so Lean verification runs in seconds
-  const mainLakeCache = path.join(REPO_ROOT, 'formal/lean/.lake');
+  const mainLakeCache = path.join(repoRoot, 'formal/lean/.lake');
   const sandboxLake = path.join(workspaceDir, 'formal/lean/.lake');
   if (fs.existsSync(mainLakeCache) && !fs.existsSync(sandboxLake)) {
     fs.symlinkSync(mainLakeCache, sandboxLake);
@@ -230,11 +233,13 @@ function createSandbox({ caseDef, profile, providerConfigPath }) {
     },
     provider: loadProviderConfig(providerConfigPath),
   };
+  const opencodeJsonPath = path.join(configDir, 'opencode.json');
   fs.writeFileSync(
-    path.join(configDir, 'opencode.json'),
+    opencodeJsonPath,
     `${JSON.stringify(opencodeConfig, null, 2)}\n`,
-    'utf8',
+    { encoding: 'utf8', mode: 0o600 },
   );
+  fs.chmodSync(opencodeJsonPath, 0o600);
 
   // Build isolated environment for the agent run
   /** @type {NodeJS.ProcessEnv} */
