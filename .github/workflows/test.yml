@@ -101,27 +101,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pip
-          key: pip-torch-cpu-${{ runner.os }}-py312-${{ hashFiles('requirements.txt', 'requirements-onnx.txt') }}
-          restore-keys: pip-torch-cpu-${{ runner.os }}-py312-
-      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-      - run: python -m pip install -r requirements-onnx.txt
+      # uv downloads and installs from scratch faster than pip installs from a restored
+      # cache, so this job keeps no package cache.
+      - run: python -m pip install uv==0.14.0
+      - run: uv pip install --system --index-url https://download.pytorch.org/whl/cpu torch
+      - run: uv pip install --system -r requirements-onnx.txt
       - name: run torch-backed jevlike tests without silent skips
-        shell: bash
-        run: |
-          python - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.loadTestsFromName("test_jevlike_serve")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.skipped:
-              print("\nSkipped tests are not allowed in python-torch CI:")
-              for test, reason in result.skipped:
-                  print(f"  {test}: {reason}")
-          raise SystemExit(0 if result.wasSuccessful() and len(result.skipped) == 0 else 1)
-          PY
+        run: python scripts/run-torch-tests.py
 
   formal-lean:
     runs-on: ubuntu-latest
