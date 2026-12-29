@@ -435,6 +435,29 @@ function isTargetedJsRun(cliArgs) {
   return false;
 }
 
+/**
+ * Resolve optional `--test-concurrency=<N>` from `TEST_CONCURRENCY` when the
+ * caller has not already passed `--test-concurrency` on the CLI.
+ * Rejects non-positive / non-integer values instead of silently ignoring them.
+ * @param {string[]} cliArgs
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string[]}
+ */
+function resolveTestConcurrencyArgs(cliArgs, env = process.env) {
+  for (const arg of cliArgs) {
+    if (arg === '--') break;
+    if (arg === '--test-concurrency' || arg.startsWith('--test-concurrency=')) {
+      return [];
+    }
+  }
+  const raw = env && typeof env.TEST_CONCURRENCY === 'string' ? env.TEST_CONCURRENCY.trim() : '';
+  if (!raw) return [];
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`TEST_CONCURRENCY must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return [`--test-concurrency=${raw}`];
+}
+
 function main() {
   const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
   for (const key of UNSET_ENV) delete env[key];
@@ -444,9 +467,17 @@ function main() {
     console.error('[INFO] ignoring --env-file/--env-file-if-exists: test env isolation clears those variables');
   }
 
+  let concurrencyArgs;
+  try {
+    concurrencyArgs = resolveTestConcurrencyArgs(cliArgs, env);
+  } catch (err) {
+    console.error(`[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
   const jsRun = spawnSync(
     process.execPath,
-    ['--require', './scripts/block-log-test-setup.js', '--test', ...cliArgs],
+    ['--require', './scripts/block-log-test-setup.js', '--test', ...concurrencyArgs, ...cliArgs],
     { stdio: 'inherit', env }
   );
   if (jsRun.error) {
@@ -481,4 +512,10 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { isTargetedJsRun, stripEnvFileArgs, positionalArgs, targetExists };
+module.exports = {
+  isTargetedJsRun,
+  stripEnvFileArgs,
+  positionalArgs,
+  targetExists,
+  resolveTestConcurrencyArgs,
+};
