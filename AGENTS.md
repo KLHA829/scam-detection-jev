@@ -38,7 +38,7 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 
 ## Commands
 
-- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`.
+- `npm test` — offline JS + Python suite (stub worker, no WhatsApp/encoder); `npm test -- <test-file>` runs targeted JS tests with isolated env and `block-log-test-setup.js`. Set `TEST_CONCURRENCY=1` (or `2`) when running multiple local agents concurrently on shared CPU/RAM.
 - `npm run test:coverage` — `npm test` plus JS coverage; CI fails when lines/branches/functions drop below the floors in `scripts/check-coverage.js`.
 - `npm run check` — single offline gate (`ci-static-gates` + `lint` + `typecheck` + `npm test`).
 - `npm run lint`, `ruff check .`, `npm run typecheck` — JS/Python lint and JS typecheck.
