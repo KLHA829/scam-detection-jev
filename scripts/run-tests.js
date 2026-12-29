@@ -8,7 +8,7 @@
  * and Linux/macOS run the exact same command.
  */
 
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -458,7 +458,43 @@ function resolveTestConcurrencyArgs(cliArgs, env = process.env) {
   return [`--test-concurrency=${raw}`];
 }
 
-function main() {
+/**
+ * Spawn a child process asynchronously and resolve when it exits or errors.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ env: NodeJS.ProcessEnv, captureOutput: boolean }} opts
+ * @returns {{ child: import('child_process').ChildProcess, done: Promise<{ status: number | null, error: Error | null, stdout: string, stderr: string }>, isDone: () => boolean }}
+ */
+function startChild(command, args, opts) {
+  const child = spawn(command, args, {
+    stdio: opts.captureOutput ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    env: opts.env,
+  });
+  let stdout = '';
+  let stderr = '';
+  let finished = false;
+  if (opts.captureOutput) {
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk;
+    });
+  }
+  const done = new Promise((resolve) => {
+    child.once('error', (error) => {
+      finished = true;
+      resolve({ status: null, error, stdout, stderr });
+    });
+    child.once('close', (status) => {
+      finished = true;
+      resolve({ status, error: null, stdout, stderr });
+    });
+  });
+  return { child, done, isDone: () => finished };
+}
+
+async function main() {
   const env = { ...process.env, LLM_REVIEW_COOLDOWN_MS: '0' };
   for (const key of UNSET_ENV) delete env[key];
 
@@ -475,19 +511,16 @@ function main() {
     process.exit(1);
   }
 
-  const jsRun = spawnSync(
-    process.execPath,
-    ['--require', './scripts/block-log-test-setup.js', '--test', ...concurrencyArgs, ...cliArgs],
-    { stdio: 'inherit', env }
-  );
-  if (jsRun.error) {
-    console.error(`[ERROR] failed to run JS tests: ${jsRun.error.message}`);
-    process.exit(1);
-  }
-  if (jsRun.status !== 0) {
-    process.exit(jsRun.status === null ? 1 : jsRun.status);
-  }
+  const jsArgs = ['--require', './scripts/block-log-test-setup.js', '--test', ...concurrencyArgs, ...cliArgs];
   if (isTargetedJsRun(cliArgs)) {
+    const jsRun = spawnSync(process.execPath, jsArgs, { stdio: 'inherit', env });
+    if (jsRun.error) {
+      console.error(`[ERROR] failed to run JS tests: ${jsRun.error.message}`);
+      process.exit(1);
+    }
+    if (jsRun.status !== 0) {
+      process.exit(jsRun.status === null ? 1 : jsRun.status);
+    }
     const targets = positionalArgs(cliArgs);
     if (targets.length > 0 && !targets.some(targetExists)) {
       console.error(`[ERROR] targeted test selector matched no files: ${targets.join(', ')}`);
@@ -496,20 +529,45 @@ function main() {
     process.exit(0);
   }
 
-  const pyRun = spawnSync(process.execPath, ['scripts/run-py-tests.js'], {
-    stdio: 'inherit',
-    env,
-  });
-  if (pyRun.error) {
-    console.error(`[ERROR] failed to run Python tests: ${pyRun.error.message}`);
-    process.exit(1);
+  // Full suite: run JS and Python suites concurrently. Stream JS directly and
+  // buffer Python output so reporter streams (e.g. dot/tap) never interleave.
+  const jsProc = startChild(process.execPath, jsArgs, { env, captureOutput: false });
+  const pyProc = startChild(process.execPath, ['scripts/run-py-tests.js'], { env, captureOutput: true });
+
+  const jsResult = await jsProc.done;
+  if (jsResult.error || jsResult.status !== 0) {
+    if (!pyProc.isDone()) {
+      pyProc.child.kill();
+      await pyProc.done;
+    }
+    if (jsResult.error) {
+      console.error(`[ERROR] failed to run JS tests: ${jsResult.error.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = jsResult.status === null ? 1 : jsResult.status;
+    return;
   }
 
-  process.exit(pyRun.status === null ? 1 : pyRun.status);
+  const pyResult = await pyProc.done;
+  if (pyResult.stdout) process.stdout.write(pyResult.stdout);
+  if (pyResult.stderr) process.stderr.write(pyResult.stderr);
+  if (pyResult.error) {
+    console.error(`[ERROR] failed to run Python tests: ${pyResult.error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // Use exitCode rather than process.exit() so buffered Python output flushes
+  // completely when stdout/stderr is piped.
+  process.exitCode = pyResult.status === null ? 1 : pyResult.status;
 }
 
 if (require.main === module) {
-  main();
+  main().catch((err) => {
+    console.error(`[ERROR] test runner failed: ${err && err.message ? err.message : err}`);
+    process.exitCode = 1;
+  });
 }
 
 module.exports = {
@@ -518,4 +576,5 @@ module.exports = {
   positionalArgs,
   targetExists,
   resolveTestConcurrencyArgs,
+  startChild,
 };
