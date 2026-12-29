@@ -1131,7 +1131,7 @@ class UnloadedWorkerTests(unittest.TestCase):
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             with urlopen(f"http://127.0.0.1:{port}/health") as res:
@@ -1262,7 +1262,7 @@ class MaskRuntimeFailClosedTests(unittest.TestCase):
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         return server, port
 
@@ -1382,7 +1382,7 @@ class KeepAliveBodyTests(unittest.TestCase):
         import threading
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -1404,7 +1404,7 @@ class KeepAliveBodyTests(unittest.TestCase):
         import threading
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -1435,7 +1435,7 @@ class KeepAliveBodyTests(unittest.TestCase):
         for headers in cases:
             with self.subTest(headers=headers):
                 server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 port = server.server_address[1]
                 try:
@@ -1459,7 +1459,7 @@ class KeepAliveBodyTests(unittest.TestCase):
         import threading
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -3258,7 +3258,7 @@ class RegressionFixTests(unittest.TestCase):
         import threading
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         port = server.server_address[1]
         try:
@@ -3391,7 +3391,7 @@ class MaskTemperatureTests(unittest.TestCase):
 
                 server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
                 port = server.server_address[1]
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 try:
                     with urlopen(f"http://127.0.0.1:{port}/health") as res:
@@ -6891,7 +6891,7 @@ class PythonWorkerOptimizationParityTests(unittest.TestCase):
         self.assertEqual(serve.Handler.protocol_version, "HTTP/1.1")
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -7110,7 +7110,7 @@ class WorkerHardeningTests(unittest.TestCase):
 
         server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         return server, port
 
