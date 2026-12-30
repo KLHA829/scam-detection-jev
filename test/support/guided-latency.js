@@ -40,7 +40,10 @@ async function measureGuidedLatency({ stage = 'mask', fails = false } = {}) {
         const body = stripBotPrefix(text);
         if (body.startsWith('先停一停')) events.push('warning');
         else if (body.startsWith('AI 點睇')) events.push('guide');
-        else events.push('receipt');
+        else {
+          events.push('receipt');
+          release();
+        }
         return { id: `out-${events.length}` };
       },
       async sendPoll() {
@@ -51,7 +54,6 @@ async function measureGuidedLatency({ stage = 'mask', fails = false } = {}) {
         events.push(`${chat.name}:archive`);
         archiveLatency = performance.now() - bStarted;
         archivedWhilePending = pending;
-        if (chat.name === 'B') release();
       },
     },
     pacer: createActionPacer({ env: { WA_ACTION_GAP_MS: '0' } }),

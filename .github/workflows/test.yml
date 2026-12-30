@@ -70,6 +70,7 @@ jobs:
               - 'docker-compose.yml'
               - '.dockerignore'
               - 'requirements-onnx-runtime.txt'
+              - 'scripts/smoke-mask-tokenizer.py'
               - '*.py'
               - '!test_*.py'
               - '.github/workflows/test.yml'
@@ -243,7 +244,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         id: setup-go
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
           check-latest: true
           cache: false
       # setup-go's built-in cache key is shared with the faster `security` job, which
@@ -318,6 +319,8 @@ jobs:
           tags: scam-detection-jev-mask:ci
           cache-from: type=gha,scope=mask
           cache-to: type=gha,mode=max,scope=mask
+      - name: smoke check mask worker image splits long messages
+        run: docker run --rm -i --entrypoint python scam-detection-jev-mask:ci - < scripts/smoke-mask-tokenizer.py
       - name: smoke check mask worker image is PyTorch-free
         run: |
           docker run --rm --entrypoint python scam-detection-jev-mask:ci -c "import jevlike_serve, numpy, onnxruntime, tokenizers; assert jevlike_serve.resolve_backend() == 'onnx'; print('mask runtime ok')"
@@ -343,7 +346,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ github.event_name == 'push' || needs.changes.outputs.security_go == 'true' }}
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
           check-latest: true
           cache-dependency-path: wa-bridge/go.sum
       - name: govulncheck wa-bridge

@@ -1,4 +1,4 @@
-FROM golang:1.26-bookworm AS wa-bridge-builder
+FROM golang:1.27-bookworm AS wa-bridge-builder
 
 WORKDIR /src/wa-bridge
 COPY wa-bridge/go.mod wa-bridge/go.sum ./
