@@ -246,7 +246,7 @@ npm start
 
 揀好處理方式之後，喺 WhatsApp 同自己嘅對話撳「睇檢查狀態」，就會見到上次幾時成功檢查訊息。檢查中斷同恢復嗰陣，機械人會喺呢度提你。冇提醒唔代表安全。
 
-掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見 Release [jevlike-pii-mask-v5-conv-crf](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v5-conv-crf)（之前嘅 [jevlike-pii-mask-v4-bio](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v4-bio) fallback Release 仍然可用；舊 pre-BIO attention head 已唔再支援）（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
+掃 QR 後 session 存在 `wa-bridge.db`。脫敏權重見最新統一 Release [jevlike-pii-mask-v12.2](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v12.2)（內含 v5 Conv-CRF 主模型同 V12.2 ONNX 姓名補漏頭；之前嘅 [jevlike-pii-mask-v4-bio](https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v4-bio) fallback Release 仍然可用；舊 pre-BIO attention head 已唔再支援）（切勿把 `.pt`、`.db` 或 encoder 推進 git）。Worker 不會讀取 `.env`，若自訂頭檔路徑須在啟動 shell 執行 `export JEVLIKE_MASK_CKPT=/path/to/jevlike_hf_pii_mask.pt`。
 
 </details>
 
@@ -351,7 +351,7 @@ The bot loads `.env`; export worker and download-helper settings in their starti
 | Setting | Default | Meaning |
 |---|---|---|
 | `JEVLIKE_RELEASE_REPO` | `KLHA829/scam-detection-jev` | GitHub release repository. |
-| `JEVLIKE_DOWNLOAD_URL` | `https://github.com/{repo}/releases/download/jevlike-pii-mask-v5-conv-crf/jevlike_hf_pii_mask_v5_conv_crf.pt` | Direct download URL override. |
+| `JEVLIKE_DOWNLOAD_URL` | `https://github.com/{repo}/releases/download/jevlike-pii-mask-v12.2/jevlike_hf_pii_mask_v5_conv_crf.pt` | Direct download URL override. |
 | `JEVLIKE_MASK_CKPT` | Repo `models/jevlike_hf_pii_mask.pt` | Helper destination (relative paths resolve from repo root). |
 | `JEVLIKE_CKPT_MIN_BYTES` | `2000000` | Minimum size accepted as a checkpoint. |
 | `JEVLIKE_CKPT_FORCE` | `0` | Exactly `1` bypasses the existing-destination shortcut and downloads again. |

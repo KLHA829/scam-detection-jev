@@ -4,9 +4,11 @@
 # asset; Hugging Face Hub supplies it the first time jevlike_serve.py starts.
 #
 # Canonical release:
-#   Tag:    jevlike-pii-mask-v5-conv-crf
+#   Tag:    jevlike-pii-mask-v12.2
 #   Asset:  jevlike_hf_pii_mask_v5_conv_crf.pt
 #   SHA256: 82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba
+#   Asset:  jevlike_pii_name_guard_v122.onnx
+#   SHA256: 063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d
 #
 # Previous fallback release:
 #   jevlike-pii-mask-v4-bio (jevlike_hf_pii_mask_v4_concat_perclass.pt,
@@ -23,7 +25,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${JEVLIKE_RELEASE_REPO:-KLHA829/scam-detection-jev}"
-TAG="jevlike-pii-mask-v5-conv-crf"
+TAG="jevlike-pii-mask-v12.2"
 ASSET="jevlike_hf_pii_mask_v5_conv_crf.pt"
 EXPECTED_SHA256="82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba"
 DEST="${JEVLIKE_MASK_CKPT:-$ROOT/models/jevlike_hf_pii_mask.pt}"
@@ -191,7 +193,7 @@ case "$(printf '%s' "$NAME_GUARD_MODE" | tr '[:upper:]' '[:lower:]')" in
     echo "[INFO] JEVLIKE_NAME_GUARD_ENABLED=${NAME_GUARD_MODE}; skipping V12.2 name guard ONNX download."
     ;;
   *)
-    NG_TAG="jevlike-pii-name-guard-v122-onnx"
+    NG_TAG="jevlike-pii-mask-v12.2"
     NG_ASSET="jevlike_pii_name_guard_v122.onnx"
     NG_SHA256="063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d"
     NG_DEST="${JEVLIKE_NAME_GUARD_ONNX:-$ROOT/models/${NG_ASSET}}"

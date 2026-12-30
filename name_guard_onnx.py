@@ -15,7 +15,7 @@ from pathlib import Path
 from mask_config import ROOT
 from mask_spans import _sanitize_surrogates
 
-NAME_GUARD_TAG = "jevlike-pii-name-guard-v122-onnx"
+NAME_GUARD_TAG = "jevlike-pii-mask-v12.2"
 NAME_GUARD_ASSET = "jevlike_pii_name_guard_v122.onnx"
 NAME_GUARD_SHA256 = "063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d"
 DEFAULT_NAME_GUARD_ONNX = ROOT / "models" / NAME_GUARD_ASSET
