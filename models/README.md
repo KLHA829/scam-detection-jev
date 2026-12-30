@@ -4,23 +4,16 @@
 
 This folder holds the **PII mask checkpoint** only (~3.06 MB). The frozen encoder is **not** in git; `jevlike_serve.py` downloads it from Hugging Face Hub on first run.
 
-## 已發布的 PII mask Release
+## 已發布的 PII mask Release（Latest 統一包）
 
 | | |
 |--|--|
-| Tag | `jevlike-pii-mask-v5-conv-crf` |
-| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v5-conv-crf |
-| 資產 | `jevlike_hf_pii_mask_v5_conv_crf.pt`（3208452 bytes，約 3.06 MB） |
-| SHA-256 | `82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba` |
-
-### 配套 V12.2 中英文語境姓名保護 ONNX 頭（自動下載）
-
-| | |
-|--|--|
-| Tag | `jevlike-pii-name-guard-v122-onnx` |
-| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-name-guard-v122-onnx |
-| 資產 | `jevlike_pii_name_guard_v122.onnx`（912333 bytes，約 0.87 MB） |
-| SHA-256 | `063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d` |
+| Tag | `jevlike-pii-mask-v12.2` |
+| 頁面 | https://github.com/KLHA829/scam-detection-jev/releases/tag/jevlike-pii-mask-v12.2 |
+| 主模型資產 | `jevlike_hf_pii_mask_v5_conv_crf.pt`（3208452 bytes，約 3.06 MB） |
+| 主模型 SHA-256 | `82a2f4154ee9576d846914358cb9e380c256e65ab3254dea7369bc5ace735fba` |
+| 姓名補漏 ONNX 資產 | `jevlike_pii_name_guard_v122.onnx`（912333 bytes，約 0.87 MB） |
+| ONNX SHA-256 | `063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d` |
 
 `scripts/download_pii_mask_ckpt.sh` 會一併下載並核對 `models/jevlike_pii_name_guard_v122.onnx`（除非設 `JEVLIKE_NAME_GUARD_ENABLED=false`）。它沿用已載入嘅凍結 `hfl/chinese-roberta-wwm-ext` 最後 4 層 `[MASK]` slot 平均向量，FP32 ONNX 推論 p95 延遲 0.044 ms，預設門檻 `0.98`。
 
