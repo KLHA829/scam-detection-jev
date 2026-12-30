@@ -67,6 +67,9 @@ from mask_config import (  # noqa: F401 - re-exported facade
     resolve_mask_context_tokens,
     resolve_max_body,
     resolve_max_concurrent_requests,
+    resolve_name_guard_mode,
+    resolve_name_guard_onnx_path,
+    resolve_name_guard_threshold,
     resolve_onnx_cache_dir,
     resolve_port,
     resolve_threads,
@@ -148,6 +151,7 @@ _ENCODER_ID = None
 _DEVICE = None
 _MASK_LOCK = threading.Lock()
 _MASK_HEAD = None
+_NAME_GUARD = None
 _MASK_THRESHOLD = 0.5
 _MASK_TEMPERATURE = 1.0
 _MASK_CFG: dict | None = None

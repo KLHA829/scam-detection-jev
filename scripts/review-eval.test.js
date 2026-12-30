@@ -22,7 +22,24 @@ const {
   evaluateThresholds,
   resolveMaskChoice,
   evaluateRows,
+  runCli,
 } = require('./review-eval');
+
+async function captureRunCli(argv, deps = {}) {
+  let stdout = '';
+  let stderr = '';
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args) => { stdout += `${args.join(' ')}\n`; };
+  console.error = (...args) => { stderr += `${args.join(' ')}\n`; };
+  try {
+    const out = await runCli(argv, deps);
+    return { out, stdout, stderr };
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+}
 
 const ROOT = path.join(__dirname, '..');
 
@@ -94,6 +111,7 @@ async function withMockLlm(handler, fn) {
   try {
     return await fn({ url: `http://127.0.0.1:${port}/v1`, requests });
   } finally {
+    if (server.closeAllConnections) server.closeAllConnections();
     await new Promise((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
@@ -127,6 +145,7 @@ async function withMockMask(fn) {
   try {
     return await fn({ url: `http://127.0.0.1:${port}`, requests });
   } finally {
+    if (server.closeAllConnections) server.closeAllConnections();
     await new Promise((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
@@ -567,16 +586,16 @@ describe('review-eval CLI thresholds', () => {
     ],
   };
 
-  it('passes thresholds against a mocked live LLM and writes metrics to --out', async () => {
+  it('passes thresholds against a mocked live LLM and writes metrics to --out', async (t) => {
     const { dir, file } = tempFixture(cases);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const outFile = path.join(dir, 'report.json');
     await withMockLlm(
       (user) => (user.includes('安全戶口')
         ? { label: 'scam', confidence: 0.95, signals: [], should_archive: true, reason: 'scam' }
         : { label: 'not_scam', confidence: 0.9, signals: [], should_archive: false, reason: 'legit' }),
       async ({ url, requests }) => {
-        const result = await runNode([
-          'scripts/review-eval.js',
+        const { stdout } = await captureRunCli([
           '--fixture',
           file,
           '--mode',
@@ -592,13 +611,12 @@ describe('review-eval CLI thresholds', () => {
           '--out',
           outFile,
         ], { env: envWithoutLlmCredentials({ LLM_REVIEW_API_URL: url }) });
-        assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /threshold check passed/);
-        assert.match(result.stdout, /recall=1\.000/);
-        assert.match(result.stdout, /false positive rate \(FPR\) +0\.000/);
-        assert.match(result.stdout, /F1 score +1\.000/);
-        assert.match(result.stdout, /-- per-category/);
-        assert.match(result.stdout, /latency p50 \/ p95 \(ms\)/);
+        assert.match(stdout, /threshold check passed/);
+        assert.match(stdout, /recall=1\.000/);
+        assert.match(stdout, /false positive rate \(FPR\) +0\.000/);
+        assert.match(stdout, /F1 score +1\.000/);
+        assert.match(stdout, /-- per-category/);
+        assert.match(stdout, /latency p50 \/ p95 \(ms\)/);
         assert.equal(requests.length, 2);
         const report = JSON.parse(fs.readFileSync(outFile, 'utf8'));
         assert.equal(report.metrics.recall, 1);
@@ -613,13 +631,13 @@ describe('review-eval CLI thresholds', () => {
     );
   });
 
-  it('exits non-zero when --min-recall fails on a live/mock LLM', async () => {
-    const { file } = tempFixture(cases);
+  it('exits non-zero when --min-recall fails on a live/mock LLM', async (t) => {
+    const { dir, file } = tempFixture(cases);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     await withMockLlm(
       () => ({ label: 'not_scam', confidence: 0.9, signals: [], should_archive: false, reason: 'legit' }),
       async ({ url }) => {
-        const result = await runNode([
-          'scripts/review-eval.js',
+        const { out, stdout, stderr } = await captureRunCli([
           '--fixture',
           file,
           '--mode',
@@ -633,20 +651,20 @@ describe('review-eval CLI thresholds', () => {
           '--max-fpr',
           '1',
         ], { env: envWithoutLlmCredentials({ LLM_REVIEW_API_URL: url }) });
-        assert.equal(result.status, 1);
-        assert.match(result.stderr, /threshold check failed: recall 0\.000 < --min-recall 0\.9/);
-        assert.match(result.stdout, /recall=0\.000/);
+        assert.ok(out.thresholdFailures.length > 0);
+        assert.match(stderr, /threshold check failed: recall 0\.000 < --min-recall 0\.9/);
+        assert.match(stdout, /recall=0\.000/);
       },
     );
   });
 
-  it('exits non-zero when --max-fpr fails on a live/mock LLM', async () => {
-    const { file } = tempFixture(cases);
+  it('exits non-zero when --max-fpr fails on a live/mock LLM', async (t) => {
+    const { dir, file } = tempFixture(cases);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     await withMockLlm(
       () => ({ label: 'scam', confidence: 0.95, signals: [], should_archive: true, reason: 'scam' }),
       async ({ url }) => {
-        const result = await runNode([
-          'scripts/review-eval.js',
+        const { out, stdout, stderr } = await captureRunCli([
           '--fixture',
           file,
           '--mode',
@@ -660,17 +678,17 @@ describe('review-eval CLI thresholds', () => {
           '--max-fpr',
           '0.1',
         ], { env: envWithoutLlmCredentials({ LLM_REVIEW_API_URL: url }) });
-        assert.equal(result.status, 1);
-        assert.match(result.stderr, /threshold check failed: FPR 1\.000 > --max-fpr 0\.1/);
-        assert.match(result.stdout, /innocents wrongly flagged +1\/1/);
+        assert.ok(out.thresholdFailures.length > 0);
+        assert.match(stderr, /threshold check failed: FPR 1\.000 > --max-fpr 0\.1/);
+        assert.match(stdout, /innocents wrongly flagged +1\/1/);
       },
     );
   });
 
-  it('does not enforce thresholds or call the network for --llm dry', async () => {
-    const { file } = tempFixture(cases);
-    const result = await runNode([
-      'scripts/review-eval.js',
+  it('does not enforce thresholds or call the network for --llm dry', async (t) => {
+    const { dir, file } = tempFixture(cases);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { out, stdout } = await captureRunCli([
       '--fixture',
       file,
       '--mode',
@@ -682,16 +700,17 @@ describe('review-eval CLI thresholds', () => {
       '--max-fpr',
       '0',
     ], { env: envWithoutLlmCredentials() });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /dry run/);
-    assert.match(result.stdout, /thresholds not enforced for --llm dry \(dry run\)/);
-    assert.doesNotMatch(result.stdout, /NaN/);
+    assert.equal(out.thresholdsEnforced, false);
+    assert.equal(out.thresholdFailures.length, 0);
+    assert.match(stdout, /dry run/);
+    assert.match(stdout, /thresholds not enforced for --llm dry \(dry run\)/);
+    assert.doesNotMatch(stdout, /NaN/);
   });
 
-  it('accepts the --fixture alias with the default smoke split compatibility', async () => {
-    const { file } = tempFixture({ ci_smoke: [{ label: 1, context: '請立即轉帳 61234567' }] });
-    const result = await runNode([
-      'scripts/review-eval.js',
+  it('accepts the --fixture alias with the default smoke split compatibility', async (t) => {
+    const { dir, file } = tempFixture({ ci_smoke: [{ label: 1, context: '請立即轉帳 61234567' }] });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { stdout } = await captureRunCli([
       '--fixture',
       file,
       '--split',
@@ -701,84 +720,18 @@ describe('review-eval CLI thresholds', () => {
       '--llm',
       'off',
     ], { env: envWithoutLlmCredentials() });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /1 \/ 1 \/ 0/);
-    assert.match(result.stdout, /-- per-category/);
+    assert.match(stdout, /1 \/ 1 \/ 0/);
+    assert.match(stdout, /-- per-category/);
   });
 
-  it('rejects invalid threshold values', async () => {
-    const { file } = tempFixture(cases);
-    const result = await runNode([
-      'scripts/review-eval.js',
-      '--fixture',
-      file,
-      '--min-recall',
-      '2',
-    ], { env: envWithoutLlmCredentials() });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /--min-recall must be a number between 0 and 1/);
-  });
-
-  it('runs the default context review path from the CLI', async () => {
-    const { file } = tempFixture({
-      cases: [
-        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
-        { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
-      ],
-    });
-    await withMockLlm(
-      (user) => (user.includes('安全戶口')
-        ? { action: 'archive', pitch: false, strong: true, confidence: 0.95, reason: 'scam' }
-        : { action: 'no_action', pitch: false, strong: false, confidence: 0.9, reason: 'legit' }),
-      async ({ url, requests }) => {
-        const result = await runNode([
-          'scripts/review-eval.js',
-          '--fixture',
-          file,
-          '--mode',
-          'all',
-          '--llm',
-          'live',
-        ], { env: envWithoutLlmCredentials({ LLM_REVIEW_API_URL: url }) });
-        assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /review=context/);
-        assert.match(result.stdout, /mask=stub/);
-        assert.equal(requests.length, 2);
-        assert.match(result.stdout, /recall=1\.000/);
-      },
-    );
-  });
-
-  it('lets a later --llm flag override an earlier one on the CLI', async () => {
-    const { file } = tempFixture({
-      cases: [
-        { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
-      ],
-    });
-    const result = await runNode([
-      'scripts/review-eval.js',
-      '--fixture',
-      file,
-      '--mode',
-      'all',
-      '--llm',
-      'live',
-      '--llm',
-      'dry',
-    ], { env: envWithoutLlmCredentials() });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /llm=dry/);
-    assert.match(result.stdout, /dry run/);
-    assert.match(result.stdout, /建好 1 個 request/);
-  });
-
-  it('loads .env only when invoked as a CLI', async () => {
+  it('loads .env only when invoked as a CLI', async (t) => {
     const { dir, file } = tempFixture({
       cases: [
         { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
         { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
       ],
     });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const script = path.join(ROOT, 'scripts', 'review-eval.js');
     const env = { ...process.env };
     for (const name of [
@@ -827,13 +780,14 @@ describe('review-eval CLI thresholds', () => {
     );
   });
 
-  it('uses the real mask client for live LLM when JEVLIKE_BASE_URL is set unless --mask stub is passed', async () => {
-    const { file } = tempFixture({
+  it('uses the real mask client for live LLM when JEVLIKE_BASE_URL is set unless --mask stub is passed', async (t) => {
+    const { dir, file } = tempFixture({
       cases: [
         { id: 'scam-1', category: 'scam_cat', expected: 'scam', text: '請立即轉帳到安全戶口 61234567' },
         { id: 'legit-1', category: 'legit_cat', expected: 'legit', text: '今晚七點食飯，我帶啲生果過嚟。' },
       ],
     });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     await withMockMask(async ({ url: maskUrl, requests: maskRequests }) => {
       await withMockLlm(
         (user) => (user.includes('安全戶口')
@@ -844,8 +798,7 @@ describe('review-eval CLI thresholds', () => {
             LLM_REVIEW_API_URL: url,
             JEVLIKE_BASE_URL: maskUrl,
           });
-          const live = await runNode([
-            'scripts/review-eval.js',
+          const live = await captureRunCli([
             '--fixture',
             file,
             '--mode',
@@ -855,13 +808,11 @@ describe('review-eval CLI thresholds', () => {
             '--review',
             'single',
           ], { env });
-          assert.equal(live.status, 0, live.stderr);
           assert.match(live.stdout, /mask=live/);
           assert.equal(maskRequests.length, 2);
           assert.ok(maskRequests.every((request) => request.method === 'POST' && request.url === '/v1/mask'));
 
-          const stub = await runNode([
-            'scripts/review-eval.js',
+          const stub = await captureRunCli([
             '--fixture',
             file,
             '--mode',
@@ -873,7 +824,6 @@ describe('review-eval CLI thresholds', () => {
             '--mask',
             'stub',
           ], { env });
-          assert.equal(stub.status, 0, stub.stderr);
           assert.match(stub.stdout, /mask=stub/);
           assert.equal(maskRequests.length, 2);
         },

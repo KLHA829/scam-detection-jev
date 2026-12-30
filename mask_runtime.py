@@ -141,6 +141,16 @@ class _FastTokenizerAdapter:
             encoded = self.tokenizer.encode(text, add_special_tokens=False)
         return len(encoded.ids) > 0
 
+    def encode_ids(self, text: str) -> list[int]:
+        with self._lock:
+            self.tokenizer.no_truncation()
+            self.tokenizer.no_padding()
+            encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        return list(encoded.ids)
+
+    def token_to_id(self, token: str) -> int | None:
+        return self.tokenizer.token_to_id(token)
+
 
 def _run_onnx_export(checkpoint: Path, cache_dir: Path) -> dict:
     cmd = [
@@ -673,13 +683,75 @@ def load_runtime() -> None:
     serve._MASK_CFG = runtime["config"]
     serve._MASK_PATH = path
     serve._BACKEND = selected
+    serve._NAME_GUARD = _load_optional_name_guard(serve, threads)
     gc.collect()
     serve._trim_malloc()
     print(
         f"[OK] pii mask worker loaded checkpoint={path} encoder={serve._ENCODER_ID} "
         f"device={serve._DEVICE} backend={serve._BACKEND} context_tokens={runtime['config'].get('context_tokens')} "
-        f"threshold={serve._MASK_THRESHOLD} temperature={serve._MASK_TEMPERATURE} rank={runtime['rank']}",
+        f"threshold={serve._MASK_THRESHOLD} temperature={serve._MASK_TEMPERATURE} rank={runtime['rank']} "
+        f"name_guard={serve._NAME_GUARD is not None}",
         flush=True,
+    )
+
+
+def _load_optional_name_guard(serve, threads: int):
+    mode = serve.resolve_name_guard_mode()
+    if mode == "false":
+        return None
+
+    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX, _NAME_GUARD_LAYERS, load_name_guard_onnx
+
+    onnx_path, is_explicit = serve.resolve_name_guard_onnx_path()
+    threshold = serve.resolve_name_guard_threshold()
+    required = mode == "true" or is_explicit
+
+    encoder = getattr(serve, "_ENCODER", None)
+    if encoder is not None and hasattr(encoder, "session") and hasattr(encoder, "feature_mode"):
+        feat_mode = getattr(encoder, "feature_mode", None)
+        feat_layers = int(getattr(encoder, "feature_layers", 0) or 0)
+        if feat_mode != "concat" or feat_layers != _NAME_GUARD_LAYERS:
+            msg = (
+                "V12.2 name guard requires a 4-layer concat ONNX encoder "
+                f"(got feature_mode={feat_mode!r}, feature_layers={feat_layers!r})"
+            )
+            if required:
+                raise RuntimeError(msg)
+            print(f"[WARN] {msg}; skipping V12.2 name guard ONNX head", file=sys.stderr, flush=True)
+            return None
+
+    if not onnx_path.is_file():
+        if required:
+            raise FileNotFoundError(
+                f"搵唔到 V12.2 姓名保護 ONNX 模型：{onnx_path}。請執行 scripts/download_pii_mask_ckpt.sh。\n"
+                f"V12.2 name guard ONNX not found: {onnx_path}. Run scripts/download_pii_mask_ckpt.sh."
+            )
+        print(
+            f"[INFO] V12.2 name guard ONNX not found at {onnx_path}; continuing with v5 mask head only "
+            "(run scripts/download_pii_mask_ckpt.sh to enable)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    if not serve._module_available("onnxruntime"):
+        if required:
+            raise ImportError(
+                "V12.2 name guard requires onnxruntime (`pip install onnxruntime`)."
+            )
+        print(
+            "[WARN] onnxruntime not installed; skipping V12.2 name guard ONNX head",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    verify_hash = onnx_path.resolve() == DEFAULT_NAME_GUARD_ONNX.resolve()
+    return load_name_guard_onnx(
+        onnx_path,
+        threads=threads,
+        threshold=threshold,
+        verify_sha256=verify_hash,
     )
 
 def _serve_module():

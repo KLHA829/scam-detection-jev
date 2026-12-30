@@ -183,4 +183,105 @@ fi
 
 echo "[OK] sha256 verified for PII mask checkpoint: $EXPECTED_SHA256"
 echo "[INFO] Set JEVLIKE_MASK_CKPT=$DEST (or keep the default models/ path)."
+
+# Companion V12.2 bilingual context-only ONNX name guard (reuses the same frozen encoder).
+NAME_GUARD_MODE="${JEVLIKE_NAME_GUARD_ENABLED:-auto}"
+case "$(printf '%s' "$NAME_GUARD_MODE" | tr '[:upper:]' '[:lower:]')" in
+  0|false|no|off)
+    echo "[INFO] JEVLIKE_NAME_GUARD_ENABLED=${NAME_GUARD_MODE}; skipping V12.2 name guard ONNX download."
+    ;;
+  *)
+    NG_TAG="jevlike-pii-name-guard-v122-onnx"
+    NG_ASSET="jevlike_pii_name_guard_v122.onnx"
+    NG_SHA256="063865f3a4dc01ff8d4778f08e167da0dab3f98e9958ee93bc1fc01aa84c801d"
+    NG_DEST="${JEVLIKE_NAME_GUARD_ONNX:-$ROOT/models/${NG_ASSET}}"
+    case "$NG_DEST" in
+      /*) ;;
+      *) NG_DEST="$ROOT/$NG_DEST" ;;
+    esac
+    NG_DIR="$(dirname "$NG_DEST")"
+    mkdir -p "$NG_DIR"
+    NG_TMP="$NG_DIR/.${NG_ASSET}.partial"
+    NG_SRC="$NG_DIR/$NG_ASSET"
+    NG_URL="https://github.com/${REPO}/releases/download/${NG_TAG}/${NG_ASSET}"
+    NG_MIN_BYTES=500000
+
+    looks_like_name_guard() {
+      local path="$1"
+      [[ -f "$path" ]] || return 1
+      local size
+      size="$(wc -c < "$path" | tr -d ' ')"
+      if [[ "$size" -lt "$NG_MIN_BYTES" ]]; then
+        echo "[WARN] $path is ${size} bytes (want >= ${NG_MIN_BYTES})" >&2
+        return 1
+      fi
+      if head -c 256 "$path" | grep -qiE '<html|<!doctype'; then
+        echo "[WARN] $path looks like HTML, not an ONNX model" >&2
+        return 1
+      fi
+      return 0
+    }
+
+    if [[ "${JEVLIKE_CKPT_FORCE:-0}" != "1" ]] && looks_like_name_guard "$NG_DEST"; then
+      echo "[OK] already have $NG_DEST ($(ls -lh "$NG_DEST" | awk '{print $5}'))"
+    else
+      ng_ok=0
+      hdr=(-sSL --fail --location --output "$NG_TMP")
+      if [[ -n "$TOKEN" ]]; then
+        hdr+=(-H "Authorization: Bearer ${TOKEN}")
+        hdr+=(-H "Accept: application/octet-stream")
+      fi
+      if curl "${hdr[@]}" "$NG_URL" 2>/dev/null && mv -f "$NG_TMP" "$NG_SRC" && looks_like_name_guard "$NG_SRC"; then
+        ng_ok=1
+      else
+        rm -f "$NG_TMP"
+        if command -v gh >/dev/null 2>&1 && (cd "$NG_DIR" && gh release download "$NG_TAG" --repo "$REPO" --pattern "$NG_ASSET" --dir . --clobber) && looks_like_name_guard "$NG_SRC"; then
+          ng_ok=1
+        else
+          ng_api="https://api.github.com/repos/${REPO}/releases/tags/${NG_TAG}"
+          if [[ -n "$PY" ]]; then
+            ng_hdr=(-sS -H "Accept: application/vnd.github+json")
+            [[ -n "$TOKEN" ]] && ng_hdr+=(-H "Authorization: Bearer ${TOKEN}")
+            ng_asset_url="$(curl "${ng_hdr[@]}" "$ng_api" | "$PY" -c "
+import json, sys
+data = json.load(sys.stdin)
+for row in data.get('assets') or []:
+    if row.get('name') == '''${NG_ASSET}''':
+        print(row.get('url') or '')
+        sys.exit(0)
+" 2>/dev/null || true)"
+            if [[ -n "$ng_asset_url" ]]; then
+              ng_dl=(-sSL --fail -H "Accept: application/octet-stream")
+              [[ -n "$TOKEN" ]] && ng_dl+=(-H "Authorization: Bearer ${TOKEN}")
+              if curl "${ng_dl[@]}" "$ng_asset_url" -o "$NG_TMP" && mv -f "$NG_TMP" "$NG_SRC" && looks_like_name_guard "$NG_SRC"; then
+                ng_ok=1
+              fi
+            fi
+          fi
+        fi
+      fi
+      if [[ "$ng_ok" -ne 1 ]]; then
+        echo "[ERROR] failed to download $NG_ASSET from $NG_URL" >&2
+        echo "[ERROR] Release page: https://github.com/${REPO}/releases/tag/${NG_TAG}" >&2
+        exit 1
+      fi
+      if [[ "$(cd "$(dirname "$NG_SRC")" && pwd)/$(basename "$NG_SRC")" != "$(cd "$(dirname "$NG_DEST")" && pwd)/$(basename "$NG_DEST")" ]]; then
+        cp -f "$NG_SRC" "$NG_DEST"
+        echo "[OK] copied $NG_SRC -> $NG_DEST"
+      else
+        echo "[OK] V12.2 name guard ONNX at $NG_DEST"
+      fi
+    fi
+
+    ng_actual="$(sha256_of_file "$NG_DEST")"
+    if [[ "$ng_actual" != "$NG_SHA256" ]]; then
+      echo "[ERROR] SHA-256 mismatch for $NG_DEST" >&2
+      echo "[ERROR] got:      $ng_actual" >&2
+      echo "[ERROR] expected: $NG_SHA256" >&2
+      exit 1
+    fi
+    echo "[OK] sha256 verified for V12.2 name guard ONNX: $NG_SHA256"
+    ;;
+esac
+
 echo "[INFO] First worker start still downloads ${JEVLIKE_ENCODER:-hfl/chinese-roberta-wwm-ext} from Hugging Face (~400 MB)."

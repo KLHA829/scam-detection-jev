@@ -15,7 +15,7 @@
  * non-zero, so the candidate has to be probed with a real `-c` invocation.
  */
 
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const CANDIDATES =
   process.platform === 'win32'
@@ -39,13 +39,31 @@ if (!python) {
   process.exit(1);
 }
 
-const run = spawnSync(python, ['-m', 'unittest', 'test_jevlike_serve.py'], {
-  stdio: 'inherit',
-});
+const child = spawn(
+  python,
+  ['-m', 'unittest', 'test_jevlike_serve.py', 'test_name_guard_onnx.py', 'scripts/test_run_torch_tests.py'],
+  {
+    stdio: 'inherit',
+  }
+);
 
-if (run.error) {
-  console.error(`[ERROR] failed to run ${python}: ${run.error.message}`);
-  process.exit(1);
+/** @param {NodeJS.Signals} signal */
+function forwardSignal(signal) {
+  if (!child.killed) child.kill(signal);
 }
 
-process.exit(run.status === null ? 1 : run.status);
+process.on('SIGTERM', forwardSignal);
+process.on('SIGINT', forwardSignal);
+
+child.once('error', (err) => {
+  process.off('SIGTERM', forwardSignal);
+  process.off('SIGINT', forwardSignal);
+  console.error(`[ERROR] failed to run ${python}: ${err.message}`);
+  process.exitCode = 1;
+});
+
+child.once('close', (code) => {
+  process.off('SIGTERM', forwardSignal);
+  process.off('SIGINT', forwardSignal);
+  process.exitCode = code === null ? 1 : code;
+});

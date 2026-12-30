@@ -31,8 +31,13 @@ jobs:
       pull-requests: read
     outputs:
       python: ${{ steps.filter.outputs.python }}
-      docker: ${{ steps.filter.outputs.docker }}
+      docker_bot: ${{ steps.filter.outputs.docker_bot }}
+      docker_mask: ${{ steps.filter.outputs.docker_mask }}
       lean: ${{ steps.filter.outputs.lean }}
+      go: ${{ steps.filter.outputs.go }}
+      security_npm: ${{ steps.filter.outputs.security_npm }}
+      security_go: ${{ steps.filter.outputs.security_go }}
+      runtime: ${{ steps.filter.outputs.runtime }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,6 +45,7 @@ jobs:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             python:
               - '**/*.py'
@@ -48,19 +54,25 @@ jobs:
               - 'requirements-onnx-runtime.txt'
               - 'ruff.toml'
               - '.github/workflows/test.yml'
-            docker:
+            docker_bot:
               - 'Dockerfile'
-              - 'Dockerfile.mask'
               - 'docker-compose.yml'
               - '.dockerignore'
-              - 'requirements-onnx-runtime.txt'
-              - 'scripts/smoke-mask-tokenizer.py'
               - 'package.json'
               - 'package-lock.json'
               - 'whatsapp-bot.js'
               - 'lib/**'
               - 'data/**'
               - 'wa-bridge/**'
+              - '.github/workflows/test.yml'
+            docker_mask:
+              - 'Dockerfile.mask'
+              - 'docker-compose.yml'
+              - '.dockerignore'
+              - 'requirements-onnx-runtime.txt'
+              - 'scripts/smoke-mask-tokenizer.py'
+              - '*.py'
+              - '!test_*.py'
               - '.github/workflows/test.yml'
             lean:
               - 'formal/lean/**'
@@ -74,6 +86,26 @@ jobs:
               - 'lib/core/pii-xxx.js'
               - 'mask_spans.py'
               - '.github/workflows/test.yml'
+            go:
+              - 'wa-bridge/**'
+              - 'scripts/build-wa-bridge.js'
+              - '.github/workflows/test.yml'
+            security_npm:
+              - 'package.json'
+              - 'package-lock.json'
+              - '.github/workflows/test.yml'
+            security_go:
+              - 'wa-bridge/**'
+              - '.github/workflows/test.yml'
+            runtime:
+              - '**'
+              - '!docs/**'
+              - '!DESIGN_DECISIONS.md'
+              - '!CHANGELOG.md'
+              - '!CONTRIBUTING.md'
+              - '!formal/lean/**'
+              - '!.cursor/**'
+              - '!LICENSE'
 
   test:
     runs-on: ubuntu-latest
@@ -94,7 +126,7 @@ jobs:
   python-torch:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.python == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,7 +144,7 @@ jobs:
   formal-lean:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
+    needs: [changes]
     if: ${{ github.event_name == 'push' || needs.changes.outputs.lean == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,6 +179,8 @@ jobs:
         shard: [1, 2]
     runs-on: windows-latest
     timeout-minutes: 15
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.runtime == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -198,6 +232,8 @@ jobs:
   wa-bridge:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.go == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -239,15 +275,16 @@ jobs:
           test -s /tmp/wa-bridge-windows-amd64.exe
           test -s /tmp/wa-bridge-darwin-arm64
 
-  docker:
+  docker-bot:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [static-gates, changes]
-    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker == 'true' }}
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_bot == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - name: build bot image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -258,6 +295,15 @@ jobs:
       - name: smoke check container
         run: |
           docker run --rm --entrypoint sh scam-detection-jev:ci -c "test -x /app/wa-bridge/wa-bridge && node -e \"require('./lib/pipeline/handle-incoming'); console.log('node', process.version, 'ok')\""
+
+  docker-mask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.docker_mask == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build mask worker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -281,19 +327,25 @@ jobs:
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: [changes]
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.security_npm == 'true' || needs.changes.outputs.security_go == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.security_npm == 'true' }}
         with:
           node-version: 22
           cache: npm
+      - run: npm audit --audit-level=high
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.security_npm == 'true' }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.security_go == 'true' }}
         with:
           go-version: '1.26.x'
           check-latest: true
           cache-dependency-path: wa-bridge/go.sum
-      - run: npm audit --audit-level=high
       - name: govulncheck wa-bridge
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.security_go == 'true' }}
         working-directory: wa-bridge
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
@@ -301,10 +353,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, checks, wa-bridge, docker, security]
+    needs: [static-gates, changes, test, python-torch, formal-lean, test-windows, checks, wa-bridge, docker-bot, docker-mask, security]
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:
       - name: validate required job results
         run: >-
-          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","test-windows","checks","wa-bridge","security"];const conditional=["python-torch","docker","formal-lean"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
+          node -e 'const needs=JSON.parse(process.env.NEEDS_JSON||"{}");const required=["static-gates","changes","test","checks"];const conditional=["python-torch","docker-bot","docker-mask","formal-lean","test-windows","wa-bridge","security"];const rows=[];const failures=[];for(const name of required){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success"});if(result!=="success")failures.push(`${name}: expected success, got ${result}`)}for(const name of conditional){const result=(needs[name]&&needs[name].result)||"missing";rows.push({job:name,result,rule:"success or skipped"});if(result!=="success"&&result!=="skipped")failures.push(`${name}: expected success or skipped, got ${result}`)}console.table(rows);if(failures.length){console.error("ci-gate failed:\n"+failures.join("\n"));process.exit(1)}console.log("ci-gate: all required jobs passed")'
