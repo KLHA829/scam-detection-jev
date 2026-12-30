@@ -120,7 +120,7 @@ function buildWaBridge(options = {}) {
   if (res.error) {
     const hint =
       /** @type {NodeJS.ErrnoException} */ (res.error).code === 'ENOENT'
-        ? 'Go toolchain (`go`) was not found on PATH. Install Go 1.26+ to build wa-bridge.'
+        ? 'Go toolchain (`go`) was not found on PATH. Install Go 1.27+ to build wa-bridge.'
         : res.error.message;
     throw new Error(`Failed to run go build: ${hint}`);
   }
