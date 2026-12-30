@@ -69,8 +69,8 @@ All core tests, static gates, and false-positive checks run **100% offline** aga
 | Dimension | Verified Metric / Gate | Scope & Source |
 |---|---|---|
 | **Legitimate Message FPR** | **0 / 322 (0.0%)** false blocks & **0 / 322 (0.0%)** false archives (both unsaved & saved; 644 total runs) | [`scripts/legit-fpr.js`](scripts/legit-fpr.js), [`fixtures/legit-fpr-baseline.json`](fixtures/legit-fpr-baseline.json) |
-| **Offline Test Suite** | **2,108** JS tests across **91** test files (lines 95.35%, branches 89.71%, functions 95.74%) + **180** Python `unittest` cases | `npm test` / `npm run test:coverage` (CI `python-torch` job enforces 0 skipped Python tests) |
-| **Static Invariant Gates** | passing (policy validation, AGENTS.md paths, fail-closed doc/code locks, no circular JS deps, chat API chokepoint, offline egress, SQLite owner, lib layer layout) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`scripts/boundaries.js`](scripts/boundaries.js), [`eslint.config.js`](eslint.config.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
+| **Offline Test Suite** | **1,739** JS tests across **93** test files (lines 94.04%, branches 87.76%, functions 94.92%) + **185** Python `unittest` cases | `npm test` / `npm run test:coverage` (CI `python-torch` job enforces 0 skipped Python tests) |
+| **Static Invariant Gates** | passing (AGENTS.md paths, fail-closed doc/code locks, no circular JS deps, chat API chokepoint, offline egress, SQLite owner, lib layer layout) | [`scripts/ci-static-gates.js`](scripts/ci-static-gates.js), [`scripts/boundaries.js`](scripts/boundaries.js), [`eslint.config.js`](eslint.config.js), [`lib/agent-trust.test.js`](lib/agent-trust.test.js) |
 | **Formal Invariant Proofs** | **62** Lean 4.16.0 kernel-checked theorems (zero `sorryAx`, standard axioms only: inbound policy, PII span merge, UTF-16 conversion) | [`formal/lean/verify.sh`](formal/lean/verify.sh), [`.cursor/skills/verify-formal-invariants/SKILL.md`](.cursor/skills/verify-formal-invariants/SKILL.md) |
 | **Normalized Corpus** | **6,044** train / **559** dev / **30** public holdout (`uci_sms`: 5,574; `vanila434_elder_safety`: 1,059 incl. 401 Cantonese) | [`data/corpus/ingest_stats.json`](https://github.com/KLHA829/scam-detection-jev-lab/blob/main/data/corpus/ingest_stats.json) (lab repo) |
 | **CI Pipeline** | Static gates, `eslint` + `ruff`, `tsc --noEmit`, HTTP & Mini-WA E2E, `go test -race` + 4-OS cross-build, Docker smoke, `npm audit` + `govulncheck` | [`.github/workflows/test.yml`](.github/workflows/test.yml) |
@@ -113,7 +113,7 @@ npm run eval:hk-scam -- --min-recall 0.9 --max-fpr 0.05 --out eval-report.json
 
 ## Quick Start & Deployment
 
-**Prerequisites:** **Node.js 22+** (>=22.13), **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.26+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
+**Prerequisites:** **Node.js 22+** (>=22.13), **Python 3.11+** (3.10 works; 3.11 preferred), **Go 1.27+** (for building `wa-bridge`), a WhatsApp account to link via QR, and an OpenAI-compatible API endpoint (`LLM_REVIEW_*`).
 
 ## Run the worker and the bot
 
@@ -144,7 +144,7 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 # Full export/dev path (torch + ONNX export); for runtime-only ONNX serving without torch use requirements-onnx-runtime.txt.
 python -m pip install -r requirements-onnx.txt   # Linux / Windows / macOS 14+ (or requirements.txt on macOS 13)
 npm install
-npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.26+)
+npm run wa-bridge:build     # Build pure-Go whatsmeow sidecar (Go 1.27+)
 scripts/download_pii_mask_ckpt.sh
 
 # Terminal 1 — first start downloads the frozen HF encoder once (~400 MB)
@@ -191,14 +191,14 @@ Requirements files: `requirements.txt` is for the PyTorch path; `requirements-on
    docker compose cp whatsapp-bot:/data/qr.html ./qr.html
    ```
 
-   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
+   Check status with `docker compose ps` and `docker compose logs -f whatsapp-bot`. The standalone multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) still builds `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium** and a bridge/process liveness `HEALTHCHECK`.
 
 </details>
 
 <details>
 <summary>Docker (standalone bot image, ARM64 / amd64, 256 MB Node heap cap)</summary>
 
-The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.26-bookworm` → `node:22-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
+The multi-stage [`Dockerfile`](Dockerfile) (`golang:1.27-bookworm` → `node:26-bookworm-slim`) compiles `wa-bridge` with `CGO_ENABLED=0` and runs `WA_TRANSPORT=whatsmeow` with **no Chromium**. Run `jevlike_serve.py` beside it and mount `/data` for persistent state:
 
 ```bash
 docker build -t scam-detection-jev .
@@ -222,7 +222,7 @@ The worker accepts `Host: host.docker.internal` (with optional port) in addition
 
 ### Raspberry Pi (正體中文)
 
-需要 **Node.js 22+** (>=22.13)、**Python 3.11+**、**Go 1.26+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
+需要 **Node.js 22+** (>=22.13)、**Python 3.11+**、**Go 1.27+**（`whatsmeow` sidecar 需要）、64-bit OS（Raspberry Pi OS 64-bit / `aarch64`，建議 4 GB RAM 以上，`JEVLIKE_DEVICE=cpu` 為預設）。
 
 ```bash
 git clone git@github.com:KLHA829/scam-detection-jev.git && cd scam-detection-jev
