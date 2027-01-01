@@ -60,7 +60,7 @@ The `lib/` layers are acyclic (`core <- store <- clients <- pipeline <- operator
 
 - **Worktrees & off-PATH tools:** Fresh git worktrees have no `node_modules`; run `node scripts/agent-preflight.js` first to symlink `node_modules` from the main checkout instead of running `npm ci`. Use `--ruff` / `--py-test` when `ruff` or `python` is not on `PATH`.
 - **5-layer boundaries & single owners:** Place production JS inside `lib/{core,store,clients,pipeline,operator}/` (never `lib/` root). `lib/core/` may not read `process.env` directly (pass `env`). Only `lib/store/db.js` may `require('node:sqlite')`; only `lib/clients/chat-client.js` (`requestMaskedChat`) may call `chat/completions`.
-- **Windows CI SQLite `EBUSY`:** Every test that opens a DB via `lib/store/db.js` (`openStateDb`) in a temp dir **must** explicitly `.close()` every open handle inside `t.after(...)` or `finally { ... }` **before** `fs.rmSync(tmpDir, { recursive: true, force: true })`.
+- **SQLite temp dirs:** Close every `openStateDb` handle before deleting its directory, in the same `t.after(...)` or `finally`. `npm test` enforces this on every platform (`test/support/open-db-guard.js`).
 - Never commit `.env`, `wa-bridge.db*`, `*.pt`, or HF encoder weights.
 - Do not launch `npm start` for routine verification — WhatsApp Web needs interactive QR login and automation can log the session out (keep `wa-bridge.db`).
 - `jevlike_serve.py` does not read `.env` (export `JEVLIKE_MASK_CKPT` in the worker shell).
