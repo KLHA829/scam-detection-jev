@@ -43,7 +43,11 @@ describe('open database guard', () => {
 
   it('ignores in-memory databases', () => {
     const dir = makeDir();
+    const cwd = process.cwd();
+    // Opened from inside `dir`, so a guard that treated ':memory:' as a file would object.
+    process.chdir(dir);
     const db = openStateDb(':memory:');
+    process.chdir(cwd);
     try {
       fs.rmSync(dir, { recursive: true, force: true });
       assert.equal(fs.existsSync(dir), false);

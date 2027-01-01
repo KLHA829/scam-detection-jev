@@ -41,7 +41,7 @@ lib/core/  <-  lib/store/  <-  lib/clients/  <-  lib/pipeline/  <-  lib/operator
 
 - **Single-pass pre-PR verification (with coverage):** run `npm run verify` (`node scripts/ci-static-gates.js && npm run lint && npm run typecheck && npm run test:coverage`). **Never** run both `npm run check` and `npm run test:coverage` on the same code — both execute the full test suite.
 - **Targeted JS tests (always isolated):** `npm test -- <test-file>` (uses `scripts/run-tests.js`, stripping dirty host env vars and preloading `scripts/block-log-test-setup.js`). **Never** run raw `node --test` directly.
-- **SQLite temp dirs:** `npm test` fails with `EBUSY` if a test deletes a directory whose `openStateDb` handle is still open (`test/support/open-db-guard.js`). Close it first.
+- **SQLite temp dirs:** `npm test` fails with `EBUSY` if a test deletes a directory before calling `.close()` on every `openStateDb` handle in it (`test/support/open-db-guard.js`).
 - **Lean 4 formal verification:** run `formal/lean/verify.sh` from the repo root (it automatically adds `$HOME/.elan/bin` when `lake` is not on `PATH` and checks all 62+ theorems in `CheckAxioms.lean`). See `.cursor/skills/verify-formal-invariants/SKILL.md` and `.cursor/skills/scam-bot-dev-workflow/SKILL.md`.
 - **Targeted Python checks:** run `node scripts/agent-preflight.js --ruff check <file>` and `node scripts/agent-preflight.js --py-test <module_or_class>` instead of the full multi-minute `test_jevlike_serve.py` suite during iteration.
 - **Scope & git:** One problem per PR; keep diffs tightly scoped; never commit `.env`, `wa-bridge.db*`, `*.pt`, or HF encoder weights; never launch `npm start` for routine verification.
