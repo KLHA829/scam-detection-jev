@@ -176,6 +176,7 @@ Requirements files: `requirements.txt` is for the PyTorch path; `requirements-on
    scripts/download_pii_mask_ckpt.sh
    python scripts/export_pii_mask_onnx.py --checkpoint models/jevlike_hf_pii_mask.pt --cache-dir ./onnx-cache
    docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'cat > /models/jevlike_hf_pii_mask.pt' < models/jevlike_hf_pii_mask.pt
+   docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'cat > /models/jevlike_pii_name_guard_v122.onnx' < models/jevlike_pii_name_guard_v122.onnx
    tar -C onnx-cache -cf - . | docker compose run --rm -T --no-deps --entrypoint sh mask-worker -c 'tar -C /cache -xf -'
    ```
 

@@ -242,7 +242,7 @@ def resolve_name_guard_mode() -> str:
 
 def resolve_name_guard_onnx_path() -> tuple[Path, bool]:
     """Return (path, is_explicit) for the V12.2 bilingual name guard ONNX asset."""
-    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX
+    from name_guard_onnx import DEFAULT_NAME_GUARD_ONNX, NAME_GUARD_ASSET
 
     spec = env_str("JEVLIKE_NAME_GUARD_ONNX", "")
     if spec:
@@ -250,6 +250,11 @@ def resolve_name_guard_onnx_path() -> tuple[Path, bool]:
         if not path.is_absolute():
             path = ROOT / path
         return path, True
+    ckpt_spec = env_str("JEVLIKE_MASK_CKPT", "")
+    if ckpt_spec:
+        sibling = Path(ckpt_spec).expanduser().parent / NAME_GUARD_ASSET
+        if sibling.is_file():
+            return sibling, False
     return DEFAULT_NAME_GUARD_ONNX, False
 
 

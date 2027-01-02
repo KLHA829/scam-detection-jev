@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tempfile
 import threading
 import time
@@ -402,6 +403,61 @@ class TestNameGuardOnnx(unittest.TestCase):
             with mock.patch.dict(os.environ, {"JEVLIKE_NAME_GUARD_ENABLED": "true"}, clear=True):
                 with self.assertRaises(RuntimeError):
                     mask_runtime._load_optional_name_guard(jevlike_serve, 1)
+
+    def test_documented_compose_install_loads_the_name_guard(self) -> None:
+        readme = (mask_config.ROOT / "README.md").read_text(encoding="utf-8")
+        dockerfile = (mask_config.ROOT / "Dockerfile.mask").read_text(encoding="utf-8")
+        workdir = re.search(r"^WORKDIR (\S+)", dockerfile, re.MULTILINE).group(1)
+        image_env = dict(re.findall(r"\b(JEVLIKE_[A-Z_]+)=(\S+)", dockerfile))
+        seeded = re.findall(r"cat > (/models/[^'\s]+)", readme)
+        self.assertIn(image_env["JEVLIKE_MASK_CKPT"], seeded)
+
+        with tempfile.TemporaryDirectory() as td:
+            for name in seeded:
+                target = Path(td + name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"seeded")
+            env = {key: td + value if value.startswith("/") else value for key, value in image_env.items()}
+            image_default = Path(td + workdir) / "models" / name_guard_onnx.NAME_GUARD_ASSET
+            loaded = object()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(name_guard_onnx, "DEFAULT_NAME_GUARD_ONNX", image_default),
+                mock.patch.object(name_guard_onnx, "load_name_guard_onnx", return_value=loaded) as load_mock,
+                mock.patch.object(jevlike_serve, "_module_available", return_value=True),
+                mock.patch.object(jevlike_serve, "_ENCODER", None),
+            ):
+                guard = mask_runtime._load_optional_name_guard(jevlike_serve, 1)
+        self.assertIs(guard, loaded, "the Compose worker starts without the V12.2 name guard")
+        self.assertTrue(load_mock.call_args.kwargs["verify_sha256"])
+
+    def test_sibling_name_guard_discovery_respects_auto_fallback_and_explicit_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "vol" / "jevlike_hf_pii_mask.pt"
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(b"ckpt")
+            missing_default = root / "app" / "models" / name_guard_onnx.NAME_GUARD_ASSET
+
+            # Volume with only .pt still starts cleanly with None in auto mode.
+            with (
+                mock.patch.dict(os.environ, {"JEVLIKE_MASK_CKPT": str(ckpt), "JEVLIKE_NAME_GUARD_ENABLED": "auto"}, clear=True),
+                mock.patch.object(name_guard_onnx, "DEFAULT_NAME_GUARD_ONNX", missing_default),
+                mock.patch.object(jevlike_serve, "_ENCODER", None),
+            ):
+                self.assertIsNone(mask_runtime._load_optional_name_guard(jevlike_serve, 1))
+
+            # Explicit path overrides sibling discovery.
+            sibling = ckpt.parent / name_guard_onnx.NAME_GUARD_ASSET
+            sibling.write_bytes(b"sibling")
+            explicit = root / "custom.onnx"
+            explicit.write_bytes(b"custom")
+            with mock.patch.dict(
+                os.environ,
+                {"JEVLIKE_MASK_CKPT": str(ckpt), "JEVLIKE_NAME_GUARD_ONNX": str(explicit)},
+                clear=True,
+            ):
+                self.assertEqual(mask_config.resolve_name_guard_onnx_path(), (explicit, True))
 
 
 if __name__ == "__main__":
