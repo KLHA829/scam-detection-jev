@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from pathlib import Path
 
@@ -221,6 +222,8 @@ def resolve_bio_window_fusion(head=None) -> str:
 
 
 _NAME_GUARD_MODES = frozenset({"auto", "true", "false"})
+DEFAULT_NAME_GUARD_TIME_BUDGET_S = 12.0
+DEFAULT_MASK_SOFT_BUDGET_S = 20.0
 
 
 def resolve_name_guard_mode() -> str:
@@ -271,6 +274,26 @@ def resolve_name_guard_threshold() -> float:
     return value
 
 
+def resolve_name_guard_time_budget_s() -> float | None:
+    """Seconds reserved for the V12.2 name guard per /v1/mask request (0 disables the cap)."""
+    raw = env_str("JEVLIKE_NAME_GUARD_TIME_BUDGET_S", "")
+    if not raw:
+        return DEFAULT_NAME_GUARD_TIME_BUDGET_S
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"JEVLIKE_NAME_GUARD_TIME_BUDGET_S 必須係非負數值（0 代表無上限，收到 {raw!r}）。\n"
+            f"JEVLIKE_NAME_GUARD_TIME_BUDGET_S must be a non-negative number (0 disables the budget, got {raw!r})."
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(
+            f"JEVLIKE_NAME_GUARD_TIME_BUDGET_S 必須係非負數值（0 代表無上限，收到 {raw!r}）。\n"
+            f"JEVLIKE_NAME_GUARD_TIME_BUDGET_S must be a non-negative number (0 disables the budget, got {raw!r})."
+        )
+    return None if value == 0.0 else value
+
+
 def validate_mask_env_config() -> None:
     context_tokens = env_str("JEVLIKE_CONTEXT_TOKENS", "")
     if context_tokens:
@@ -291,6 +314,7 @@ def validate_mask_env_config() -> None:
         )
     resolve_name_guard_mode()
     resolve_name_guard_threshold()
+    resolve_name_guard_time_budget_s()
 
 def _normalize_bind_host(host: str) -> str:
     h = str(host or "").strip()
