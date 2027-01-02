@@ -308,6 +308,38 @@ func TestEventHubHoldsSameEpochResumeAfterDisconnectUntilReady(t *testing.T) {
 	}
 }
 
+func TestEventHubSupersedesIntermediateReadyOnReplay(t *testing.T) {
+	store, _ := newTestBridgeStore(t)
+	hub := newJournaledHub(t, store)
+	defer hub.Close()
+	ready := func(session string) {
+		hub.Publish(BridgeEvent{Type: "ready", Data: map[string]any{"selfWid": "85299990000@c.us", "sessionId": session}})
+	}
+	ready("initial")
+	cursor := formatEventCursor(hub.epoch, 1)
+	publishMessage(hub, "scam")
+	for _, session := range []string{"historical", "current"} {
+		hub.Publish(BridgeEvent{Type: "disconnected", Data: map[string]any{"reason": "disconnected"}})
+		ready(session)
+	}
+
+	ch, cancel := hub.SubscribeWithCursor(8, cursor)
+	defer cancel()
+	events, closed := drainEvents(t, ch)
+	var order []string
+	for _, evt := range events {
+		kind := evt.Type
+		if kind == "ready" {
+			kind += "/" + evt.Data.(map[string]any)["sessionId"].(string)
+		}
+		order = append(order, fmt.Sprintf("%d:%s:%t", evt.Seq, kind, evt.Superseded))
+	}
+	want := "[0:ready/current:false 2:message:false 3:disconnected:true 4:ready/historical:true 5:disconnected:true 6:ready/current:false]"
+	if closed || fmt.Sprint(order) != want || events[0].ID != "" {
+		t.Fatalf("expected current snapshot then ordered replay with obsolete transitions superseded, got %v", order)
+	}
+}
+
 func TestPreReadyAndCursorRecoveryBoundaries(t *testing.T) {
 	for _, count := range []int{200, 201, 256, 257, 300} {
 		count := count
