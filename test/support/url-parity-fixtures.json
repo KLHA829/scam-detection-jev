@@ -97,6 +97,12 @@
       "mustMask": ["token=secret123"]
     },
     {
+      "name": "list number glued to the scheme",
+      "text": "1.https://evil.example/secret-token",
+      "expectedHost": "evil.example",
+      "mustMask": ["secret-token"]
+    },
+    {
       "name": "official host with query-string decoy (double slash)",
       "text": "https://hsbc.com.hk/?next=https://evil.example/steal",
       "expectedHost": "hsbc.com.hk",
