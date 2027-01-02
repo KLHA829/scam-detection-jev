@@ -746,7 +746,7 @@ def _load_optional_name_guard(serve, threads: int):
         )
         return None
 
-    verify_hash = onnx_path.resolve() == DEFAULT_NAME_GUARD_ONNX.resolve()
+    verify_hash = (not is_explicit) or onnx_path.resolve() == DEFAULT_NAME_GUARD_ONNX.resolve()
     return load_name_guard_onnx(
         onnx_path,
         threads=threads,
