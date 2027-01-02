@@ -70,6 +70,7 @@ from mask_config import (  # noqa: F401 - re-exported facade
     resolve_name_guard_mode,
     resolve_name_guard_onnx_path,
     resolve_name_guard_threshold,
+    resolve_name_guard_time_budget_s,
     resolve_onnx_cache_dir,
     resolve_port,
     resolve_threads,
