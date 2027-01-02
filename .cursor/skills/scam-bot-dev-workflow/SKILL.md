@@ -40,9 +40,9 @@ lib/core/  <-  lib/store/  <-  lib/clients/  <-  lib/pipeline/  <-  lib/operator
 - Annotate nullable inputs, returns, and shared options with JSDoc (`@param`, `@returns`, `@typedef`) and update `lib/core/types.js` whenever adding fields to shared contracts (e.g. `OperatorDeps`).
 - Always verify with `npm run typecheck`.
 
-## 4. SQLite tests & Windows CI (`EBUSY`)
+## 4. SQLite temp dirs (`EBUSY`)
 
-Every test that calls `openStateDb(...)` (from `lib/store/db.js`) in a temporary directory **must** explicitly `.close()` every opened DB handle inside `t.after(...)` or `finally { ... }` **before** calling `fs.rmSync(tmpDir, { recursive: true, force: true })`. Unclosed handles pass on Linux but fail `verify-smoke-windows` with `EBUSY: resource busy or locked`.
+Close every `openStateDb(...)` handle before deleting its directory, in the same `t.after(...)` or `finally`. `test/support/open-db-guard.js` applies the Windows file-lock rule on every platform, so `npm test` fails with `EBUSY` when a test gets this wrong.
 
 ## 5. Testing & single-pass PR verification
 
