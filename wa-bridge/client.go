@@ -184,12 +184,14 @@ type WhatsmeowBridge struct {
 	pairingWG             sync.WaitGroup
 	syncWG                sync.WaitGroup
 	eventWG               sync.WaitGroup
+	reconnectWG           sync.WaitGroup
 	closeOnce             sync.Once
 	closeErr              error
 
 	mu                  sync.RWMutex
 	lifecycleStop       func() bool
 	closing             bool
+	restartingClient    *whatsmeow.Client
 	connected           bool
 	loggedIn            bool
 	readyEmitted        bool
@@ -388,6 +390,9 @@ func (b *WhatsmeowBridge) newWhatsmeowClient(deviceStore *store.Device) *whatsme
 	cli := whatsmeow.NewClient(deviceStore, b.log.Sub("client"))
 	cli.EmitAppStateEventsOnFullSync = true
 	cli.ManualHistorySyncDownload = true
+	// whatsmeow answers stream error 515 with one connect attempt and stays silent when it
+	// fails, so startStreamRestart handles ManualLoginReconnect with retries instead.
+	cli.DisableLoginAutoReconnect = true
 	b.attachClientEventHandler(cli)
 	return cli
 }
@@ -407,7 +412,7 @@ func (b *WhatsmeowBridge) dispatchClientEvent(cli *whatsmeow.Client, rawEvt any)
 	b.eventWG.Add(1)
 	b.mu.RUnlock()
 	defer b.eventWG.Done()
-	b.handleEvent(rawEvt)
+	b.handleEventForClient(cli, rawEvt)
 }
 
 func (b *WhatsmeowBridge) shouldForceFullContactImport(ctx context.Context, requestedFullSync bool) (bool, error) {
@@ -904,6 +909,7 @@ func (b *WhatsmeowBridge) closeInternal() error {
 	b.pairingWG.Wait()
 	b.syncWG.Wait()
 	b.eventWG.Wait()
+	b.reconnectWG.Wait()
 	var journalErr error
 	if b.hub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), journalTimeout)
@@ -1136,7 +1142,57 @@ func (b *WhatsmeowBridge) publishPermanentDisconnect(reason string, extra map[st
 	})
 }
 
+func (b *WhatsmeowBridge) startStreamRestart(cli *whatsmeow.Client) {
+	b.mu.Lock()
+	if b.closing || cli == nil || b.client != cli || b.restartingClient == cli {
+		b.mu.Unlock()
+		return
+	}
+	b.restartingClient = cli
+	b.reconnectWG.Add(1)
+	b.mu.Unlock()
+	go b.restartStream(cli)
+}
+
+// restartStream opens the new connection WhatsApp asks for with stream error 515.
+// InitialAutoReconnect ensures a failed dial emits Disconnected and keeps retrying.
+func (b *WhatsmeowBridge) restartStream(cli *whatsmeow.Client) {
+	defer func() {
+		b.mu.Lock()
+		if b.restartingClient == cli {
+			b.restartingClient = nil
+		}
+		b.mu.Unlock()
+		b.reconnectWG.Done()
+	}()
+	// Disconnect waits for the event handler queue that delivered ManualLoginReconnect.
+	cli.Disconnect()
+	ctx := b.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.mu.RLock()
+	stale := b.closing || b.client != cli
+	b.mu.RUnlock()
+	if stale || ctx.Err() != nil {
+		return
+	}
+	cli.InitialAutoReconnect = true
+	err := cli.ConnectContext(ctx)
+	if err == nil || errors.Is(err, whatsmeow.ErrAlreadyConnected) || ctx.Err() != nil {
+		return
+	}
+	if b.log != nil {
+		b.log.Errorf("reconnect after stream error 515 failed: %v", err)
+	}
+	b.dispatchClientEvent(cli, &events.Disconnected{})
+}
+
 func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
+	b.handleEventForClient(b.currentClient(), rawEvt)
+}
+
+func (b *WhatsmeowBridge) handleEventForClient(cli *whatsmeow.Client, rawEvt any) {
 	defer func() {
 		if r := recover(); r != nil {
 			if b.log != nil {
@@ -1254,6 +1310,9 @@ func (b *WhatsmeowBridge) handleEvent(rawEvt any) {
 			Type: "disconnected",
 			Data: map[string]any{"reason": "disconnected"},
 		})
+
+	case *events.ManualLoginReconnect:
+		b.startStreamRestart(cli)
 
 	case *events.LoggedOut:
 		b.mu.Lock()
