@@ -1,6 +1,9 @@
 """Mask batch/window inference, BIO decoding glue, and payload builders."""
 from __future__ import annotations
 
+import time
+
+from mask_config import DEFAULT_MASK_SOFT_BUDGET_S
 from mask_spans import _finalize_mask_spans
 
 
@@ -170,6 +173,8 @@ def _decode_bio_prepared(prepared, windows, window_logits, head) -> list[list[di
 
 def _run_model_mask_spans_batch_bio_onnx(
     texts: list[str],
+    *,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[list[dict]], int]:
     """NumPy/ONNX typed-BIO inference path; intentionally does not import torch."""
     serve = _serve_module()
@@ -248,6 +253,8 @@ def _run_model_mask_spans_batch_bio_onnx(
             width = max(item["width"] for item in chunk)
             batch_ids = np.full((len(chunk), width), pad_id, dtype=np.int64)
             batch_mask = np.zeros((len(chunk), width), dtype=np.int64)
+            if stats is not None:
+                stats["tokens"] = stats.get("tokens", 0) + len(chunk) * width
             for row, item in enumerate(chunk):
                 if padding_side == "left":
                     batch_ids[row, width - item["width"] :] = item["input_ids"]
@@ -278,14 +285,20 @@ def _run_model_mask_spans_batch_bio_onnx(
     return results, len(windows)
 
 
-def _model_mask_spans_batch_bio_onnx(texts: list[str]) -> list[list[dict]]:
-    results, window_count = _run_model_mask_spans_batch_bio_onnx(texts)
+def _model_mask_spans_batch_bio_onnx(
+    texts: list[str],
+    *,
+    stats: dict[str, int] | None = None,
+) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_onnx(texts, stats=stats)
     _serve_module()._trim_malloc_after_batch(window_count)
     return results
 
 
 def _run_model_mask_spans_batch_bio_torch(
     texts: list[str],
+    *,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[list[dict]], int]:
     serve = _serve_module()
     _require_mask_runtime()
@@ -384,6 +397,8 @@ def _run_model_mask_spans_batch_bio_torch(
                     (len(chunk), width),
                     dtype=chunk[0]["attention_mask"].dtype,
                 )
+                if stats is not None:
+                    stats["tokens"] = stats.get("tokens", 0) + len(chunk) * width
                 for row, item in enumerate(chunk):
                     if padding_side == "left":
                         batch_ids[row, width - item["width"] :] = item["input_ids"]
@@ -435,8 +450,12 @@ def _run_model_mask_spans_batch_bio_torch(
     return results, len(windows)
 
 
-def _model_mask_spans_batch_bio_torch(texts: list[str]) -> list[list[dict]]:
-    results, window_count = _run_model_mask_spans_batch_bio_torch(texts)
+def _model_mask_spans_batch_bio_torch(
+    texts: list[str],
+    *,
+    stats: dict[str, int] | None = None,
+) -> list[list[dict]]:
+    results, window_count = _run_model_mask_spans_batch_bio_torch(texts, stats=stats)
     _serve_module()._trim_malloc_after_batch(window_count)
     return results
 
@@ -453,20 +472,34 @@ def model_mask_spans_batch(texts: list[str]) -> list[list[dict]]:
         raise RuntimeError(
             "Unsupported legacy non-BIO PII mask head; use jevlike-pii-mask-v5-conv-crf or jevlike-pii-mask-v4-bio"
         )
+    v5_stats: dict[str, int] = {"tokens": 0}
+    t0 = time.monotonic()
     if isinstance(serve._ENCODER, serve._OnnxEncoderAdapter) and isinstance(serve._TOKENIZER, serve._FastTokenizerAdapter):
-        results = _model_mask_spans_batch_bio_onnx(texts)
+        results = _model_mask_spans_batch_bio_onnx(texts, stats=v5_stats)
     else:
-        results = _model_mask_spans_batch_bio_torch(texts)
+        results = _model_mask_spans_batch_bio_torch(texts, stats=v5_stats)
+    v5_elapsed = max(0.0, time.monotonic() - t0)
     name_guard = getattr(serve, "_NAME_GUARD", None)
     if name_guard is not None:
-        with serve._MASK_LOCK:
-            results = name_guard.augment_spans_batch(
-                texts,
-                results,
-                serve._ENCODER,
-                serve._TOKENIZER,
-                device=serve._DEVICE,
-            )
+        v5_tokens = v5_stats.get("tokens", 0)
+        sec_per_token = (v5_elapsed / v5_tokens) if v5_tokens > 0 else None
+        budget_s = serve.resolve_name_guard_time_budget_s()
+        if budget_s is None:
+            guard_deadline = None
+        else:
+            remaining = min(budget_s, max(0.0, DEFAULT_MASK_SOFT_BUDGET_S - v5_elapsed))
+            guard_deadline = time.monotonic() + remaining
+        # Release _MASK_LOCK between name-guard chunks so one long message cannot starve other chats.
+        results = name_guard.augment_spans_batch(
+            texts,
+            results,
+            serve._ENCODER,
+            serve._TOKENIZER,
+            device=serve._DEVICE,
+            lock=serve._MASK_LOCK,
+            deadline=guard_deadline,
+            sec_per_token=sec_per_token,
+        )
     return results
 
 

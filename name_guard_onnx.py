@@ -8,8 +8,11 @@ probability meets the out-of-fold locked threshold (`0.98`).
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
+import sys
+import time
 from pathlib import Path
 
 from mask_config import ROOT
@@ -184,30 +187,147 @@ def _encode_no_special(tokenizer, text: str) -> list[int]:
     return list(tokenizer.encode(text, add_special_tokens=False))
 
 
+def _estimate_entries_cost(entries: list[dict], sec_per_token: float) -> float:
+    by_width = sorted(entries, key=lambda item: item["width"])
+    total = 0.0
+    for start in range(0, len(by_width), _NAME_GUARD_BATCH):
+        chunk = by_width[start : start + _NAME_GUARD_BATCH]
+        total += len(chunk) * chunk[-1]["width"] * sec_per_token
+    return total
+
+
+def _build_unique_entries(
+    safe_texts: list[str],
+    spans_list: list[list[dict]],
+    bounds_list: list[list[int]],
+    tokenizer,
+) -> tuple[list[dict], int]:
+    cls_id, mask_id, sep_id, _pad_id = _resolve_special_token_ids(tokenizer)
+    by_context: dict[tuple[tuple[int, ...], tuple[int, ...]], dict] = {}
+    total_raw = 0
+
+    for msg_idx, (safe_text, spans, bounds) in enumerate(zip(safe_texts, spans_list, bounds_list, strict=True)):
+        if not safe_text:
+            continue
+        proposals = propose_name_candidates(safe_text)
+        max_end_by_start: dict[int, int] = {}
+        for a, b in proposals:
+            if b > max_end_by_start.get(a, -1):
+                max_end_by_start[a] = b
+        for a, b in proposals:
+            if _is_fully_covered(a, b, bounds, spans):
+                continue
+            total_raw += 1
+            lt = tuple(_encode_no_special(tokenizer, safe_text[:a])[-_NAME_GUARD_SIDE_TOKENS:])
+            rt = tuple(_encode_no_special(tokenizer, safe_text[b:])[:_NAME_GUARD_SIDE_TOKENS])
+            is_secondary = 0 if b == max_end_by_start[a] else 1
+            priority = (-msg_idx, is_secondary, a, -(b - a))
+            ctx_key = (lt, rt)
+            entry = by_context.get(ctx_key)
+            if entry is None:
+                seq = [cls_id, *lt, mask_id, *rt, sep_id]
+                by_context[ctx_key] = {
+                    "seq": seq,
+                    "mid": len(lt) + 1,
+                    "width": len(seq),
+                    "priority": priority,
+                    "owners": [(msg_idx, a, b)],
+                }
+            else:
+                if priority < entry["priority"]:
+                    entry["priority"] = priority
+                entry["owners"].append((msg_idx, a, b))
+
+    ordered = sorted(by_context.values(), key=lambda item: (item["priority"], item["width"]))
+    return ordered, total_raw
+
+
+def _select_entries_within_budget(
+    ordered: list[dict],
+    *,
+    deadline: float | None,
+    sec_per_token: float | None,
+) -> tuple[list[dict], bool]:
+    if deadline is None:
+        return ordered, False
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return [], bool(ordered)
+    if sec_per_token is None or sec_per_token <= 0.0:
+        return ordered, False
+    selected: list[dict] = []
+    for entry in ordered:
+        trial = [*selected, entry]
+        if _estimate_entries_cost(trial, sec_per_token) <= remaining:
+            selected.append(entry)
+        elif not selected:
+            return [], True
+    return selected, len(selected) < len(ordered)
+
+
 def _extract_slot_embeddings(
-    pairs: list[tuple[str, str]],
+    pairs_or_entries: list,
     encoder,
     tokenizer,
     device=None,
+    *,
+    lock=None,
+    deadline: float | None = None,
+    sec_per_token: float | None = None,
 ):
     import numpy as np
 
-    if not pairs:
-        return np.zeros((0, _NAME_GUARD_EMBED_DIM), dtype=np.float32)
+    if not pairs_or_entries:
+        return np.zeros((0, _NAME_GUARD_EMBED_DIM), dtype=np.float32), []
 
     cls_id, mask_id, sep_id, pad_id = _resolve_special_token_ids(tokenizer)
     is_onnx_encoder = hasattr(encoder, "session") and hasattr(encoder, "feature_mode")
 
-    chunks = []
-    for start in range(0, len(pairs), _NAME_GUARD_BATCH):
-        batch = pairs[start : start + _NAME_GUARD_BATCH]
-        seqs: list[list[int]] = []
-        mids: list[int] = []
-        for left, right in batch:
+    if isinstance(pairs_or_entries[0], dict):
+        ordered = pairs_or_entries
+    else:
+        ordered = []
+        for idx, (left, right) in enumerate(pairs_or_entries):
             lt = _encode_no_special(tokenizer, left)[-_NAME_GUARD_SIDE_TOKENS:]
             rt = _encode_no_special(tokenizer, right)[:_NAME_GUARD_SIDE_TOKENS]
-            seqs.append([cls_id, *lt, mask_id, *rt, sep_id])
-            mids.append(len(lt) + 1)
+            seq = [cls_id, *lt, mask_id, *rt, sep_id]
+            ordered.append(
+                {
+                    "seq": seq,
+                    "mid": len(lt) + 1,
+                    "width": len(seq),
+                    "priority": (idx,),
+                    "owners": [(0, idx, idx)],
+                }
+            )
+
+    selected, pre_truncated = _select_entries_within_budget(
+        ordered,
+        deadline=deadline,
+        sec_per_token=sec_per_token,
+    )
+    if not selected:
+        if pre_truncated:
+            print(
+                f"[WARN] V12.2 name guard stopped after 0/{len(ordered)} unique candidates "
+                "to stay within the mask time budget",
+                file=sys.stderr,
+                flush=True,
+            )
+        return np.zeros((0, _NAME_GUARD_EMBED_DIM), dtype=np.float32), []
+
+    packed = sorted(selected, key=lambda item: item["width"])
+    chunks = []
+    scored_entries: list[dict] = []
+    stopped_early = pre_truncated
+
+    for start in range(0, len(packed), _NAME_GUARD_BATCH):
+        if deadline is not None and time.monotonic() >= deadline:
+            stopped_early = True
+            break
+        batch = packed[start : start + _NAME_GUARD_BATCH]
+        seqs = [item["seq"] for item in batch]
+        mids = [item["mid"] for item in batch]
         width = max(len(seq) for seq in seqs)
         ids = np.full((len(seqs), width), pad_id, dtype=np.int64)
         mask = np.zeros((len(seqs), width), dtype=np.int64)
@@ -215,6 +335,7 @@ def _extract_slot_embeddings(
             ids[row, : len(seq)] = seq
             mask[row, : len(seq)] = 1
 
+        guard_ctx = lock if lock is not None else contextlib.nullcontext()
         if is_onnx_encoder:
             if (
                 getattr(encoder, "feature_mode", None) != "concat"
@@ -225,7 +346,8 @@ def _extract_slot_embeddings(
                     f"(got feature_mode={getattr(encoder, 'feature_mode', None)!r}, "
                     f"feature_layers={getattr(encoder, 'feature_layers', None)!r})"
                 )
-            raw = np.asarray(encoder(ids, mask), dtype=np.float32)
+            with guard_ctx:
+                raw = np.asarray(encoder(ids, mask), dtype=np.float32)
             expected_dim = _NAME_GUARD_LAYERS * _NAME_GUARD_EMBED_DIM
             if raw.ndim != 3 or raw.shape[-1] != expected_dim:
                 raise ValueError(
@@ -238,7 +360,7 @@ def _extract_slot_embeddings(
         else:
             import torch
 
-            with torch.no_grad():
+            with guard_ctx, torch.no_grad():
                 ids_t = torch.from_numpy(ids).to(device)
                 mask_t = torch.from_numpy(mask).to(device)
                 out = encoder(
@@ -258,8 +380,18 @@ def _extract_slot_embeddings(
                         f"V12.2 name guard expected embedding dim {_NAME_GUARD_EMBED_DIM}, got shape {emb.shape}"
                     )
                 chunks.append(emb)
+        scored_entries.extend(batch)
 
-    return np.concatenate(chunks, axis=0)
+    if stopped_early:
+        print(
+            f"[WARN] V12.2 name guard stopped after {len(scored_entries)}/{len(ordered)} unique candidates "
+            "to stay within the mask time budget",
+            file=sys.stderr,
+            flush=True,
+        )
+    if not chunks:
+        return np.zeros((0, _NAME_GUARD_EMBED_DIM), dtype=np.float32), []
+    return np.concatenate(chunks, axis=0), scored_entries
 
 
 class OnnxNameGuard:
@@ -286,34 +418,39 @@ class OnnxNameGuard:
         encoder,
         tokenizer,
         device=None,
+        *,
+        lock=None,
+        deadline: float | None = None,
+        sec_per_token: float | None = None,
     ) -> list[list[dict]]:
         if not texts:
             return spans_list
 
         safe_texts = [_sanitize_surrogates("" if t is None else str(t)) for t in texts]
         bounds_list = [_utf16_bounds(t) for t in safe_texts]
-        pairs: list[tuple[str, str]] = []
-        owners: list[tuple[int, int, int]] = []
+        entries, _total_raw = _build_unique_entries(safe_texts, spans_list, bounds_list, tokenizer)
 
-        for msg_idx, (safe_text, spans, bounds) in enumerate(zip(safe_texts, spans_list, bounds_list, strict=True)):
-            if not safe_text:
-                continue
-            for a, b in propose_name_candidates(safe_text):
-                if _is_fully_covered(a, b, bounds, spans):
-                    continue
-                pairs.append((safe_text[:a], safe_text[b:]))
-                owners.append((msg_idx, a, b))
-
-        if not pairs:
+        if not entries:
             return spans_list
 
-        embeddings = _extract_slot_embeddings(pairs, encoder, tokenizer, device=device)
+        embeddings, scored_entries = _extract_slot_embeddings(
+            entries,
+            encoder,
+            tokenizer,
+            device=device,
+            lock=lock,
+            deadline=deadline,
+            sec_per_token=sec_per_token,
+        )
+        if not scored_entries:
+            return spans_list
         probs = self.score_embeddings(embeddings)
 
         accepted_by_msg: dict[int, list[tuple[int, int]]] = {}
-        for (msg_idx, a, b), prob in zip(owners, probs, strict=True):
+        for entry, prob in zip(scored_entries, probs, strict=True):
             if float(prob) >= self.threshold:
-                accepted_by_msg.setdefault(msg_idx, []).append((a, b))
+                for msg_idx, a, b in entry["owners"]:
+                    accepted_by_msg.setdefault(msg_idx, []).append((a, b))
 
         if not accepted_by_msg:
             return spans_list
